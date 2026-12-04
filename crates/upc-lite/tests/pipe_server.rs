@@ -90,7 +90,7 @@ fn game_start_in() -> GameStartIn {
             info: Some(GameStartInfo {
                 launcher_build: Some(13423),
                 product_id: Some(SIEGE_PRODUCT_ID),
-                game_args: Some(" -uplay_steam_mode".into()),
+                game_args: Some(b" -uplay_steam_mode".to_vec()),
                 steam: Some(SteamBlock {
                     steam_id: Some("7656".into()),
                     app_id: Some(359550),
@@ -218,7 +218,7 @@ async fn handles_multi_stage_connections() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(s.state.ipc_active(), 0);
-    assert!(s.state.ipc_idle_since().is_some());
+    assert!(s.state.game_idle_since().is_some());
     s.stop.send(true).unwrap();
 }
 
@@ -244,4 +244,40 @@ fn pipe_names_derive_from_session() {
     assert_eq!(n.api_process, format!(r"\\.\pipe\terminal_{sid}_uplay_api_process_ipc_pipe_"));
     assert_eq!(n.ipc, format!(r"\\.\pipe\terminal_{sid}_uplay_ipc_pipe_"));
     assert!(n.stubs.iter().any(|p| p.ends_with("upc_api_process_ipc_pipe_standard")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_start_handshake_survives_undecodable_request() {
+    let s = start(Duration::ZERO);
+    let mut gs = connect(&s.names.game_start).await;
+    // Not protobuf at all: the launcher must still get its handshake.
+    send_raw(&mut gs, &[0xff, 0xff, 0xff]).await;
+    for e in &GameStartOut::handshake() {
+        let got: GameStartOut = recv(&mut gs).await;
+        assert_eq!(&got, e);
+    }
+    assert!(s.auth.calls.lock().unwrap().is_empty(), "no tickets, no login");
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_start_non_utf8_path_still_signs_in() {
+    let s = start(Duration::ZERO);
+    let mut gs = connect(&s.names.game_start).await;
+    // Field 10 (exe path) in a legacy code page: 0xE9 alone is not UTF-8.
+    let mut msg = game_start_in();
+    msg.request.as_mut().unwrap().info.as_mut().unwrap().game_exe = Some(b"C:\\Jeux\\caf\xe9\\RainbowSix.exe".to_vec());
+    send(&mut gs, &msg).await;
+    for e in &GameStartOut::handshake() {
+        let got: GameStartOut = recv(&mut gs).await;
+        assert_eq!(&got, e);
+    }
+    for _ in 0..100 {
+        if !s.auth.calls.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.auth.calls.lock().unwrap()[0].session_ticket_22_9.as_deref(), Some("abcdef"));
+    s.stop.send(true).unwrap();
 }

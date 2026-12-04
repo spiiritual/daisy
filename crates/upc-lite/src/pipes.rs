@@ -2,6 +2,7 @@
 
 use std::io;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::watch;
@@ -81,20 +82,51 @@ async fn serve_connection(kind: Kind, path: Arc<str>, pipe: NamedPipeServer, sta
     }
 }
 
+type CreatePipe = Arc<dyn Fn(&str) -> io::Result<NamedPipeServer> + Send + Sync>;
+
+fn create_instance(path: &str) -> io::Result<NamedPipeServer> {
+    ServerOptions::new().create(path)
+}
+
 /// Accept clients forever. A fresh instance is created the moment one is taken, so a client
 /// arriving during a stage handoff never sees `ERROR_PIPE_BUSY`.
-async fn accept_loop(kind: Kind, path: Arc<str>, mut server: NamedPipeServer, state: Arc<AppState>) -> io::Result<()> {
+async fn accept_loop(
+    kind: Kind,
+    path: Arc<str>,
+    mut server: NamedPipeServer,
+    state: Arc<AppState>,
+    create: CreatePipe,
+) -> io::Result<()> {
     loop {
-        if let Err(e) = server.connect().await {
-            tracing::warn!(pipe = %path, error = %e, "accept failed; recreating pipe instance");
-            server = ServerOptions::new().create(&*path)?;
-            continue;
+        match server.connect().await {
+            // Serve the accepted client before anything else can fail.
+            Ok(()) => drop(tokio::spawn(serve_connection(kind, path.clone(), server, state.clone()))),
+            Err(e) => tracing::warn!(pipe = %path, error = %e, "accept failed; recreating pipe instance"),
         }
-        let next = ServerOptions::new().create(&*path)?;
-        let client = std::mem::replace(&mut server, next);
-        tokio::spawn(serve_connection(kind, path.clone(), client, state.clone()));
+        server = create_with_retry(&create, &path).await?;
     }
 }
+
+/// A transient `CreateNamedPipe` failure must not take the pipes down while the game is running:
+/// retry with back-off, and give up only if it keeps failing for about half a minute.
+async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedPipeServer> {
+    let mut delay = Duration::from_millis(50);
+    let mut waited = Duration::ZERO;
+    loop {
+        match create(path) {
+            Ok(s) => return Ok(s),
+            Err(e) if waited < CREATE_RETRY_BUDGET => {
+                tracing::warn!(pipe = %path, error = %e, retry_in_ms = delay.as_millis() as u64, "cannot create pipe instance; retrying");
+                tokio::time::sleep(delay).await;
+                waited += delay;
+                delay = (delay * 2).min(Duration::from_secs(2));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+const CREATE_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
 /// Serve the three Ubisoft pipes (plus stubs if asked) until `shutdown` becomes `true`.
 /// Fails at once if any pipe already exists (e.g. the real launcher is running).
@@ -115,7 +147,7 @@ pub async fn serve_all(
             io::Error::new(e.kind(), format!("cannot create {path}: {e} (is another launcher running?)"))
         })?;
         tracing::info!(pipe = %path, "listening");
-        loops.spawn(accept_loop(kind, Arc::from(path), server, state.clone()));
+        loops.spawn(accept_loop(kind, Arc::from(path), server, state.clone(), Arc::new(create_instance)));
     }
 
     loop {
@@ -136,4 +168,64 @@ pub async fn serve_all(
     }
     loops.abort_all();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framing::{read_frame, write_frame};
+    use crate::handler::StubAvatarProvider;
+    use crate::proto::{ApiProcessIn, ApiProcessOut, ProcessRegIn};
+    use prost::Message;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    struct NoAuth;
+    #[async_trait::async_trait]
+    impl crate::auth::AuthProvider for NoAuth {
+        async fn login_steam(
+            &self,
+            _: &crate::auth::SteamTickets,
+        ) -> Result<crate::auth::AccountSession, crate::auth::AuthError> {
+            Err(crate::auth::AuthError::MissingTicket)
+        }
+    }
+
+    async fn register(path: &str) {
+        let mut c = loop {
+            match ClientOptions::new().open(path) {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let reg = ApiProcessIn { register: Some(ProcessRegIn { product_id: 1843, pid: 1, api_version: 1, unknown5: 1 }) };
+        write_frame(&mut c, &reg.encode_to_vec()).await.unwrap();
+        let f = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut c)).await.expect("served").unwrap().unwrap();
+        assert_eq!(ApiProcessOut::decode(f.as_slice()).unwrap(), ApiProcessOut::registered());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn transient_create_failure_does_not_stop_the_pipe() {
+        let path: Arc<str> = Arc::from(format!(r"\\.\pipe\upclite_unit_{}_api", std::process::id()).as_str());
+        let first = ServerOptions::new().first_pipe_instance(true).create(&*path).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = calls.clone();
+        // The first replacement instance fails once (e.g. a transient resource error), then works.
+        let create: CreatePipe = Arc::new(move |p: &str| {
+            if c2.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::Error::other("transient"))
+            } else {
+                create_instance(p)
+            }
+        });
+        let state = Arc::new(AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), 1843));
+        let lp = tokio::spawn(accept_loop(Kind::ApiProcess, path.clone(), first, state, create));
+
+        register(&path).await; // the client accepted just before the failure is still served
+        register(&path).await; // and the pipe keeps accepting afterwards
+        assert!(!lp.is_finished(), "accept loop survived the transient failure");
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        lp.abort();
+    }
 }

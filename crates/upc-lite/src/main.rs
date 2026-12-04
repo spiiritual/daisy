@@ -99,7 +99,9 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
             tracing::info!(?reason, "exiting");
             ExitCode::SUCCESS
         }
-        _ = tokio::signal::ctrl_c() => {
+        // `Ok(())` only: if the console handler can't be registered (windowless build), this branch
+        // is disabled rather than firing at once.
+        Ok(()) = tokio::signal::ctrl_c() => {
             tracing::info!("Ctrl+C; exiting");
             ExitCode::SUCCESS
         }

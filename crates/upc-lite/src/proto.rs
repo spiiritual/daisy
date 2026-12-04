@@ -49,10 +49,11 @@ pub struct GameStartInfo {
     pub product_id: Option<u32>,
     #[prost(uint32, optional, tag = "4")]
     pub unknown4: Option<u32>,
-    #[prost(string, optional, tag = "10")]
-    pub game_exe: Option<String>,
-    #[prost(string, optional, tag = "11")]
-    pub game_args: Option<String>,
+    /// Raw bytes, not `string`: a path in a legacy code page must not make the whole request undecodable.
+    #[prost(bytes = "vec", optional, tag = "10")]
+    pub game_exe: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "11")]
+    pub game_args: Option<Vec<u8>>,
     #[prost(uint64, optional, tag = "12")]
     pub unknown12: Option<u64>,
     #[prost(uint32, optional, tag = "17")]

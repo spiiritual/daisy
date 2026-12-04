@@ -33,6 +33,13 @@ All named `\\.\pipe\terminal_<session>_<name>` (session 1 here; derive from the 
 - **In** `2 {1: product 1843, 2: game pid, 3: 33556736 (API version 2.9.0 packed?), 5: 1}`
 - **Out** `13 {1: 1, 3: 1, 4: 3, 6: 0}`
 
+### Start-up stages and timing (recon launch, real launcher's log)
+1. `RainbowSix.exe` connects to `uplay_api_process` and `uplay_ipc` (~1–2 s), then disconnects.
+2. `RainbowSixLauncher.exe` connects to **`uplay_api_process` only** (~1 s), then disconnects.
+3. **Nothing is connected for ~24 s** (`uplay_ipc` stays closed for ~27 s), then the real game connects to both pipes and
+   stays until quit.
+upc-lite treats any open `uplay_api_process` or `uplay_ipc` connection as "game present" and exits only after 60 s with none.
+
 ## Game API (`uplay_ipc` pipe) — per connection, in order
 | # | Request (field) | Reply (field) | Likely names | Notes |
 |---|---|---|---|---|

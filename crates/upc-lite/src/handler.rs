@@ -49,7 +49,11 @@ pub struct AppState {
     login_done: watch::Sender<bool>,
     ipc_active: AtomicUsize,
     ipc_served: AtomicBool,
-    ipc_last_close: Mutex<Option<Instant>>,
+    /// Open game connections on `uplay_api_process` or `uplay_ipc` (Siege's middle start-up stage
+    /// only ever opens `uplay_api_process`).
+    game_active: AtomicUsize,
+    game_served: AtomicBool,
+    game_last_close: Mutex<Option<Instant>>,
 }
 
 impl AppState {
@@ -63,7 +67,9 @@ impl AppState {
             login_done: watch::channel(false).0,
             ipc_active: AtomicUsize::new(0),
             ipc_served: AtomicBool::new(false),
-            ipc_last_close: Mutex::new(None),
+            game_active: AtomicUsize::new(0),
+            game_served: AtomicBool::new(false),
+            game_last_close: Mutex::new(None),
         }
     }
 
@@ -86,13 +92,18 @@ impl AppState {
         self.ipc_served.load(Ordering::SeqCst)
     }
 
-    /// When the game was last seen leaving: `Some` only if it has connected before and no `uplay_ipc`
-    /// connection is open now.
-    pub fn ipc_idle_since(&self) -> Option<Instant> {
-        if !self.ipc_served() || self.ipc_active() > 0 {
+    /// Whether any game process has ever connected (`uplay_api_process` or `uplay_ipc`).
+    pub fn game_served(&self) -> bool {
+        self.game_served.load(Ordering::SeqCst)
+    }
+
+    /// When the game was last seen leaving: `Some` only if it has connected before and no
+    /// `uplay_api_process` or `uplay_ipc` connection is open now.
+    pub fn game_idle_since(&self) -> Option<Instant> {
+        if !self.game_served() || self.game_active.load(Ordering::SeqCst) > 0 {
             return None;
         }
-        *self.ipc_last_close.lock().unwrap()
+        *self.game_last_close.lock().unwrap()
     }
 
     async fn login(&self, tickets: SteamTickets) {
@@ -135,9 +146,26 @@ fn hex_preview(raw: &[u8]) -> String {
     s
 }
 
-fn log_unknown(pipe: &str, raw: &[u8]) {
+/// What we log about a request we don't understand.
+#[derive(Debug, PartialEq, Eq)]
+struct UnknownInfo {
+    field: Option<u32>,
+    req_id: Option<u32>,
+    len: usize,
+    hex: Option<String>,
+}
+
+/// Raw bytes are only dumped for the game API pipes; `game_start` carries Steam tickets and the stub
+/// pipes carry content we know nothing about, so those log field numbers and lengths only.
+fn describe_unknown(pipe: &str, raw: &[u8]) -> UnknownInfo {
     let (field, req_id) = inspect_unknown_req(raw).map_or((None, None), |(f, r)| (Some(f), r));
-    tracing::warn!(pipe, ?field, ?req_id, len = raw.len(), hex = %hex_preview(raw), "unhandled request");
+    let hex = matches!(pipe, "uplay_ipc" | "uplay_api_process").then(|| hex_preview(raw));
+    UnknownInfo { field, req_id, len: raw.len(), hex }
+}
+
+fn log_unknown(pipe: &str, raw: &[u8]) {
+    let i = describe_unknown(pipe, raw);
+    tracing::warn!(pipe, field = ?i.field, req_id = ?i.req_id, len = i.len, hex = ?i.hex, "unhandled request");
 }
 
 type SharedWriter<S> = Arc<tokio::sync::Mutex<WriteHalf<S>>>;
@@ -154,21 +182,27 @@ where
 {
     let (mut r, mut w) = tokio::io::split(stream);
     while let Some(frame) = read_frame(&mut r).await? {
-        let info = GameStartIn::decode(frame.as_slice()).ok().and_then(|m| m.info().cloned());
-        let Some(info) = info else {
-            log_unknown("game_start", &frame);
-            continue;
-        };
-        tracing::info!(
-            launcher_build = ?info.launcher_build,
-            product_id = ?info.product_id,
-            args = ?info.game_args,
-            has_steam = info.steam.is_some(),
-            "game_start request"
-        );
-        let tickets = info.steam.as_ref().map(SteamTickets::from).unwrap_or_default();
-        let st = state.clone();
-        tokio::spawn(async move { st.login(tickets).await });
+        // The handshake reply is constant, so it goes out whatever the request held: a field we
+        // can't parse must never block the launch.
+        match GameStartIn::decode(frame.as_slice()).ok().and_then(|m| m.info().cloned()) {
+            Some(info) => {
+                tracing::info!(
+                    launcher_build = ?info.launcher_build,
+                    product_id = ?info.product_id,
+                    args = %String::from_utf8_lossy(info.game_args.as_deref().unwrap_or_default()),
+                    has_steam = info.steam.is_some(),
+                    "game_start request"
+                );
+                match info.steam.as_ref() {
+                    Some(steam) => {
+                        let (st, tickets) = (state.clone(), SteamTickets::from(steam));
+                        tokio::spawn(async move { st.login(tickets).await });
+                    }
+                    None => tracing::error!("game_start request has no Steam block; cannot sign in"),
+                }
+            }
+            None => log_unknown("game_start", &frame),
+        }
         for out in GameStartOut::handshake() {
             write_frame(&mut w, &out.encode_to_vec()).await?;
         }
@@ -178,37 +212,55 @@ where
 }
 
 /// `uplay_api_process_ipc_pipe_`: register each game process.
-pub async fn handle_api_process<S>(stream: S, _state: Arc<AppState>) -> std::io::Result<()>
+pub async fn handle_api_process<S>(stream: S, state: Arc<AppState>) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    let _open = GameConnGuard::new(state, false);
     let (mut r, mut w) = tokio::io::split(stream);
     while let Some(frame) = read_frame(&mut r).await? {
-        match ApiProcessIn::decode(frame.as_slice()).ok().and_then(|m| m.register) {
-            Some(reg) => {
+        match ApiProcessIn::decode(frame.as_slice()) {
+            Ok(ApiProcessIn { register: Some(reg) }) => {
                 tracing::info!(product = reg.product_id, pid = reg.pid, api_version = reg.api_version, "game process registered");
                 write_frame(&mut w, &ApiProcessOut::registered().encode_to_vec()).await?;
             }
-            None => log_unknown("uplay_api_process", &frame),
+            Ok(_) => log_unknown("uplay_api_process", &frame),
+            // Registration is the only request seen on this pipe and its reply is constant: answer it
+            // even if a field changed shape, rather than leave the game waiting.
+            Err(_) => {
+                log_unknown("uplay_api_process", &frame);
+                write_frame(&mut w, &ApiProcessOut::registered().encode_to_vec()).await?;
+            }
         }
     }
     Ok(())
 }
 
-struct IpcGuard(Arc<AppState>);
+/// Counts a game connection as open for its lifetime (for the idle-exit timer).
+struct GameConnGuard {
+    state: Arc<AppState>,
+    ipc: bool,
+}
 
-impl IpcGuard {
-    fn new(state: Arc<AppState>) -> Self {
-        state.ipc_served.store(true, Ordering::SeqCst);
-        state.ipc_active.fetch_add(1, Ordering::SeqCst);
-        Self(state)
+impl GameConnGuard {
+    fn new(state: Arc<AppState>, ipc: bool) -> Self {
+        state.game_served.store(true, Ordering::SeqCst);
+        state.game_active.fetch_add(1, Ordering::SeqCst);
+        if ipc {
+            state.ipc_served.store(true, Ordering::SeqCst);
+            state.ipc_active.fetch_add(1, Ordering::SeqCst);
+        }
+        Self { state, ipc }
     }
 }
 
-impl Drop for IpcGuard {
+impl Drop for GameConnGuard {
     fn drop(&mut self) {
-        *self.0.ipc_last_close.lock().unwrap() = Some(Instant::now());
-        self.0.ipc_active.fetch_sub(1, Ordering::SeqCst);
+        *self.state.game_last_close.lock().unwrap() = Some(Instant::now());
+        if self.ipc {
+            self.state.ipc_active.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.state.game_active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -218,7 +270,7 @@ pub async fn handle_ipc<S>(stream: S, state: Arc<AppState>) -> std::io::Result<(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let _open = IpcGuard::new(state.clone());
+    let _open = GameConnGuard::new(state.clone(), true);
     let (mut r, w) = tokio::io::split(stream);
     let w: SharedWriter<S> = Arc::new(tokio::sync::Mutex::new(w));
     while let Some(frame) = read_frame(&mut r).await? {
@@ -286,4 +338,20 @@ where
         log_unknown(&pipe, &frame);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_dumps_hex_only_on_pipes_without_secrets() {
+        let raw = [0x0a, 0x03, b'T', b'K', b'N'];
+        assert!(describe_unknown("uplay_ipc", &raw).hex.is_some());
+        assert!(describe_unknown("uplay_api_process", &raw).hex.is_some());
+        // game_start carries Steam tickets; stub pipes carry unknown content.
+        let gs = describe_unknown("game_start", &raw);
+        assert_eq!((gs.field, gs.len, gs.hex), (Some(1), 5, None));
+        assert_eq!(describe_unknown(r"\\.\pipe\terminal_1_uplay_overlay_ipc_pipe_", &raw).hex, None);
+    }
 }

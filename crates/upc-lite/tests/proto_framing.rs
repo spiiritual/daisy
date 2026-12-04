@@ -131,7 +131,7 @@ fn game_start_in_extracts_steam_block() {
     let info = msg.info().expect("game start info");
     assert_eq!(info.launcher_build, Some(13423));
     assert_eq!(info.product_id, Some(1843));
-    assert_eq!(info.game_args.as_deref(), Some(" -uplay_steam_mode"));
+    assert_eq!(info.game_args.as_deref(), Some(&b" -uplay_steam_mode"[..]));
     let steam = info.steam.as_ref().unwrap();
     assert_eq!(steam.steam_id.as_deref(), Some("7656119800000000"));
     assert_eq!(steam.app_id, Some(359550));

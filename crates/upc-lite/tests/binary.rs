@@ -106,3 +106,44 @@ async fn binary_exits_cleanly_when_pipes_taken() {
     assert!(log.contains("pipe server failed"), "{log}");
     assert!(log.contains("UPC-LITE-MARKER-v1"));
 }
+
+#[test]
+fn default_grace_covers_observed_stage_gap() {
+    // Recon (siege-1 launch): no launcher pipe was connected from 18:59:42 to 19:00:06 (24 s), and
+    // uplay_ipc was closed for 27 s between stages. The grace period must comfortably exceed that.
+    assert!(upc_lite::lifecycle::DEFAULT_GRACE >= Duration::from_secs(60));
+}
+
+#[tokio::test]
+async fn lifecycle_counts_api_process_as_game_present() {
+    use upc_lite::handler::handle_api_process;
+    let ms = Duration::from_millis;
+    let st = state();
+
+    // Stage 1 opens and closes uplay_ipc; stage 2 only holds uplay_api_process.
+    let (ipc_client, ipc_server) = tokio::io::duplex(1024);
+    let ipc = tokio::spawn(handle_ipc(ipc_server, st.clone()));
+    let (api_client, api_server) = tokio::io::duplex(1024);
+    let api = tokio::spawn(handle_api_process(api_server, st.clone()));
+    drop(ipc_client);
+    ipc.await.unwrap().unwrap();
+
+    let early = tokio::time::timeout(ms(300), wait_for_exit(&st, ms(100), ms(150), ms(10))).await;
+    assert!(early.is_err(), "an open uplay_api_process connection means the game is still there");
+
+    drop(api_client);
+    api.await.unwrap().unwrap();
+    let r = tokio::time::timeout(ms(2000), wait_for_exit(&st, ms(100), ms(150), ms(10))).await.unwrap();
+    assert_eq!(r, ExitReason::GameExited);
+}
+
+#[tokio::test]
+async fn lifecycle_startup_timeout_respects_api_process_only_game() {
+    use upc_lite::handler::handle_api_process;
+    let ms = Duration::from_millis;
+    let st = state();
+    let (_api_client, api_server) = tokio::io::duplex(1024);
+    tokio::spawn(handle_api_process(api_server, st.clone()));
+    let r = tokio::time::timeout(ms(400), wait_for_exit(&st, ms(100), ms(150), ms(10))).await;
+    assert!(r.is_err(), "a connected game process is not 'no game connected'");
+}
