@@ -9,8 +9,8 @@ import decode  # noqa: E402
 H = bytes.fromhex
 
 
-def io(data, dir="in", handle="0x1", pipe=r"\\.\pipe\p", t=1.0):
-    return {"ev": "io", "t": t, "pid": 1, "handle": handle, "pipe": pipe, "dir": dir, "data": data}
+def io(data, dir="in", handle="0x1", pipe=r"\\.\pipe\p", t=1.0, pid=1):
+    return {"ev": "io", "t": t, "pid": pid, "handle": handle, "pipe": pipe, "dir": dir, "data": data}
 
 
 class DecodePb(unittest.TestCase):
@@ -41,6 +41,11 @@ class Frames(unittest.TestCase):
     def test_streams_separate_directions(self):
         s = decode.streams([io("01", dir="in"), io("02", dir="out")])
         self.assertEqual(len(s), 2)
+
+    def test_streams_separate_processes(self):
+        # A restarted upc.exe reuses pipe names and often handle values; streams must not merge.
+        s = decode.streams([io("01", pid=10), io("02", pid=20)])
+        self.assertEqual(sorted(s.values()), [H("01"), H("02")])
 
 
 if __name__ == "__main__":

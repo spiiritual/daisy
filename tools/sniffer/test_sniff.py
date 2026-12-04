@@ -56,6 +56,29 @@ class CapturesFixture(unittest.TestCase):
             self.assertEqual([e["data"] for e in io if e["dir"] == "out"], ["0b0a", "0e0d0c"])
             self.assertTrue(all(e["pipe"].endswith("upclite_sniff") for e in io))
 
+    def test_agent_refuses_inside_other_process(self):
+        import frida
+        with tempfile.TemporaryDirectory() as tmp:
+            other = os.path.join(tmp, "notupc.exe")
+            shutil.copy(FIXTURE, other)
+            server = subprocess.Popen([other, "server", "upclite_guard", "1"], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(server.stdout.readline().strip(), "ready")
+                session = frida.get_local_device().attach(server.pid)
+                with open(os.path.join(HERE, "agent.js"), encoding="utf-8") as f:
+                    script = session.create_script(f.read())
+                errors = []
+                script.on("message", lambda m, d: errors.append(m) if m["type"] == "error" else None)
+                try:
+                    script.load()
+                except frida.core.RPCException:
+                    pass
+                session.detach()
+                self.assertTrue(any("refusing" in (m.get("description") or "") for m in errors), errors)
+            finally:
+                server.kill()
+                server.wait()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,19 @@
 """Record named-pipe traffic of Ubisoft Connect's upc.exe as JSONL.
 
-Attaches ONLY to processes named upc.exe (never the game; anti-cheat).
+Attaches ONLY to processes named upc.exe (never the game; anti-cheat):
+- processes are listed with a Toolhelp snapshot, which opens no process handles;
+- before attaching, the target is opened (query-only) and its image name re-checked, and that
+  handle is held through the attach so the pid cannot be reused by another process meanwhile.
 
   python -I tools/sniffer/sniff.py --out captures/x.jsonl --wait    # attach to each upc.exe as it starts
   python -I tools/sniffer/sniff.py --out captures/x.jsonl --pid N   # attach to one running upc.exe
 """
 
 import argparse
+import ctypes
+import ctypes.wintypes as wt
 import json
+import ntpath
 import os
 import sys
 import threading
@@ -17,6 +23,72 @@ import frida
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = "upc.exe"
+
+_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+TH32CS_SNAPPROCESS = 0x2
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+INVALID_HANDLE_VALUE = wt.HANDLE(-1).value
+
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wt.DWORD),
+        ("cntUsage", wt.DWORD),
+        ("th32ProcessID", wt.DWORD),
+        ("th32DefaultHeapID", ctypes.c_size_t),
+        ("th32ModuleID", wt.DWORD),
+        ("cntThreads", wt.DWORD),
+        ("th32ParentProcessID", wt.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wt.DWORD),
+        ("szExeFile", ctypes.c_wchar * 260),
+    ]
+
+
+_k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+_k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+_k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+_k32.OpenProcess.restype = wt.HANDLE
+_k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+_k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+_k32.CloseHandle.argtypes = [wt.HANDLE]
+
+
+def list_processes():
+    """[(pid, image name)] from a Toolhelp snapshot — no process is opened."""
+    snap = _k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == INVALID_HANDLE_VALUE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        out = []
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = _k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            out.append((entry.th32ProcessID, entry.szExeFile))
+            ok = _k32.Process32NextW(snap, ctypes.byref(entry))
+        return out
+    finally:
+        _k32.CloseHandle(snap)
+
+
+def hold_process(pid):
+    """Open pid query-only and verify its image is upc.exe. Returns the open handle (caller closes it);
+    while it is open the pid can't be reused. Raises ValueError for any other process."""
+    h = _k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        raise ValueError(f"cannot open pid {pid}: {ctypes.WinError(ctypes.get_last_error())}")
+    buf = ctypes.create_unicode_buffer(1024)
+    size = wt.DWORD(len(buf))
+    if not _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+        _k32.CloseHandle(h)
+        raise ValueError(f"cannot read image name of pid {pid}")
+    name = ntpath.basename(buf.value)
+    if name.lower() != TARGET:
+        _k32.CloseHandle(h)
+        raise ValueError(f"refusing to attach to {name}")
+    return h
 
 
 def pick_target(procs, pid):
@@ -55,19 +127,20 @@ class Recorder:
 
 
 def attach(device, pid, recorder, on_detached):
-    session = device.attach(pid)
+    """Attach to a verified upc.exe. The pid is held open across the attach so it can't be recycled."""
+    held = hold_process(pid)
+    try:
+        session = device.attach(pid)
+    finally:
+        _k32.CloseHandle(held)
+    session.on("detached", lambda reason, crash: on_detached(pid, reason))
     with open(os.path.join(HERE, "agent.js"), encoding="utf-8") as f:
         script = session.create_script(f.read())
     script.on("message", recorder.on_message)
     script.load()
-    session.on("detached", lambda reason, crash: on_detached(pid, reason))
     recorder.write({"ev": "attached", "t": time.time(), "pid": pid})
     print(f"attached {pid}", flush=True)
     return session
-
-
-def procs(device):
-    return [(p.pid, p.name) for p in device.enumerate_processes()]
 
 
 def main():
@@ -93,19 +166,21 @@ def main():
 
     try:
         if args.pid is not None:
-            sessions.append(attach(device, pick_target(procs(device), args.pid), recorder, detached))
+            sessions.append(attach(device, pick_target(list_processes(), args.pid), recorder, detached))
             live.add(args.pid)
             done.wait()
         else:
             print("waiting for upc.exe ... (Ctrl+C to stop)", flush=True)
             while True:
-                for pid, name in procs(device):
+                for pid, name in list_processes():
                     if name.lower() == TARGET and pid not in live:
                         live.add(pid)
                         try:
-                            sessions.append(attach(device, pick_target([(pid, name)], pid), recorder, detached))
-                        except (frida.ProcessNotFoundError, frida.TransportError) as e:
-                            live.discard(pid)
+                            sessions.append(attach(device, pid, recorder, detached))
+                        except Exception as e:  # process died mid-attach, wrong image, etc. — keep waiting
+                            if not isinstance(e, ValueError):
+                                live.discard(pid)  # transient: retry; ValueError (not upc.exe / no access): don't
+                            recorder.write({"ev": "attach-failed", "t": time.time(), "pid": pid, "detail": str(e)})
                             print(f"attach {pid} failed: {e}", flush=True)
                 time.sleep(0.05)
     except KeyboardInterrupt:

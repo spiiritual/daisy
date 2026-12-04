@@ -68,12 +68,12 @@ def decode_pb(buf):
 
 
 def streams(events):
-    """Concatenate io data per (pipe, handle, dir), in first-seen order."""
+    """Concatenate io data per (pid, pipe, handle, dir), in first-seen order."""
     out = {}
     for e in events:
         if e.get("ev") != "io":
             continue
-        key = (e["pipe"], e["handle"], e["dir"])
+        key = (e["pid"], e["pipe"], e["handle"], e["dir"])
         out[key] = out.get(key, b"") + bytes.fromhex(e["data"])
     return out
 
@@ -130,12 +130,12 @@ def main(path):
     first_t = {}
     for e in events:
         if e.get("ev") == "io":
-            first_t.setdefault((e["pipe"], e["handle"], e["dir"]), (e["t"], e["pid"]))
+            first_t.setdefault((e["pid"], e["pipe"], e["handle"], e["dir"]), e["t"])
         elif e.get("ev") in ("open", "attached", "detached", "agent-error"):
             print(f"# {e['ev']}: " + json.dumps({k: v for k, v in e.items() if k != 'ev'}))
     for key, data in streams(events).items():
-        pipe, handle, direction = key
-        t, pid = first_t[key]
+        pid, pipe, handle, direction = key
+        t = first_t[key]
         scheme = guess_scheme(data)
         print(f"\n=== {pipe} handle={handle} pid={pid} dir={direction} first_t={t:.3f} bytes={len(data)} framing={scheme}")
         frames = split_frames(data, scheme) if scheme != "raw" else [data]

@@ -71,3 +71,8 @@ All named `\\.\pipe\terminal_<session>_<name>` (session 1 here; derive from the 
 5. Whether `TicketPush` (ticket refresh) is sent during long sessions — capture was ~1 minute.
 6. Avatar pixel format (RGBA vs BGRA) and size field layout in `7`.
 7. Whether any of the unused pipes must exist for Siege or `UbisoftGameLauncher` to proceed.
+
+## Sniffer blind spots
+The sniffer sees `ReadFile`/`WriteFile` and completions via `GetOverlappedResult(Ex)` / `GetQueuedCompletionStatus(Ex)`.
+It does **not** see `ReadFileEx` (APC completion) or threadpool I/O completed through `NtRemoveIoCompletion`.
+The Ubisoft pipes captured fine, but a pipe that shows only `out` traffic may be one of those cases.
