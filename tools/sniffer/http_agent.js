@@ -1,6 +1,6 @@
 // Frida agent: forwards the plaintext of UbiServices HTTP exchanges (Host `*ubiservices.ubi.com` or a
 // `/profiles/sessions` path) made by the process it is loaded into (upc.exe only — enforced by sniff_http.py),
-// and reports where a game ticket (`{"enc":"A128CBC"…` JWE) shows up in any decrypted TLS stream (UbiServices
+// records the demux (dmx.upc.ubisoft.com) stream both ways, and reports where a game ticket (`{"enc":"A128CBC"…` JWE) shows up in any decrypted TLS stream (UbiServices
 // or not, e.g. demux). Nothing is logged here: raw bytes go to sniff_http.py, which redacts them before anything
 // is written or printed.
 //
@@ -25,6 +25,11 @@ const FOLLOW_OUT = 2;         // records after a matching request head (a POST b
 const FOLLOW_IN = 8;          // response records followed for non-GET requests
 const CONTEXT_BYTES = 48;     // bytes before a ticket sighting, for sniff_http.py to name the field (then dropped)
 const TICKET_SCAN = 4096;     // max ticket length measured
+// demux (dmx.upc.ubisoft.com): every record both ways, so sniff_http.py can rebuild its u32-BE framed protobufs.
+// sniff_http.py may prepend `const DMX_HOSTS = [...]` (empty array disables); default is the real server.
+const DMX = (typeof DMX_HOSTS !== 'undefined' ? DMX_HOSTS : ['dmx.upc.ubisoft.com']).map((h) => h.toLowerCase());
+const DMX_RECORD_CAP = 65536;         // per record
+const DMX_TOTAL_CAP = 4 * 1024 * 1024; // per connection and direction; past this (a download?) stop forwarding
 
 function now() { return Date.now() / 1000; }
 function hex(s) { return Array.from(s).map((c) => ('0' + c.charCodeAt(0).toString(16)).slice(-2)).join(' '); }
@@ -46,6 +51,15 @@ function matches(p, n) {
 const hosts = new Map();    // ctx id -> TLS target name
 const follow = new Map();   // ctx id -> {out, in, inBytes}
 const lastReq = new Map();  // ctx id -> first line of the last request seen on it (only for matching ctxs)
+const dmx = new Map();      // ctx id -> {out: bytes forwarded, in: bytes forwarded} for demux connections
+
+function forwardDmx(ctx, dir, b) {
+  const d = dmx.get(ctx);
+  if (d[dir] >= DMX_TOTAL_CAP) return;
+  const n = Math.min(b.n, DMX_RECORD_CAP, DMX_TOTAL_CAP - d[dir]);
+  d[dir] += n;
+  send({ ev: 'dmx', t: now(), ctx, dir, truncated: n < b.n, capped: d[dir] >= DMX_TOTAL_CAP }, b.p.readByteArray(n));
+}
 
 function ctxId(ph) {
   if (ph.isNull()) return null;
@@ -78,7 +92,9 @@ function firstLine(p, n) {
 
 function onEncrypt(ctx, desc) {
   if (ctx === null) return;
+  const isDmx = dmx.has(ctx);
   for (const b of dataBuffers(desc)) {
+    if (isDmx) forwardDmx(ctx, 'out', b);
     let f = follow.get(ctx);
     if (matches(b.p, b.n)) {
       const line = firstLine(b.p, b.n);
@@ -110,7 +126,9 @@ function measureTicket(p, max) {
 function onDecrypt(ctx, desc) {
   if (ctx === null) return;
   const f = follow.get(ctx);
+  const isDmx = dmx.has(ctx);
   for (const b of dataBuffers(desc)) {
+    if (isDmx) forwardDmx(ctx, 'in', b);
     for (const m of scan(b.p, b.n, TICKET)) {
       const off = m.address.sub(b.p).toInt32();
       const before = Math.min(off, CONTEXT_BYTES);
@@ -147,7 +165,12 @@ function hookSchannel(m) {
       },
       onLeave() {
         const id = ctxId(this.newCtx);
-        if (id !== null && this.target) hosts.set(id, this.target);
+        if (id === null || !this.target) return;
+        hosts.set(id, this.target);
+        if (!dmx.has(id) && DMX.indexOf(this.target.toLowerCase()) >= 0) {
+          dmx.set(id, { out: 0, in: 0 });
+          send({ ev: 'dmx-open', t: now(), ctx: id, host: this.target });
+        }
       },
     });
   }

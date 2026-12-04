@@ -12,7 +12,10 @@ never the game. The agent (http_agent.js) forwards only exchanges with a `*ubise
   names, JSON body summarised the same way (error `message`/`errorCode` kept);
 - ticket-seen: wherever a game-ticket JWE (`{"enc":"A128CBC"…`) appears in ANY decrypted TLS stream (UbiServices,
   demux, ...): the TLS server name, the last UbiServices request on that connection, the ticket's length, and the
-  JSON key / protobuf field holding it. Never the ticket itself.
+  JSON key / protobuf field holding it. Never the ticket itself;
+- dmx: every u32-BE framed protobuf message on TLS connections to dmx.upc.ubisoft.com (Ubisoft's demux), both ways,
+  decoded schema-less with only small integers and identifier-like names (service names, versions) kept; tickets,
+  ids, emails, keys and any other string or blob are reduced to their length.
 
   python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --wait    # attach to each upc.exe as it starts
   python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --pid N   # attach to one running upc.exe
@@ -29,6 +32,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+from decode import decode_pb  # noqa: E402
 from sniff import TARGET, _k32, hold_process, list_processes, pick_target  # noqa: E402
 
 AGENT = os.path.join(HERE, "http_agent.js")
@@ -266,6 +270,114 @@ def ticket_sighting(ev, before):
     return out
 
 
+# ───────────────────────────── demux (dmx.upc.ubisoft.com) ─────────────────────────────
+
+DMX_MAX_FRAME = 8 * 1024 * 1024
+# Kept as-is: lowercase identifiers with a separator (service/method names; usernames with capitals are not),
+# version numbers, and a few plain words demux is known to use.
+NAME = re.compile(r"[a-z][a-z0-9_.:/-]{0,47}")
+VERSION = re.compile(r"[0-9]+(\.[0-9]+){1,3}")
+PLAIN_NAMES = {"ubiservices", "ownership", "friends", "utility", "party", "store", "download", "chat", "presence",
+               "uplay", "steam", "prod", "pc", "windows", "win32", "win64", "denuvo", "playtime", "achievements"}
+CDKEY = re.compile(r"[A-Z0-9]{4,5}(-[A-Z0-9]{4,5}){2,}")
+HEXISH = re.compile(r"[0-9a-fA-F]{16,}")
+
+
+def redact_str(b):
+    """A protobuf string/bytes value -> itself only if it is a short identifier-like name, else a description."""
+    n = len(b)
+    try:
+        s = b.decode("ascii")
+    except UnicodeDecodeError:
+        return f"<bytes len={n}>"
+    if s.startswith(("eyJ", "ewog")) or s.count(".") >= 2 and n >= 100:
+        return f"<jwe len={n}>"
+    if UUID.fullmatch(s):
+        return "<uuid>"
+    if "@" in s:
+        return f"<email len={n}>"
+    if CDKEY.fullmatch(s):
+        return "<cdkey>"
+    if HEXISH.fullmatch(s):
+        return f"<hex len={n}>"
+    if NAME.fullmatch(s) and any(c in s for c in "_.:/") or VERSION.fullmatch(s) or s in PLAIN_NAMES:
+        return s  # e.g. "ownership_service", "client.configuration", "1.2.0"
+    return f"<str len={n}>"
+
+
+def _plausible(fields):
+    """Reject accidental parses of opaque blobs (ciphertext, keys) as protobuf."""
+    return all(1 <= num <= 64 and wire in (0, 2) for num, wire, _ in fields)
+
+
+def redact_pb(fields):
+    """decode_pb output -> JSON-friendly [[field, value], ...] with secrets reduced to descriptions."""
+    out = []
+    for num, wire, value in fields:
+        if isinstance(value, list):
+            out.append([num, redact_pb(value) if _plausible(value) else "<bytes>"])
+        elif isinstance(value, (bytes, bytearray)):
+            out.append([num, redact_str(bytes(value))])
+        elif wire == 0 and value < 2 ** 32:
+            out.append([num, value])
+        else:
+            out.append([num, "<int64>" if wire == 0 else f"<fixed{64 if wire == 1 else 32}>"])
+    return out
+
+
+def render_pb(tree, indent="  "):
+    lines = []
+    for num, value in tree:
+        if isinstance(value, list):
+            lines.append(f"{indent}{num} {{")
+            lines.extend(render_pb(value, indent + "  "))
+            lines.append(f"{indent}}}")
+        else:
+            lines.append(f"{indent}{num}: {value}")
+    return lines
+
+
+def decode_frame(frame):
+    fields = decode_pb(frame) if frame else []
+    if fields is None or not _plausible(fields):
+        return None
+    return redact_pb(fields)
+
+
+class DmxAssembler:
+    """Rebuilds u32-BE length-prefixed frames per (connection, direction) from the agent's TLS records and emits
+    each one decoded and redacted. Raw bytes are held only until their frame is complete."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.bufs = {}
+        self.dead = set()
+
+    def feed(self, ctx, direction, data):
+        k = (ctx, direction)
+        if k in self.dead:
+            return
+        buf = self.bufs.get(k, b"") + data
+        while len(buf) >= 4:
+            n = int.from_bytes(buf[:4], "big")
+            if n > DMX_MAX_FRAME:
+                self.emit({"ev": "dmx-desync", "ctx": ctx, "dir": direction, "claimed": n})
+                self.dead.add(k)
+                self.bufs.pop(k, None)
+                return
+            if len(buf) < 4 + n:
+                break
+            frame, buf = buf[4:4 + n], buf[4 + n:]
+            tree = decode_frame(frame)
+            ev = {"ev": "dmx", "ctx": ctx, "dir": direction, "len": n}
+            if tree is None:
+                ev["opaque"] = True
+            else:
+                ev["pb"] = tree
+            self.emit(ev)
+        self.bufs[k] = buf
+
+
 class Assembler:
     """Collects the agent's raw TLS plaintext per (context, direction) and emits redacted messages.
     Raw bytes live only in memory here and are dropped as soon as a message is redacted."""
@@ -313,6 +425,7 @@ class Recorder:
         self.out = open(out_path, "a", encoding="utf-8")
         self.lock = threading.RLock()
         self.tls = Assembler(lambda msg: self.write({"ev": "http", **msg}))
+        self.dmx = DmxAssembler(self.write)
 
     def write(self, event):
         event.setdefault("t", time.time())
@@ -321,6 +434,13 @@ class Recorder:
             self.out.flush()
             if event.get("kind") in ("request", "response"):
                 print(json.dumps(event, indent=1), flush=True)
+            elif event.get("ev") == "dmx":
+                what = "opaque" if event.get("opaque") else ""
+                print(f"dmx {event['dir']:>3} {event['len']} bytes {what}", flush=True)
+                if event.get("pb"):
+                    print("\n".join(render_pb(event["pb"])), flush=True)
+            elif event.get("ev") in ("ticket-seen", "dmx-open", "dmx-desync"):
+                print(json.dumps(event), flush=True)
 
     def on_message(self, message, data):
         if message["type"] == "error":
@@ -332,6 +452,11 @@ class Recorder:
         kind = ev.get("ev")
         data = data or b""
         with self.lock:
+            if kind == "dmx":
+                self.dmx.feed(ev["ctx"], ev["dir"], data)
+                if ev.get("capped"):
+                    self.write({"ev": "dmx-capped", "ctx": ev["ctx"], "dir": ev["dir"]})
+                return
             if kind == "tls":
                 self.tls.feed(ev["ctx"], ev["dir"], data, ev.get("start", False))
                 if ev.get("start") and ev.get("host"):
@@ -352,15 +477,19 @@ class Recorder:
             self.tls.flush()
 
 
-def attach(device, pid, recorder, on_detached):
+def agent_source(dmx_hosts):
+    with open(AGENT, encoding="utf-8") as f:
+        return f"const DMX_HOSTS = {json.dumps(list(dmx_hosts))};\n" + f.read()
+
+
+def attach(device, pid, recorder, on_detached, dmx_hosts=("dmx.upc.ubisoft.com",)):
     held = hold_process(pid)
     try:
         session = device.attach(pid)
     finally:
         _k32.CloseHandle(held)
     session.on("detached", lambda reason, crash: on_detached(pid, reason))
-    with open(AGENT, encoding="utf-8") as f:
-        script = session.create_script(f.read())
+    script = session.create_script(agent_source(dmx_hosts))
     script.on("message", recorder.on_message)
     script.load()
     recorder.write({"ev": "attached", "pid": pid})
@@ -376,7 +505,10 @@ def main():
     mode = ap.add_mutually_exclusive_group(required=True)
     mode.add_argument("--pid", type=int)
     mode.add_argument("--wait", action="store_true")
+    ap.add_argument("--no-dmx", action="store_true", help="don't record the demux stream")
+    ap.add_argument("--dmx-host", action="append", help=argparse.SUPPRESS)  # tests: treat this TLS host as demux
     args = ap.parse_args()
+    dmx_hosts = [] if args.no_dmx else (args.dmx_host or ["dmx.upc.ubisoft.com"])
 
     device = frida.get_local_device()
     recorder = Recorder(args.out)
@@ -394,7 +526,7 @@ def main():
 
     try:
         if args.pid is not None:
-            sessions.append(attach(device, pick_target(list_processes(), args.pid), recorder, detached))
+            sessions.append(attach(device, pick_target(list_processes(), args.pid), recorder, detached, dmx_hosts))
             live.add(args.pid)
             done.wait()
         else:
@@ -404,7 +536,7 @@ def main():
                     if name.lower() == TARGET and pid not in live:
                         live.add(pid)
                         try:
-                            sessions.append(attach(device, pid, recorder, detached))
+                            sessions.append(attach(device, pid, recorder, detached, dmx_hosts))
                         except Exception as e:
                             if not isinstance(e, ValueError):
                                 live.discard(pid)

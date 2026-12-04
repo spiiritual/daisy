@@ -126,6 +126,14 @@ and length of the credential, JSON body keys, and the response status, error mes
   and stops observing module loads once hooked. It also reports every place a game-ticket JWE (`{"enc":"A128CBC"…`)
   appears in any decrypted TLS stream (with the TLS server name and the field holding it), to find where `InitRsp.8`
   comes from.
+- **`InitRsp.8` comes from demux.** The third capture saw the 684-character game ticket in a 712-byte response from
+  `dmx.upc.ubisoft.com`, as protobuf field `2` (length 684) at offset 28. To get the exchange that produces it,
+  `sniff_http.py` now also records the demux stream (on by default; `--no-dmx` turns it off). Records on TLS
+  connections whose Schannel server name is `dmx.upc.ubisoft.com` are forwarded both ways (≤ 64 KB per record,
+  ≤ 4 MB per connection and direction) and rebuilt into u32-BE length-prefixed frames. Each frame is decoded
+  schema-less. Only small integers, lowercase service/method names and version numbers are kept as they are.
+  Everything else becomes a description: tickets (`<jwe len=N>`), UUIDs, emails, CD keys, hex ids, other strings,
+  binary blobs and 64-bit integers.
 - **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
   `clientIpCountry`.
 - **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`

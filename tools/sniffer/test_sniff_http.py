@@ -122,6 +122,94 @@ class TicketSighting(unittest.TestCase):
         assert_no_secrets(self, json.dumps(r))
 
 
+def pb_varint(v):
+    out = b""
+    while True:
+        b, v = v & 0x7F, v >> 7
+        out += bytes([b | (0x80 if v else 0)])
+        if not v:
+            return out
+
+
+def pb(*fields):
+    """Tiny protobuf encoder: (num, int) -> varint, (num, bytes/str) -> length-delimited."""
+    out = b""
+    for num, v in fields:
+        if isinstance(v, int):
+            out += pb_varint(num << 3) + pb_varint(v)
+        else:
+            v = v.encode() if isinstance(v, str) else v
+            out += pb_varint(num << 3 | 2) + pb_varint(len(v)) + v
+    return out
+
+
+def be32(msg):
+    return len(msg).to_bytes(4, "big") + msg
+
+
+FAKE_UUID = "11111111-2222-3333-4444-555555555555"
+FAKE_CDKEY = "ABCD-EFGH-JKLM-NPQR"
+FAKE_USER = "FIVE4i_SOMEONE"
+FAKE_STEAMID = 76561190000000001
+
+
+class Demux(unittest.TestCase):
+    def frames(self):
+        hello = pb((1, 7), (2, pb((1, "ownership_service"), (2, "1.2.0"), (3, 42))))
+        ticket = pb((1, pb((1, 9), (2, GAME_TICKET))), (3, EMAIL), (4, FAKE_UUID), (5, FAKE_CDKEY), (6, FAKE_USER),
+                    (7, FAKE_STEAMID), (8, BODY_SECRET), (9, "0123456789abcdef0123"))
+        return hello, ticket
+
+    def test_reassembles_split_frames_and_redacts(self):
+        out = []
+        d = sniff_http.DmxAssembler(out.append)
+        hello, ticket = self.frames()
+        stream = be32(hello) + be32(ticket)
+        for i in range(0, len(stream), 3):  # worst case: 3-byte records, splitting length prefixes too
+            d.feed("c", "in", stream[i:i + 3])
+        self.assertEqual([e["len"] for e in out], [len(hello), len(ticket)])
+        self.assertEqual(out[0]["pb"], [[1, 7], [2, [[1, "ownership_service"], [2, "1.2.0"], [3, 42]]]])
+        self.assertEqual(out[1]["pb"], [
+            [1, [[1, 9], [2, f"<jwe len={len(GAME_TICKET)}>"]]],
+            [3, f"<email len={len(EMAIL)}>"], [4, "<uuid>"], [5, "<cdkey>"], [6, f"<str len={len(FAKE_USER)}>"],
+            [7, "<int64>"], [8, f"<str len={len(BODY_SECRET)}>"], [9, "<hex len=20>"]])
+        text = json.dumps(out) + "\n".join(sniff_http.render_pb(out[1]["pb"]))
+        assert_no_secrets(self, text)
+        for secret in (FAKE_UUID, FAKE_CDKEY, FAKE_USER, str(FAKE_STEAMID), "eyJlbmMi"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(d.bufs[("c", "in")], b"")
+
+    def test_directions_are_independent(self):
+        out = []
+        d = sniff_http.DmxAssembler(out.append)
+        a, b = be32(pb((1, 1))), be32(pb((1, 2)))
+        d.feed("c", "out", a[:3])
+        d.feed("c", "in", b)
+        d.feed("c", "out", a[3:])
+        self.assertEqual([(e["dir"], e["pb"]) for e in out], [("in", [[1, 2]]), ("out", [[1, 1]])])
+
+    def test_opaque_and_desync(self):
+        out = []
+        d = sniff_http.DmxAssembler(out.append)
+        d.feed("c", "in", be32(bytes([0xFF, 0xFF, 0xFF])))  # not protobuf
+        self.assertTrue(out[0]["opaque"])
+        self.assertNotIn("pb", out[0])
+        d.feed("c", "in", b"HTTP/1.1 200 OK\r\n")  # not a demux stream at all
+        d.feed("c", "in", be32(pb((1, 1))))
+        self.assertEqual(out[1]["ev"], "dmx-desync")
+        self.assertEqual(len(out), 2, "nothing more is decoded on a desynced stream")
+
+    def test_blob_that_happens_to_parse_is_not_trusted(self):
+        # A binary value that parses as protobuf with silly field numbers must not be shown as a tree of numbers.
+        blob = pb_varint(900 << 3) + pb_varint(123456)
+        tree = sniff_http.decode_frame(pb((1, blob)))
+        self.assertEqual(tree, [[1, "<bytes>"]])
+
+    def test_agent_source_sets_hosts(self):
+        src = sniff_http.agent_source(["dmx.example"])
+        self.assertTrue(src.startswith('const DMX_HOSTS = ["dmx.example"];\n'))
+
+
 class Assembly(unittest.TestCase):
     def test_split_records(self):
         out = []
@@ -241,7 +329,7 @@ class EndToEnd(unittest.TestCase):
             try:
                 self.assertEqual(child.stdout.readline().strip(), "ready")
                 sniffer = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "sniff_http.py"), "--pid",
-                                            str(child.pid), "--out", cap], stdout=subprocess.PIPE, text=True)
+                                            str(child.pid), "--out", cap, "--dmx-host", "127.0.0.1"], stdout=subprocess.PIPE, text=True)
                 self.assertTrue(sniffer.stdout.readline().startswith("attached"))
                 child.stdin.write("go\n")
                 child.stdin.flush()
@@ -283,6 +371,10 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(seen_t[0]["length"], len(GAME_TICKET))
             self.assertEqual(seen_t[0]["last_request"], "POST /v3/profiles/sessions")
             self.assertTrue(seen_t[0]["host"].startswith("127.0.0.1"), seen_t[0])
+            # Treating this TLS server as demux: its records are forwarded both ways; HTTP isn't u32-framed, so each
+            # direction desyncs on its first bytes (and nothing of it is decoded or written).
+            self.assertTrue(any(e["ev"] == "dmx-open" for e in events), events)
+            self.assertEqual({e["dir"] for e in events if e["ev"] == "dmx-desync"}, {"in", "out"}, events)
 
 
 class AgentGuard(unittest.TestCase):
