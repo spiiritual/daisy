@@ -1,54 +1,54 @@
 // Frida agent: forwards the plaintext of UbiServices HTTP exchanges (Host `*ubiservices.ubi.com` or a
-// `/profiles/sessions` path) made by the process
-// it is loaded into (upc.exe only — enforced by sniff_http.py). Nothing is logged here: raw bytes go to
-// sniff_http.py, which redacts them before anything is written or printed.
+// `/profiles/sessions` path) made by the process it is loaded into (upc.exe only — enforced by sniff_http.py),
+// and reports where a game ticket (`{"enc":"A128CBC"…` JWE) shows up in any decrypted TLS stream (UbiServices
+// or not, e.g. demux). Nothing is logged here: raw bytes go to sniff_http.py, which redacts them before anything
+// is written or printed.
 //
-// Two independent taps, so whichever stack upc.exe uses is seen:
-//  - Schannel (sspicli.dll EncryptMessage / DecryptMessage): TLS plaintext of any HTTP/1.x client on top of SSPI
-//    (WinHTTP, libcurl-with-schannel, hand-rolled). A TLS context is followed once a request on it matches.
-//  - WinHTTP (WinHttpOpen / Connect / OpenRequest / AddRequestHeaders / SendRequest / WriteData): the request as
-//    the app built it, readable even if the wire protocol were HTTP/2.
+// Overhead matters: upc.exe has a start-up race (`FATAL Cannot switch modes after logging in` when its sign-in
+// finishes before its start-up thread, which also makes HTTPS requests). Slowing that thread's TLS calls with heavy
+// hooks made upc.exe abort. So the hot path does native scans only (Memory.scanSync), forwards request heads, follows
+// responses only for non-GET requests, and caps every copy.
+//
+// Taps: Schannel (sspicli.dll InitializeSecurityContext for the server name, EncryptMessage / DecryptMessage for
+// plaintext) and WinHTTP (request APIs), whichever upc.exe uses.
 
 if (Process.mainModule.name.toLowerCase() !== 'upc.exe') {
   throw new Error('refusing to run inside ' + Process.mainModule.name);
 }
 
 const PS = Process.pointerSize;
-const NEEDLES = ['/profiles/sessions', 'ubiservices.ubi.com'];
 const SECBUFFER_DATA = 1;
-const FOLLOW_OUT = 4;   // TLS records after the matching request line (body may be a separate record)
-const FOLLOW_IN = 8;    // TLS records of the response
+const HEAD_SCAN = 2048;       // the request line and Host header are in the first record's first bytes
+const OUT_CAP = 8192;         // bytes forwarded per outgoing record
+const IN_CAP = 65536;         // bytes forwarded per followed response
+const FOLLOW_OUT = 2;         // records after a matching request head (a POST body can be its own record)
+const FOLLOW_IN = 8;          // response records followed for non-GET requests
+const CONTEXT_BYTES = 48;     // bytes before a ticket sighting, for sniff_http.py to name the field (then dropped)
+const TICKET_SCAN = 4096;     // max ticket length measured
 
 function now() { return Date.now() / 1000; }
+function hex(s) { return Array.from(s).map((c) => ('0' + c.charCodeAt(0).toString(16)).slice(-2)).join(' '); }
 
-const needleBytes = NEEDLES.map((n) => Array.from(n).map((c) => c.charCodeAt(0)));
-function containsOne(bytes, nb) {
-  // Only the head of a request can carry the path or Host header.
-  const lim = Math.min(bytes.length, 16384) - nb.length;
-  outer: for (let i = 0; i <= lim; i++) {
-    for (let j = 0; j < nb.length; j++) {
-      if (bytes[i + j] !== nb[j]) continue outer;
-    }
-    return true;
-  }
-  return false;
+const NEEDLES = ['ubiservices.ubi.com', '/profiles/sessions'].map(hex);
+// base64 of `{"enc":"A128CBC` — the header every game-ticket JWE starts with (a public constant, not a secret).
+const TICKET = hex('eyJlbmMiOiJBMTI4Q0JD');
+
+function scan(p, n, pattern) {
+  try { return Memory.scanSync(p, n, pattern); } catch (e) { return []; }
 }
-function contains(bytes) { return needleBytes.some((nb) => containsOne(bytes, nb)); }
-function matchesText(s) { return !!s && NEEDLES.some((n) => s.toLowerCase().indexOf(n) >= 0); }
-
-function startsWith(bytes, s) {
-  if (bytes.length < s.length) return false;
-  for (let i = 0; i < s.length; i++) if (bytes[i] !== s.charCodeAt(i)) return false;
-  return true;
+function matches(p, n) {
+  const len = Math.min(n, HEAD_SCAN);
+  return NEEDLES.some((pat) => scan(p, len, pat).length > 0);
 }
 
 // ───────────────────────────── Schannel ─────────────────────────────
 
-const follow = new Map();   // ctx id -> {out: remaining, in: remaining}
-const sawH2 = new Set();
+const hosts = new Map();    // ctx id -> TLS target name
+const follow = new Map();   // ctx id -> {out, in, inBytes}
+const lastReq = new Map();  // ctx id -> first line of the last request seen on it (only for matching ctxs)
 
 function ctxId(ph) {
-  if (ph.isNull()) return 'null';
+  if (ph.isNull()) return null;
   return ph.readPointer().toString() + ':' + ph.add(PS).readPointer().toString();
 }
 
@@ -58,58 +58,115 @@ function dataBuffers(desc) {
   if (desc.isNull()) return out;
   const n = desc.add(4).readU32();
   const arr = desc.add(8).readPointer();
+  if (arr.isNull()) return out;
   const stride = 8 + PS;
   for (let i = 0; i < n && i < 16; i++) {
     const b = arr.add(i * stride);
     const cb = b.readU32();
     const type = b.add(4).readU32() & 0x0fffffff;  // strip SECBUFFER_READONLY etc.
     const pv = b.add(8).readPointer();
-    if (type === SECBUFFER_DATA && cb > 0 && !pv.isNull()) out.push(pv.readByteArray(cb));
+    if (type === SECBUFFER_DATA && cb > 0 && !pv.isNull()) out.push({ p: pv, n: cb });
   }
   return out;
 }
 
+function firstLine(p, n) {
+  const len = Math.min(n, 256);
+  const nl = scan(p, len, '0d 0a');
+  return p.readCString(nl.length ? nl[0].address.sub(p).toInt32() : len);  // ASCII request line
+}
+
 function onEncrypt(ctx, desc) {
-  for (const buf of dataBuffers(desc)) {
-    const bytes = new Uint8Array(buf);
-    if (!sawH2.has(ctx) && startsWith(bytes, 'PRI * HTTP/2')) {
-      sawH2.add(ctx);
-      send({ ev: 'http2', t: now(), ctx });  // headers would be HPACK: rely on the WinHTTP tap instead
-    }
+  if (ctx === null) return;
+  for (const b of dataBuffers(desc)) {
     let f = follow.get(ctx);
-    if (contains(bytes)) {
-      f = { out: FOLLOW_OUT + 1, in: FOLLOW_IN };
+    if (matches(b.p, b.n)) {
+      const line = firstLine(b.p, b.n);
+      const isGet = line.startsWith('GET ') || line.startsWith('HEAD ');
+      f = { out: FOLLOW_OUT, in: isGet ? 0 : FOLLOW_IN, inBytes: 0 };
       follow.set(ctx, f);
-      send({ ev: 'tls', t: now(), ctx, dir: 'out', start: true }, buf);
-      f.out--;
+      lastReq.set(ctx, line);
+      send({ ev: 'tls', t: now(), ctx, host: hosts.get(ctx) || null, dir: 'out', start: true },
+        b.p.readByteArray(Math.min(b.n, OUT_CAP)));
     } else if (f && f.out > 0) {
       f.out--;
-      send({ ev: 'tls', t: now(), ctx, dir: 'out' }, buf);
+      send({ ev: 'tls', t: now(), ctx, dir: 'out' }, b.p.readByteArray(Math.min(b.n, OUT_CAP)));
     }
   }
 }
 
-function onDecrypt(ctx, desc) {
-  const f = follow.get(ctx);
-  if (!f || f.in <= 0) return;
-  for (const buf of dataBuffers(desc)) {
-    if (f.in <= 0) break;
-    f.in--;
-    send({ ev: 'tls', t: now(), ctx, dir: 'in' }, buf);
+function measureTicket(p, max) {
+  // Length of the base64url/JWE run starting at p (rare: only runs on a sighting).
+  const bytes = new Uint8Array(p.readByteArray(max));
+  let i = 0;
+  for (; i < bytes.length; i++) {
+    const c = bytes[i];
+    const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 45 || c === 95 || c === 46;
+    if (!ok) break;
   }
-  if (f.in <= 0 && f.out <= 0) follow.delete(ctx);
+  return i;
+}
+
+function onDecrypt(ctx, desc) {
+  if (ctx === null) return;
+  const f = follow.get(ctx);
+  for (const b of dataBuffers(desc)) {
+    for (const m of scan(b.p, b.n, TICKET)) {
+      const off = m.address.sub(b.p).toInt32();
+      const before = Math.min(off, CONTEXT_BYTES);
+      send({ ev: 'ticket-seen', t: now(), ctx, host: hosts.get(ctx) || null, last_request: lastReq.get(ctx) || null,
+        offset: off, record_len: b.n, length: measureTicket(m.address, Math.min(b.n - off, TICKET_SCAN)) },
+        before > 0 ? m.address.sub(before).readByteArray(before) : null);
+    }
+    if (f && f.in > 0 && f.inBytes < IN_CAP) {
+      f.in--;
+      const n = Math.min(b.n, IN_CAP - f.inBytes);
+      f.inBytes += n;
+      send({ ev: 'tls', t: now(), ctx, dir: 'in' }, b.p.readByteArray(n));
+    }
+  }
+}
+
+function hookSchannel(m) {
+  const enc = m.findExportByName('EncryptMessage');
+  const dec = m.findExportByName('DecryptMessage');
+  if (enc) Interceptor.attach(enc, { onEnter(args) { onEncrypt(ctxId(args[0]), args[2]); } });
+  if (dec) {
+    Interceptor.attach(dec, {
+      onEnter(args) { this.ctx = ctxId(args[0]); this.desc = args[1]; },
+      onLeave(r) { if (r.toInt32() === 0) onDecrypt(this.ctx, this.desc); },  // SEC_E_OK only
+    });
+  }
+  for (const [name, wide] of [['InitializeSecurityContextW', true], ['InitializeSecurityContextA', false]]) {
+    const a = m.findExportByName(name);
+    if (!a) continue;
+    Interceptor.attach(a, {
+      onEnter(args) {
+        this.target = args[2].isNull() ? null : (wide ? args[2].readUtf16String() : args[2].readCString());
+        this.newCtx = args[8];
+      },
+      onLeave() {
+        const id = ctxId(this.newCtx);
+        if (id !== null && this.target) hosts.set(id, this.target);
+      },
+    });
+  }
+  return { encrypt: !!enc, decrypt: !!dec };
 }
 
 // ───────────────────────────── WinHTTP ─────────────────────────────
 
 const sessions = new Map();  // hSession -> user agent
 const connects = new Map();  // hConnect -> {host, port, ua}
-const requests = new Map();  // hRequest (only for matching paths) -> {verb, path, host, port, ua, headers: []}
+const requests = new Map();  // hRequest (only for matching requests) -> {verb, path, host, port, ua, headers: []}
 
 function wstr(p, len) {
   if (p.isNull()) return null;
   const n = len === undefined || len === 0xffffffff || len < 0 ? -1 : len;
   return p.readUtf16String(n);
+}
+function matchesText(s) {
+  return !!s && ['ubiservices.ubi.com', '/profiles/sessions'].some((n) => s.toLowerCase().indexOf(n) >= 0);
 }
 
 function hookWinHttp(m) {
@@ -148,7 +205,7 @@ function hookWinHttp(m) {
       if (!q) return;
       const extra = wstr(args[1], args[2].toUInt32());
       if (extra) q.headers.push(extra);
-      const n = args[4].toUInt32();
+      const n = Math.min(args[4].toUInt32(), OUT_CAP);
       const body = !args[3].isNull() && n > 0 ? args[3].readByteArray(n) : null;
       send({ ev: 'winhttp', t: now(), req: args[0].toString(), verb: q.verb, path: q.path, host: q.host, port: q.port,
         ua: q.ua, secure: q.secure, headers: q.headers.join('\r\n'), total: args[5].toUInt32() }, body);
@@ -157,7 +214,7 @@ function hookWinHttp(m) {
   at('WinHttpWriteData', {
     onEnter(args) {
       if (!requests.has(args[0].toString())) return;
-      const n = args[2].toUInt32();
+      const n = Math.min(args[2].toUInt32(), OUT_CAP);
       if (n > 0) send({ ev: 'winhttp-data', t: now(), req: args[0].toString() }, args[1].readByteArray(n));
     },
   });
@@ -171,29 +228,19 @@ function hookWinHttp(m) {
 
 // ───────────────────────────── install ─────────────────────────────
 
+const WANT = ['sspicli.dll', 'winhttp.dll'];
 const hooked = new Set();
+let observer = null;
 function install(m) {
   const name = m.name.toLowerCase();
-  if (hooked.has(name)) return;
-  if (name === 'sspicli.dll') {
-    hooked.add(name);
-    const enc = m.findExportByName('EncryptMessage');
-    const dec = m.findExportByName('DecryptMessage');
-    if (enc) Interceptor.attach(enc, { onEnter(args) { onEncrypt(ctxId(args[0]), args[2]); } });
-    if (dec) {
-      Interceptor.attach(dec, {
-        onEnter(args) { this.ctx = ctxId(args[0]); this.desc = args[1]; },
-        onLeave(r) { if (r.toInt32() === 0) onDecrypt(this.ctx, this.desc); },  // SEC_E_OK only
-      });
-    }
-    send({ ev: 'hooked', t: now(), module: name, encrypt: !!enc, decrypt: !!dec });
-  } else if (name === 'winhttp.dll') {
-    hooked.add(name);
-    hookWinHttp(m);
-    send({ ev: 'hooked', t: now(), module: name });
-  }
+  if (hooked.has(name) || WANT.indexOf(name) < 0) return;
+  hooked.add(name);
+  if (name === 'sspicli.dll') send({ ev: 'hooked', t: now(), module: name, ...hookSchannel(m) });
+  else { hookWinHttp(m); send({ ev: 'hooked', t: now(), module: name }); }
+  // Once everything is hooked, stop running JS on every DLL load in the process.
+  if (observer !== null && hooked.size === WANT.length) { observer.detach(); observer = null; }
 }
 
 for (const m of Process.enumerateModules()) install(m);
-Process.attachModuleObserver({ onAdded(m) { install(m); } });
+if (hooked.size < WANT.length) observer = Process.attachModuleObserver({ onAdded(m) { install(m); } });
 send({ ev: 'agent-ready', t: now(), pid: Process.id, arch: Process.arch });

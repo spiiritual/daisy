@@ -113,8 +113,19 @@ and length of the credential, JSON body keys, and the response status, error mes
   "typ":"JWE",…}`), not the ≈3.5k-character launcher ticket, and the capture showed no second `/profiles/sessions` call.
   Until the call that mints it is known, upc-lite passes the launcher ticket. The sniffer now records every UbiServices
   request, so one more run with the real `upc.exe` (through Siege reaching the menu) shows which call returns it.
-  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`
-  (seen in `siege-1`, together with `InitRsp.11`–`23`, which upc-lite doesn't send yet).
+  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`.
+  The rest of `InitRsp.11`–`23` in `siege-1` (upc-lite doesn't send these yet): `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
+  `15 {1: 1, 2: 3}`, `16 {1: int, 2: int, 3: 1065353216 (= 1.0f)}`, `17` save-game directory (string, profile id in the
+  path), `18 {1: repeated UUIDs, 2: 1}`, `19 {1: 1, 2: 0}`, `20 {2: 1}`, `21 {1: repeated UUIDs, 2: 1}`, `22 {1: app id}`,
+  `23` empty.
+- **Sniffing caveat (upc.exe start-up race):** upc.exe aborts with `FATAL DataUser.cpp: Cannot switch modes after
+  logging in` when its Steam sign-in finishes before its start-up thread logs `Client launched` (every good run in
+  `launcher_log.txt` has `Client launched` first). That start-up thread makes its own UbiServices GETs (`connecturls`,
+  space `parameters`, 11–15 KB responses); an agent that forwarded those responses slowed it enough to lose the race.
+  `http_agent.js` therefore scans natively, forwards only request heads, follows responses for non-GET requests only,
+  and stops observing module loads once hooked. It also reports every place a game-ticket JWE (`{"enc":"A128CBC"…`)
+  appears in any decrypted TLS stream (with the TLS server name and the field holding it), to find where `InitRsp.8`
+  comes from.
 - **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
   `clientIpCountry`.
 - **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`

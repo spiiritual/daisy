@@ -19,6 +19,7 @@ TICKET_TAIL = "fedcba9876543210" * 20  # must never appear in any output
 TICKET = TICKET_HEAD + TICKET_TAIL
 BODY_SECRET = "BODYSECRETVALUE"
 RESP_SECRET = "RESPONSESECRETTICKET"
+GAME_TICKET = "eyJlbmMiOiJBMTI4Q0JD" + "GAMETICKETSECRETTAIL" * 30  # starts like a real game-ticket JWE
 EMAIL = "person@example.com"
 
 REQUEST = (
@@ -39,7 +40,7 @@ def request(body=BODY):
 
 
 def assert_no_secrets(tc, text):
-    for s in (TICKET_TAIL, BODY_SECRET, RESP_SECRET, EMAIL, "SESSIONSECRET", "SECRETQUERY"):
+    for s in (TICKET_TAIL, BODY_SECRET, RESP_SECRET, EMAIL, "SESSIONSECRET", "SECRETQUERY", "GAMETICKETSECRETTAIL"):
         tc.assertNotIn(s, text)
 
 
@@ -99,6 +100,26 @@ class Redaction(unittest.TestCase):
         self.assertEqual(r["headers"]["User-Agent"], "UA/1")
         self.assertEqual(r["authorization"]["prefix"], TICKET_HEAD)
         self.assertEqual(r["body"]["json"]["rememberMe"], True)
+
+
+class TicketSighting(unittest.TestCase):
+    EV = {"ctx": "c", "host": "dmx.example", "offset": 40, "record_len": 900, "length": 684,
+          "last_request": "POST /v1/profiles/11111111-2222-3333-4444-555555555555/x?y=SECRETQUERY HTTP/1.1"}
+
+    def test_json_key(self):
+        before = b'{"sessionKey":"BODYSECRETVALUE","ticket":"'
+        r = sniff_http.ticket_sighting(self.EV, before)
+        self.assertEqual((r["json_key"], r["length"], r["host"]), ("ticket", 684, "dmx.example"))
+        self.assertEqual(r["last_request"], "POST /v1/profiles/<uuid>/x")
+        assert_no_secrets(self, json.dumps(r))
+
+    def test_protobuf_field(self):
+        # ...BODYSECRETVALUE bytes, then field 8 (wire type 2) with varint length 684, then the ticket.
+        before = b"BODYSECRETVALUE" + bytes([8 << 3 | 2]) + bytes([0xAC, 0x05])
+        r = sniff_http.ticket_sighting({**self.EV, "last_request": None}, before)
+        self.assertEqual((r["proto_field"], r["proto_len"]), (8, 684))
+        self.assertNotIn("last_request", r)
+        assert_no_secrets(self, json.dumps(r))
 
 
 class Assembly(unittest.TestCase):
@@ -184,7 +205,7 @@ class EndToEnd(unittest.TestCase):
                     seen["auth"] = self.headers.get("Authorization")
                     self.rfile.read(int(self.headers.get("Content-Length", 0)))
                     body = json.dumps({"errorCode": 1, "message": "The operation is not allowed.",
-                                       "ticket": RESP_SECRET}).encode()
+                                       "ticket": RESP_SECRET, "gameTicket": GAME_TICKET}).encode()
                     self.send_response(403)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -255,6 +276,13 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(len(rsp), 1, events)
             self.assertEqual(rsp[0]["status"], 403)
             self.assertEqual(rsp[0]["body"]["json"]["message"], "The operation is not allowed.")
+            self.assertTrue(rsp[0]["tls_host"].startswith("127.0.0.1"), rsp[0])
+            seen_t = [e for e in events if e["ev"] == "ticket-seen"]
+            self.assertEqual(len(seen_t), 1, events)
+            self.assertEqual(seen_t[0]["json_key"], "gameTicket")
+            self.assertEqual(seen_t[0]["length"], len(GAME_TICKET))
+            self.assertEqual(seen_t[0]["last_request"], "POST /v3/profiles/sessions")
+            self.assertTrue(seen_t[0]["host"].startswith("127.0.0.1"), seen_t[0])
 
 
 class AgentGuard(unittest.TestCase):

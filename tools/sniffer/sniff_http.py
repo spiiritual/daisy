@@ -8,7 +8,11 @@ never the game. The agent (http_agent.js) forwards only exchanges with a `*ubise
   every header name; full values only for non-secret headers
   (Ubi-AppId, Ubi-RequestedPlatformType, Content-Type, User-Agent, ...); `Authorization` as scheme + first
   12 characters of the credential + its length; JSON body as keys with value types/lengths (secrets never shown);
-- response: status line, header names, JSON body summarised the same way (error `message`/`errorCode` kept).
+- response (followed for non-GET requests only, to keep upc.exe's start-up timing intact): status line, header
+  names, JSON body summarised the same way (error `message`/`errorCode` kept);
+- ticket-seen: wherever a game-ticket JWE (`{"enc":"A128CBC"…`) appears in ANY decrypted TLS stream (UbiServices,
+  demux, ...): the TLS server name, the last UbiServices request on that connection, the ticket's length, and the
+  JSON key / protobuf field holding it. Never the ticket itself.
 
   python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --wait    # attach to each upc.exe as it starts
   python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --pid N   # attach to one running upc.exe
@@ -220,6 +224,48 @@ def winhttp_request(ev, body):
     return out
 
 
+def _varint_at(b, i):
+    """(value, next index) of a protobuf varint at b[i], or None."""
+    v = shift = 0
+    while i < len(b) and shift < 35:
+        c = b[i]
+        v |= (c & 0x7F) << shift
+        i += 1
+        shift += 7
+        if c < 0x80:
+            return v, i
+    return None
+
+
+def ticket_sighting(ev, before):
+    """A game-ticket sighting from the agent, reduced to where it was: TLS server, the request on that connection
+    (path redacted), the ticket's length, and the JSON key or protobuf field that holds it. `before` (bytes just
+    before the ticket) is only used to name that field; none of it is returned."""
+    out = {"ev": "ticket-seen", "t": ev.get("t"), "ctx": ev.get("ctx"), "host": ev.get("host"),
+           "length": ev.get("length"), "offset": ev.get("offset"), "record_len": ev.get("record_len")}
+    line = ev.get("last_request")
+    if line:
+        method, _, rest = line.partition(" ")
+        target = rest.rsplit(" ", 1)[0]
+        out["last_request"] = f"{method} {redact_path(target.split('?', 1)[0])}"
+    before = before or b""
+    m = re.search(rb'"([A-Za-z0-9_]{1,40})"\s*:\s*"$', before)
+    if m:
+        out["json_key"] = m.group(1).decode()
+    else:
+        # Protobuf: <tag><varint length> right before the string. Try each start that ends exactly at the ticket.
+        for start in range(max(0, len(before) - 6), len(before) - 1):
+            tag = _varint_at(before, start)
+            if not tag or tag[0] & 7 != 2:
+                continue
+            ln = _varint_at(before, tag[1])
+            if ln and ln[1] == len(before):
+                out["proto_field"] = tag[0] >> 3
+                out["proto_len"] = ln[0]
+                break
+    return out
+
+
 class Assembler:
     """Collects the agent's raw TLS plaintext per (context, direction) and emits redacted messages.
     Raw bytes live only in memory here and are dropped as soon as a message is redacted."""
@@ -228,6 +274,7 @@ class Assembler:
         self.emit = emit
         self.bufs = {}
         self.done = set()
+        self.hosts = {}
 
     def feed(self, ctx, direction, data, start=False):
         k = (ctx, direction)
@@ -252,7 +299,7 @@ class Assembler:
     def _emit(self, ctx, direction, buf):
         self.bufs.pop((ctx, direction), None)
         msg = redact_request(buf) if direction == "out" else redact_response(buf)
-        msg.update({"via": "tls", "ctx": ctx})
+        msg.update({"via": "tls", "ctx": ctx, "tls_host": self.hosts.get(ctx)})
         self.emit(msg)
 
     def flush(self, ctx=None, direction=None):
@@ -287,8 +334,12 @@ class Recorder:
         with self.lock:
             if kind == "tls":
                 self.tls.feed(ev["ctx"], ev["dir"], data, ev.get("start", False))
+                if ev.get("start") and ev.get("host"):
+                    self.tls.hosts[ev["ctx"]] = ev["host"]
                 return
-        if kind == "winhttp":
+        if kind == "ticket-seen":
+            self.write(ticket_sighting(ev, data))
+        elif kind == "winhttp":
             self.write({"ev": "http", **winhttp_request(ev, data), "pid": ev.get("pid")})
         elif kind == "winhttp-data":
             self.write({"ev": "http-data", "req": ev.get("req"), "body": summarize_body(data, None)})
