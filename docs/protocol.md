@@ -82,34 +82,39 @@ captured bytes exactly for every reply below.
 - Request ids are `n << 16` for the first request of a kind and then count up (`65536, 65537, …`).
 
 ## UbiServices Steam sign-in (for upc-lite)
-Sources: the real launcher's own log (`Ubisoft Game Launcher\logs\launcher_log.txt`) and the recon session log. No HTTPS traffic
-was captured (the sniffer only sees pipes), so items marked *unconfirmed* are best guesses until the first live run.
+Source: the real `upc.exe` captured with `tools/sniffer/sniff_http.py` (redacted shape only: no ticket or account values
+were recorded). `upc.exe` is packed (`.ubx*` sections; its import table only shows `Secur32!DecryptMessage`,
+`WINHTTP!WinHttpCloseHandle` and the like), so the sniffer hooks Schannel (`sspicli!EncryptMessage`/`DecryptMessage`) plus
+the WinHTTP request APIs, attaches only to `upc.exe`, and records each UbiServices exchange as: method, path (non-public ids
+replaced by `<uuid>`), header names, values of non-secret headers, the `Authorization` scheme with the first 12 characters
+and length of the credential, JSON body keys, and the response status, error message and JSON shape.
 
-- **Endpoint (confirmed):** `POST https://public-ubiservices.ubi.com/v3/profiles/sessions`. The launcher logs
-  `Login Type: ticket, platform: Steam`; when the Steam account isn't linked this call returns **401** and the launcher logs
-  `AccountsNotLinked` / "Steam account not linked".
-- **`Ubi-AppId` must be the game's, not the launcher's.** Ubisoft Connect PC's own id is
-  `f68a4bb5-608a-4ff2-8123-be8ef797e0a6` (it posts metrics to `/v2/applications/<that id>/…`), but signing in with it got
-  `401 {"message":"Steam ticket is invalid"}` for every ticket on the first live run (Task 5). That message means
-  UbiServices accepted the `steam t=` scheme and asked Steam to validate the ticket, and Steam refused. The ticket is minted
-  for the game's Steam app: `22.9` decodes as a standard Steam auth ticket whose ownership section names app `359550`
-  (= `22.4`) and the handshake's SteamID. So UbiServices has to validate it under the Steam app its application id maps to,
-  which means the game's id. Rainbow Six Siege (product `1843`) is `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40`. The real launcher
-  hands this id to the game as `InitRsp.22 {1: <app id>}` (seen in `siege-1`, together with `InitRsp.11`–`23`, which
-  upc-lite doesn't send yet). The product-config schema shipped with the launcher (`data/resources/product_config_schema_2_0.yml`)
-  also has a per-product `app_id`/`space_id`. upc-lite picks the id from the `-upc_uplay_id` product
-  (`auth::ubi_app_id_for_product`), and `UPC_LITE_UBI_APP_ID` overrides it. With Siege's id the second live run got
-  **403 "The operation is not allowed."** instead of 401, so the ticket was accepted under that id and something else
-  in the request differs from the real launcher's.
-- **Capturing the real request:** `upc.exe` is packed (`.ubx*` sections; its import table only shows
-  `Secur32!DecryptMessage`, `WINHTTP!WinHttpCloseHandle` and the like). `tools/sniffer/sniff_http.py` attaches only to
-  `upc.exe` and hooks Schannel (`sspicli!EncryptMessage`/`DecryptMessage`) plus the WinHTTP request APIs. It records
-  just the shape of each `/profiles/sessions` exchange, already redacted: method, path, header names, the values of
-  non-secret headers, the `Authorization` scheme with the first 12 characters and the length of the credential, JSON
-  body keys, and the response status and error message.
-- **`Authorization` (unconfirmed):** upc-lite sends `steam t=<ticket>` with `Ubi-RequestedPlatformType: uplay` and body `{}`,
-  trying `22.9` (hex session ticket), then `22.7.2` (base64), then `22.2.5` (hex) while the answer is 401; any other error
-  stops. The log line `UbiServices Steam login succeeded ticket=…` names the one that worked.
+- **The request (confirmed, 200 OK):**
+  ```
+  POST https://public-ubiservices.ubi.com/v3/profiles/sessions
+  User-Agent: Massgate_175.2.0.13423
+  Ubi-AppId: f68a4bb5-608a-4ff2-8123-be8ef797e0a6        (Ubisoft Connect's own id, even when starting Siege)
+  Ubi-RequestedPlatformType: uplay
+  Content-Type: application/json
+  Cache-Control: private, no-cache, no-transform
+  Pragma: no-cache, no-transform
+  Authorization: steam t=<base64 of the raw serialized game_start 22.2 sub-message>
+  {"rememberMe":true}
+  ```
+  The ticket is **all of `22.2`** as sent on the pipe (`{1: 2, 2: int, 3: 0, 4: 84, 5: 128 bytes}`, 143 bytes →
+  192 base64 characters starting `CAIQ`), not `22.2.5`, `22.7` or `22.9`. The response carries `platformType`, `ticket`
+  (≈3.5k characters), `twoFactorAuthenticationTicket`, `profileId`, `userId`, `nameOnPlatform`, `environment`, `expiration`,
+  `spaceId` (Connect's `e17be87d-2996-4f3b-97c4-19bb2dae2933`), `clientIp`, `clientIpCountry`, `serverTime`, `sessionId`,
+  `sessionKey`, `rememberMeTicket`. When the Steam account isn't linked the call returns 401 and the launcher logs
+  `AccountsNotLinked`.
+- **Dead ends (live runs before the capture):** `22.9`/`22.7`/`22.2.5` under Connect's id → `401 Steam ticket is invalid`;
+  the same under Siege's id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` → `403 The operation is not allowed`.
+- **Siege's own ticket (open):** the game's `InitRsp.8` is a different, ≈684-character JWE (`{"enc":"A128CBC","int":"HS256",
+  "typ":"JWE",…}`), not the ≈3.5k-character launcher ticket, and the capture showed no second `/profiles/sessions` call.
+  Until the call that mints it is known, upc-lite passes the launcher ticket. The sniffer now records every UbiServices
+  request, so one more run with the real `upc.exe` (through Siege reaching the menu) shows which call returns it.
+  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`
+  (seen in `siege-1`, together with `InitRsp.11`–`23`, which upc-lite doesn't send yet).
 - **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
   `clientIpCountry`.
 - **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`

@@ -1,89 +1,58 @@
-//! UbiServices sign-in from the Steam tickets `UbisoftGameLauncher.exe` hands over in `game_start`.
+//! UbiServices sign-in from the Steam ticket `UbisoftGameLauncher.exe` hands over in `game_start`.
 //!
-//! Confirmed from the real launcher's own log: Steam-ticket login is `POST /v3/profiles/sessions`
-//! on `public-ubiservices.ubi.com` (a 401 there means `AccountsNotLinked`). The `Ubi-AppId` must be
-//! the **game's** UbiServices application id ([`ubi_app_id_for_product`]), not Ubisoft Connect's:
-//! the Steam ticket is minted for the game's Steam app, and UbiServices validates it against the
-//! Steam app its application id maps to (the launcher's id gets `401 Steam ticket is invalid`).
-//! We send `steam t=<ticket>` and try the handshake's tickets in turn (`22.9`, then `22.7`, then
-//! `22.2`) while the server answers 401; see `docs/protocol.md`.
+//! Captured from the real `upc.exe` with `tools/sniffer/sniff_http.py` (see `docs/protocol.md`):
+//! `POST /v3/profiles/sessions` on `public-ubiservices.ubi.com` under Ubisoft Connect's own application id
+//! ([`UBI_APP_ID_CONNECT`], even when starting Siege), with `Authorization: steam t=<base64 of the raw `22.2`
+//! sub-message>`, `Ubi-RequestedPlatformType: uplay` and body `{"rememberMe":true}`.
 
 use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use serde::Deserialize;
 
 use crate::proto::{redact, SteamBlock};
 
 pub const UBISERVICES_URL: &str = "https://public-ubiservices.ubi.com";
-/// Ubisoft Connect PC's UbiServices application id (the launcher reports metrics under it).
+/// Ubisoft Connect PC's UbiServices application id: the real launcher signs in under it for Steam games too.
 pub const UBI_APP_ID_CONNECT: &str = "f68a4bb5-608a-4ff2-8123-be8ef797e0a6";
 /// Rainbow Six Siege's UbiServices application id (the real launcher hands it to the game in `InitRsp.22.1`).
+/// Signing in with it directly is refused (`403 The operation is not allowed`).
 pub const UBI_APP_ID_SIEGE: &str = "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40";
+/// The real launcher's `User-Agent` (Ubisoft Connect 175.2, build 13423).
+pub const USER_AGENT: &str = "Massgate_175.2.0.13423";
 
-/// The UbiServices application id to sign in under for `product_id`; Ubisoft Connect's for unknown products.
-pub fn ubi_app_id_for_product(product_id: u32) -> &'static str {
-    match product_id {
-        crate::proto::SIEGE_PRODUCT_ID => UBI_APP_ID_SIEGE,
-        _ => UBI_APP_ID_CONNECT,
-    }
-}
-
-/// The Steam tickets from the `game_start` handshake (`22.2`, `22.7`, `22.9`).
+/// The Steam ticket from the `game_start` handshake.
 #[derive(Clone, Default)]
 pub struct SteamTickets {
     pub steam_id: String,
     pub app_id: u32,
-    /// `22.2.5`, hex-encoded.
-    pub auth_ticket_22_2: Option<String>,
-    /// `22.7.2`, base64 as sent.
-    pub b64_ticket_22_7: Option<String>,
-    /// `22.9`, hex as sent.
-    pub session_ticket_22_9: Option<String>,
+    /// Base64 of the raw serialized `22.2` sub-message — the `t=` value the launcher sends.
+    pub ticket: Option<String>,
 }
 
 impl fmt::Debug for SteamTickets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let r = |o: &Option<String>| o.as_deref().map(redact);
         f.debug_struct("SteamTickets")
             .field("steam_id", &self.steam_id)
             .field("app_id", &self.app_id)
-            .field("auth_ticket_22_2", &r(&self.auth_ticket_22_2))
-            .field("b64_ticket_22_7", &r(&self.b64_ticket_22_7))
-            .field("session_ticket_22_9", &r(&self.session_ticket_22_9))
+            .field("ticket", &self.ticket.as_deref().map(redact))
             .finish()
     }
 }
 
-fn to_hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 impl From<&SteamBlock> for SteamTickets {
     fn from(b: &SteamBlock) -> Self {
-        let nonempty = |s: Option<String>| s.filter(|s| !s.is_empty());
         Self {
             steam_id: b.steam_id.clone().or_else(|| b.steam_id_2.clone()).unwrap_or_default(),
             app_id: b.app_id.unwrap_or(0),
-            auth_ticket_22_2: nonempty(b.auth_blob.as_ref().and_then(|a| a.data.as_deref()).map(to_hex)),
-            b64_ticket_22_7: nonempty(b.ticket_b64.as_ref().and_then(|t| t.ticket.clone())),
-            session_ticket_22_9: nonempty(b.session_ticket_hex.clone()),
+            ticket: b
+                .auth_blob
+                .as_deref()
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| base64::engine::general_purpose::STANDARD.encode(raw)),
         }
-    }
-}
-
-impl SteamTickets {
-    /// Tickets to try, most likely first, labelled for logs.
-    fn candidates(&self) -> Vec<(&'static str, &str)> {
-        [
-            ("22.9 session ticket", &self.session_ticket_22_9),
-            ("22.7 base64 ticket", &self.b64_ticket_22_7),
-            ("22.2 auth blob", &self.auth_ticket_22_2),
-        ]
-        .into_iter()
-        .filter_map(|(name, t)| t.as_deref().map(|t| (name, t)))
-        .collect()
     }
 }
 
@@ -205,19 +174,23 @@ impl UbiServicesAuth {
         Self { client, base_url: base_url.into().trim_end_matches('/').to_string(), app_id: app_id.into() }
     }
 
-    /// Production UbiServices under `product_id`'s application id.
-    pub fn production(product_id: u32) -> Self {
-        Self::new(UBISERVICES_URL, ubi_app_id_for_product(product_id))
+    /// Production UbiServices under Ubisoft Connect's application id, as the real launcher does.
+    pub fn production() -> Self {
+        Self::new(UBISERVICES_URL, UBI_APP_ID_CONNECT)
     }
 
     async fn create_session(&self, ticket: &str) -> Result<SessionResponse, AuthError> {
         let rsp = self
             .client
             .post(format!("{}/v3/profiles/sessions", self.base_url))
+            .header("User-Agent", USER_AGENT)
             .header("Ubi-AppId", &self.app_id)
             .header("Ubi-RequestedPlatformType", "uplay")
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "private, no-cache, no-transform")
+            .header("Pragma", "no-cache, no-transform")
             .header("Authorization", format!("steam t={ticket}"))
-            .json(&serde_json::json!({}))
+            .body(r#"{"rememberMe":true}"#)
             .send()
             .await?;
         let status = rsp.status();
@@ -233,6 +206,7 @@ impl UbiServicesAuth {
         let rsp = self
             .client
             .get(format!("{}/v3/users/{}", self.base_url, s.user_id))
+            .header("User-Agent", USER_AGENT)
             .header("Ubi-AppId", &self.app_id)
             .header("Ubi-SessionId", &s.session_id)
             .header("Authorization", format!("Ubi_v1 t={}", s.ticket))
@@ -249,29 +223,9 @@ impl UbiServicesAuth {
 #[async_trait]
 impl AuthProvider for UbiServicesAuth {
     async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
-        let candidates = steam.candidates();
-        if candidates.is_empty() {
-            return Err(AuthError::MissingTicket);
-        }
-        let mut last = None;
-        let mut session = None;
-        for (name, ticket) in candidates {
-            match self.create_session(ticket).await {
-                Ok(s) => {
-                    tracing::info!(ticket = name, "UbiServices Steam login succeeded");
-                    session = Some(s);
-                    break;
-                }
-                Err(AuthError::HttpStatus(401, msg)) => {
-                    tracing::warn!(ticket = name, %msg, "UbiServices rejected Steam ticket (401); trying next");
-                    last = Some(AuthError::HttpStatus(401, msg));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        let Some(s) = session else {
-            return Err(last.unwrap_or(AuthError::MissingTicket));
-        };
+        let ticket = steam.ticket.as_deref().ok_or(AuthError::MissingTicket)?;
+        let s = self.create_session(ticket).await?;
+        tracing::info!("UbiServices Steam login succeeded");
 
         let user = match self.user_details(&s).await {
             Ok(u) => u,

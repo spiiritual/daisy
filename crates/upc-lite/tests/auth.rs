@@ -79,13 +79,7 @@ async fn mock(respond: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
 const APP_ID: &str = "00000000-aaaa-bbbb-cccc-000000000000";
 
 fn tickets() -> SteamTickets {
-    SteamTickets {
-        steam_id: "76561190000000000".into(),
-        app_id: 359550,
-        auth_ticket_22_2: Some("AUTHBLOBHEX0123".into()),
-        b64_ticket_22_7: Some("B64TICKETSECRET==".into()),
-        session_ticket_22_9: Some("SESSIONHEXSECRET".into()),
-    }
+    SteamTickets { steam_id: "76561190000000000".into(), app_id: 359550, ticket: Some("CAIQSECRETB64+/==".into()) }
 }
 
 const SESSION_JSON: &str = r#"{
@@ -133,43 +127,19 @@ async fn login_steam_parses_session_and_headers() {
     assert_eq!(login.method, "POST");
     assert_eq!(login.path, "/v3/profiles/sessions");
     assert_eq!(login.headers["ubi-appid"], APP_ID);
-    assert_eq!(login.headers["authorization"], "steam t=SESSIONHEXSECRET");
+    // Exactly what the real launcher sent (captured with tools/sniffer/sniff_http.py).
+    assert_eq!(login.headers["authorization"], "steam t=CAIQSECRETB64+/==");
     assert_eq!(login.headers["ubi-requestedplatformtype"], "uplay");
+    assert_eq!(login.headers["user-agent"], upc_lite::auth::USER_AGENT);
+    assert_eq!(login.headers["cache-control"], "private, no-cache, no-transform");
+    assert_eq!(login.headers["pragma"], "no-cache, no-transform");
     assert!(login.headers["content-type"].starts_with("application/json"));
-    let body: serde_json::Value = serde_json::from_str(&login.body).unwrap();
-    assert!(body.is_object());
+    assert_eq!(login.body, r#"{"rememberMe":true}"#);
 
     let me = &seen[1];
     assert_eq!(me.headers["authorization"], "Ubi_v1 t=UBI_TICKET_SECRET");
     assert_eq!(me.headers["ubi-sessionid"], "sess-1");
     assert_eq!(me.headers["ubi-appid"], APP_ID);
-}
-
-#[tokio::test]
-async fn login_steam_falls_back_to_next_ticket_on_401() {
-    let (base, seen) = mock(Arc::new(|req: &Seen, _| {
-        if req.path == "/v3/profiles/sessions" {
-            if req.headers["authorization"] == "steam t=B64TICKETSECRET==" {
-                (200, SESSION_JSON.to_string())
-            } else {
-                (401, r#"{"errorCode":1,"message":"Invalid ticket"}"#.to_string())
-            }
-        } else {
-            (404, "{}".to_string())
-        }
-    }))
-    .await;
-
-    let s = UbiServicesAuth::new(base, APP_ID).login_steam(&tickets()).await.unwrap();
-    assert_eq!(s.ticket, "UBI_TICKET_SECRET");
-    // User lookup failed (404): fall back to the session's own fields.
-    assert_eq!(s.username, "DisplayName");
-    assert_eq!(s.email, "");
-    assert_eq!(s.country, "US");
-
-    let seen = seen.lock().unwrap().clone();
-    let auths: Vec<_> = seen.iter().filter(|r| r.path == "/v3/profiles/sessions").map(|r| r.headers["authorization"].clone()).collect();
-    assert_eq!(auths, vec!["steam t=SESSIONHEXSECRET", "steam t=B64TICKETSECRET=="]);
 }
 
 #[tokio::test]
@@ -182,19 +152,11 @@ async fn login_steam_surfaces_http_error() {
             other => panic!("expected HttpStatus, got {other:?}"),
         }
         let text = format!("{err} {err:?}");
-        for secret in ["SESSIONHEXSECRET", "B64TICKETSECRET", "AUTHBLOBHEX0123"] {
-            assert!(!text.contains(secret), "error leaks a ticket: {text}");
-        }
-        // 500 is not a ticket problem: no retry with other tickets.
-        let n = seen.lock().unwrap().len();
-        if status == 500 {
-            assert_eq!(n, 1);
-        } else {
-            assert_eq!(n, 3, "401 tries every available ticket");
-        }
+        assert!(!text.contains("SECRETB64"), "error leaks the ticket: {text}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "one attempt: there is only one ticket the launcher uses");
     }
 
-    let none = SteamTickets { auth_ticket_22_2: None, b64_ticket_22_7: None, session_ticket_22_9: None, ..tickets() };
+    let none = SteamTickets { ticket: None, ..tickets() };
     let err = UbiServicesAuth::new("http://127.0.0.1:9", APP_ID).login_steam(&none).await.unwrap_err();
     assert!(matches!(err, AuthError::MissingTicket));
 }
@@ -218,36 +180,31 @@ fn redacts_tokens_in_debug() {
     assert!(s.contains("prof-1"));
 
     let t = format!("{:?}", tickets());
-    for secret in ["SESSIONHEXSECRET", "B64TICKETSECRET", "AUTHBLOBHEX0123"] {
-        assert!(!t.contains(secret), "{t}");
-    }
+    assert!(!t.contains("SECRETB64"), "{t}");
 }
 
 #[test]
-fn ubi_app_id_is_the_games_not_the_launchers() {
-    use upc_lite::auth::{ubi_app_id_for_product, UBI_APP_ID_CONNECT, UBI_APP_ID_SIEGE};
-    // The Steam ticket is minted for the game's Steam app (359550), so UbiServices must be
-    // asked under the game's application id; Ubisoft Connect's id gets "Steam ticket is invalid".
-    assert_eq!(UBI_APP_ID_SIEGE, "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40");
-    assert_eq!(ubi_app_id_for_product(upc_lite::proto::SIEGE_PRODUCT_ID), UBI_APP_ID_SIEGE);
-    assert_eq!(ubi_app_id_for_product(1), UBI_APP_ID_CONNECT);
+fn signs_in_as_ubisoft_connect() {
+    // The real launcher signs in under its own app id even when starting Siege; Siege's id got 403.
+    assert_eq!(upc_lite::auth::UBI_APP_ID_CONNECT, "f68a4bb5-608a-4ff2-8123-be8ef797e0a6");
+    assert!(upc_lite::auth::USER_AGENT.starts_with("Massgate_"));
 }
 
 #[test]
 fn steam_tickets_from_game_start_block() {
-    use upc_lite::proto::{SteamAuthBlob, SteamBlock, SteamTicketB64};
+    use upc_lite::proto::SteamBlock;
+    // `22.2` is sent as base64 of the whole serialized sub-message, not of its `5` bytes.
+    let raw_22_2 = vec![0x08, 0x02, 0x10, 0x01, 0x18, 0x00, 0x20, 0x54, 0x2a, 0x02, 0xde, 0xad];
     let block = SteamBlock {
         steam_id: Some("7656".into()),
-        auth_blob: Some(SteamAuthBlob { data: Some(vec![0xde, 0xad]), ..Default::default() }),
+        auth_blob: Some(raw_22_2),
         app_id: Some(359550),
-        ticket_b64: Some(SteamTicketB64 { id: Some(1), ticket: Some("QUJD".into()) }),
         session_ticket_hex: Some("abcd".into()),
         ..Default::default()
     };
     let t = SteamTickets::from(&block);
     assert_eq!(t.steam_id, "7656");
     assert_eq!(t.app_id, 359550);
-    assert_eq!(t.auth_ticket_22_2.as_deref(), Some("dead"));
-    assert_eq!(t.b64_ticket_22_7.as_deref(), Some("QUJD"));
-    assert_eq!(t.session_ticket_22_9.as_deref(), Some("abcd"));
+    assert_eq!(t.ticket.as_deref(), Some("CAIQARgAIFQqAt6t"));
+    assert_eq!(SteamTickets::from(&SteamBlock { auth_blob: Some(vec![]), ..block }).ticket, None);
 }

@@ -135,7 +135,8 @@ fn game_start_in_extracts_steam_block() {
     let steam = info.steam.as_ref().unwrap();
     assert_eq!(steam.steam_id.as_deref(), Some("7656119800000000"));
     assert_eq!(steam.app_id, Some(359550));
-    assert_eq!(steam.auth_blob.as_ref().unwrap().data.as_deref(), Some(&[0xab; 4][..]));
+    assert_eq!(steam.auth_blob.as_deref(), Some(&blob[..]), "22.2 is kept as its raw serialized bytes");
+    assert_eq!(steam.auth_blob_fields().unwrap().data.as_deref(), Some(&[0xab; 4][..]));
     assert_eq!(steam.ticket_b64.as_ref().unwrap().ticket.as_deref(), Some("B64TICKET"));
     assert_eq!(steam.session_ticket_hex.as_deref(), Some("deadbeef"));
     assert_eq!(steam.game_dir.as_deref(), Some(&b"C:\\Games\\Siege"[..]));

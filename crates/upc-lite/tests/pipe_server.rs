@@ -94,7 +94,7 @@ fn game_start_in() -> GameStartIn {
                 steam: Some(SteamBlock {
                     steam_id: Some("7656".into()),
                     app_id: Some(359550),
-                    session_ticket_hex: Some("abcdef".into()),
+                    auth_blob: Some(vec![0x08, 0x02]),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -165,7 +165,7 @@ async fn full_launch_sequence_three_pipes() {
     }
     let calls = s.auth.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].session_ticket_22_9.as_deref(), Some("abcdef"));
+    assert_eq!(calls[0].ticket.as_deref(), Some("CAI="));
     assert_eq!(calls[0].app_id, 359550);
     assert!(s.state.ipc_served());
 
@@ -278,6 +278,6 @@ async fn game_start_non_utf8_path_still_signs_in() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(s.auth.calls.lock().unwrap()[0].session_ticket_22_9.as_deref(), Some("abcdef"));
+    assert_eq!(s.auth.calls.lock().unwrap()[0].ticket.as_deref(), Some("CAI="));
     s.stop.send(true).unwrap();
 }

@@ -68,9 +68,10 @@ pub struct GameStartInfo {
 pub struct SteamBlock {
     #[prost(string, optional, tag = "1")]
     pub steam_id: Option<String>,
-    /// `22.2`: `{1,2,3,4: ints, 5: 128 raw bytes}` — auth-ticket-like blob.
-    #[prost(message, optional, tag = "2")]
-    pub auth_blob: Option<SteamAuthBlob>,
+    /// `22.2`, kept as its raw serialized bytes: base64 of exactly these bytes is the Steam ticket the launcher
+    /// signs in with (`Authorization: steam t=…`). Layout: [`SteamAuthBlob`], via [`SteamBlock::auth_blob_fields`].
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub auth_blob: Option<Vec<u8>>,
     #[prost(string, optional, tag = "3")]
     pub steam_id_2: Option<String>,
     #[prost(uint32, optional, tag = "4")]
@@ -102,6 +103,14 @@ impl fmt::Debug for SteamBlock {
     }
 }
 
+impl SteamBlock {
+    /// `22.2` decoded, for inspection.
+    pub fn auth_blob_fields(&self) -> Option<SteamAuthBlob> {
+        SteamAuthBlob::decode(self.auth_blob.as_deref()?).ok()
+    }
+}
+
+/// `22.2`: `{1: 2, 2: int, 3: 0, 4: 84, 5: 128 raw bytes}`.
 #[derive(Clone, PartialEq, Message)]
 #[prost(skip_debug)]
 pub struct SteamAuthBlob {
