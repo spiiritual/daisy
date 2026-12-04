@@ -59,6 +59,13 @@ class Redaction(unittest.TestCase):
                                              "email": f"<str len={len(EMAIL)}>", "count": 3})
         self.assertNotIn("incomplete", r)
 
+    def test_path_ids(self):
+        r = sniff_http.redact_request(
+            b"GET /v1/profiles/11111111-2222-3333-4444-555555555555/applications/e3d5ea9e-50bd-43b7-88bf-39794f4e3d40"
+            b"?x=1 HTTP/1.1\r\nHost: public-ubiservices.ubi.com\r\n\r\n")
+        self.assertEqual(r["path"], "/v1/profiles/<uuid>/applications/e3d5ea9e-50bd-43b7-88bf-39794f4e3d40")
+        self.assertNotIn("11111111", json.dumps(r))
+
     def test_authorization_variants(self):
         a = sniff_http.redact_authorization("Ubi_v1 t=eyJhbGciOi.JIUzI1NiJ9")
         self.assertEqual((a["scheme"], a["param"], a["prefix"]), ("Ubi_v1", "t", "eyJhbGciOi.J"))

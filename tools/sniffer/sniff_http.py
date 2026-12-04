@@ -1,10 +1,11 @@
-"""Record the shape of upc.exe's UbiServices `/profiles/sessions` requests, redacted, as JSONL.
+"""Record the shape of upc.exe's UbiServices requests (sign-in and everything after it), redacted, as JSONL.
 
 Same safety rules as sniff.py (it reuses its process checks): attaches ONLY to processes named upc.exe,
-never the game. The agent (http_agent.js) forwards only exchanges whose request path contains
-`/profiles/sessions`; this script redacts them before anything is written or printed:
+never the game. The agent (http_agent.js) forwards only exchanges with a `*ubiservices.ubi.com` Host or a
+`/profiles/sessions` path; this script redacts them before anything is written or printed:
 
-- request: method, path (query values dropped), every header name; full values only for non-secret headers
+- request: method, path (query values dropped, ids other than public app/space ids replaced by `<uuid>`),
+  every header name; full values only for non-secret headers
   (Ubi-AppId, Ubi-RequestedPlatformType, Content-Type, User-Agent, ...); `Authorization` as scheme + first
   12 characters of the credential + its length; JSON body as keys with value types/lengths (secrets never shown);
 - response: status line, header names, JSON body summarised the same way (error `message`/`errorCode` kept).
@@ -42,6 +43,13 @@ SHOW_JSON_KEYS = {
 SECRET_KEY = re.compile(r"ticket|token|password|passwd|secret|key|session|email|auth|code|nonce|signature|cookie|"
                         r"credential|otp|mfa|2fa|phone|name|userid|profileid|ip", re.I)
 CRED_PREFIX = 12
+# Public application / space ids; any other UUID in a path (profile, user, session ids) is hidden.
+PUBLIC_IDS = {
+    "f68a4bb5-608a-4ff2-8123-be8ef797e0a6",  # Ubisoft Connect app
+    "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40",  # Rainbow Six Siege app
+    "e17be87d-2996-4f3b-97c4-19bb2dae2933",  # Ubisoft Connect space
+}
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 MAX_BUF = 256 * 1024
 
 
@@ -64,6 +72,10 @@ def redact_authorization(value):
     elif cred and re.fullmatch(r"[A-Za-z0-9_-]+=*", cred):
         out["charset"] = "base64url"
     return out
+
+
+def redact_path(path):
+    return UUID.sub(lambda m: m.group(0) if m.group(0).lower() in PUBLIC_IDS else "<uuid>", path)
 
 
 def summarize_json(v, key=None):
@@ -157,7 +169,7 @@ def redact_request(data):
     target, _, version = rest.rpartition(" ")
     path, _, query = target.partition("?")
     names, shown, auth, raw = _headers(head[1:])
-    out = {"kind": "request", "method": method, "path": path, "version": version, "header_names": names,
+    out = {"kind": "request", "method": method, "path": redact_path(path), "version": version, "header_names": names,
            "headers": shown}
     if query:
         out["query_keys"] = [p.split("=", 1)[0] for p in query.split("&") if p]

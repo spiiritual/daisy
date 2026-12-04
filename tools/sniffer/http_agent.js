@@ -1,10 +1,11 @@
-// Frida agent: forwards the plaintext of UbiServices `/profiles/sessions` HTTP exchanges made by the process
+// Frida agent: forwards the plaintext of UbiServices HTTP exchanges (Host `*ubiservices.ubi.com` or a
+// `/profiles/sessions` path) made by the process
 // it is loaded into (upc.exe only — enforced by sniff_http.py). Nothing is logged here: raw bytes go to
 // sniff_http.py, which redacts them before anything is written or printed.
 //
 // Two independent taps, so whichever stack upc.exe uses is seen:
 //  - Schannel (sspicli.dll EncryptMessage / DecryptMessage): TLS plaintext of any HTTP/1.x client on top of SSPI
-//    (WinHTTP, libcurl-with-schannel, hand-rolled). A TLS context is followed once a request on it names the path.
+//    (WinHTTP, libcurl-with-schannel, hand-rolled). A TLS context is followed once a request on it matches.
 //  - WinHTTP (WinHttpOpen / Connect / OpenRequest / AddRequestHeaders / SendRequest / WriteData): the request as
 //    the app built it, readable even if the wire protocol were HTTP/2.
 
@@ -13,24 +14,27 @@ if (Process.mainModule.name.toLowerCase() !== 'upc.exe') {
 }
 
 const PS = Process.pointerSize;
-const NEEDLE = '/profiles/sessions';
+const NEEDLES = ['/profiles/sessions', 'ubiservices.ubi.com'];
 const SECBUFFER_DATA = 1;
 const FOLLOW_OUT = 4;   // TLS records after the matching request line (body may be a separate record)
 const FOLLOW_IN = 8;    // TLS records of the response
 
 function now() { return Date.now() / 1000; }
 
-const needleBytes = Array.from(NEEDLE).map((c) => c.charCodeAt(0));
-function contains(bytes) {
-  const lim = Math.min(bytes.length, 16384) - needleBytes.length;
+const needleBytes = NEEDLES.map((n) => Array.from(n).map((c) => c.charCodeAt(0)));
+function containsOne(bytes, nb) {
+  // Only the head of a request can carry the path or Host header.
+  const lim = Math.min(bytes.length, 16384) - nb.length;
   outer: for (let i = 0; i <= lim; i++) {
-    for (let j = 0; j < needleBytes.length; j++) {
-      if (bytes[i + j] !== needleBytes[j]) continue outer;
+    for (let j = 0; j < nb.length; j++) {
+      if (bytes[i + j] !== nb[j]) continue outer;
     }
     return true;
   }
   return false;
 }
+function contains(bytes) { return needleBytes.some((nb) => containsOne(bytes, nb)); }
+function matchesText(s) { return !!s && NEEDLES.some((n) => s.toLowerCase().indexOf(n) >= 0); }
 
 function startsWith(bytes, s) {
   if (bytes.length < s.length) return false;
@@ -124,8 +128,8 @@ function hookWinHttp(m) {
   at('WinHttpOpenRequest', {
     onEnter(args) { this.c = args[0].toString(); this.verb = wstr(args[1]) || 'GET'; this.path = wstr(args[2]) || '/'; this.flags = args[6].toUInt32(); },
     onLeave(r) {
-      if (r.isNull() || this.path.indexOf(NEEDLE) < 0) return;
       const c = connects.get(this.c) || {};
+      if (r.isNull() || !(matchesText(this.path) || matchesText(c.host))) return;
       requests.set(r.toString(), {
         verb: this.verb, path: this.path, host: c.host || null, port: c.port || null, ua: c.ua || null,
         secure: (this.flags & 0x00800000) !== 0, headers: [],
