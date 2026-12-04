@@ -98,7 +98,15 @@ was captured (the sniffer only sees pipes), so items marked *unconfirmed* are be
   hands this id to the game as `InitRsp.22 {1: <app id>}` (seen in `siege-1`, together with `InitRsp.11`–`23`, which
   upc-lite doesn't send yet). The product-config schema shipped with the launcher (`data/resources/product_config_schema_2_0.yml`)
   also has a per-product `app_id`/`space_id`. upc-lite picks the id from the `-upc_uplay_id` product
-  (`auth::ubi_app_id_for_product`), and `UPC_LITE_UBI_APP_ID` overrides it. *Confirm on the next live run.*
+  (`auth::ubi_app_id_for_product`), and `UPC_LITE_UBI_APP_ID` overrides it. With Siege's id the second live run got
+  **403 "The operation is not allowed."** instead of 401, so the ticket was accepted under that id and something else
+  in the request differs from the real launcher's.
+- **Capturing the real request:** `upc.exe` is packed (`.ubx*` sections; its import table only shows
+  `Secur32!DecryptMessage`, `WINHTTP!WinHttpCloseHandle` and the like). `tools/sniffer/sniff_http.py` attaches only to
+  `upc.exe` and hooks Schannel (`sspicli!EncryptMessage`/`DecryptMessage`) plus the WinHTTP request APIs. It records
+  just the shape of each `/profiles/sessions` exchange, already redacted: method, path, header names, the values of
+  non-secret headers, the `Authorization` scheme with the first 12 characters and the length of the credential, JSON
+  body keys, and the response status and error message.
 - **`Authorization` (unconfirmed):** upc-lite sends `steam t=<ticket>` with `Ubi-RequestedPlatformType: uplay` and body `{}`,
   trying `22.9` (hex session ticket), then `22.7.2` (base64), then `22.2.5` (hex) while the answer is 401; any other error
   stops. The log line `UbiServices Steam login succeeded ticket=…` names the one that worked.

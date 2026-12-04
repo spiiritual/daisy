@@ -1,0 +1,359 @@
+"""Record the shape of upc.exe's UbiServices `/profiles/sessions` requests, redacted, as JSONL.
+
+Same safety rules as sniff.py (it reuses its process checks): attaches ONLY to processes named upc.exe,
+never the game. The agent (http_agent.js) forwards only exchanges whose request path contains
+`/profiles/sessions`; this script redacts them before anything is written or printed:
+
+- request: method, path (query values dropped), every header name; full values only for non-secret headers
+  (Ubi-AppId, Ubi-RequestedPlatformType, Content-Type, User-Agent, ...); `Authorization` as scheme + first
+  12 characters of the credential + its length; JSON body as keys with value types/lengths (secrets never shown);
+- response: status line, header names, JSON body summarised the same way (error `message`/`errorCode` kept).
+
+  python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --wait    # attach to each upc.exe as it starts
+  python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --pid N   # attach to one running upc.exe
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from sniff import TARGET, _k32, hold_process, list_processes, pick_target  # noqa: E402
+
+AGENT = os.path.join(HERE, "http_agent.js")
+
+# Headers whose values are safe and useful to see in full.
+SHOW_HEADERS = {
+    "ubi-appid", "ubi-requestedplatformtype", "content-type", "user-agent", "host", "content-length",
+    "accept", "accept-encoding", "accept-language", "ubi-localecode", "connection", "transfer-encoding",
+    "content-encoding", "expect", "cache-control", "pragma",
+}
+# JSON keys whose (short, scalar) values are safe to keep: they say what kind of request/answer it is.
+SHOW_JSON_KEYS = {
+    "rememberme", "platformtype", "environment", "errorcode", "httpcode", "message", "moreinfo",
+    "spaceid", "appid", "applicationid", "type", "platform", "version",
+}
+SECRET_KEY = re.compile(r"ticket|token|password|passwd|secret|key|session|email|auth|code|nonce|signature|cookie|"
+                        r"credential|otp|mfa|2fa|phone|name|userid|profileid|ip", re.I)
+CRED_PREFIX = 12
+MAX_BUF = 256 * 1024
+
+
+def redact_authorization(value):
+    """'steam t=ABCDEF…' -> {'scheme': 'steam', 'param': 't', 'prefix': first 12 chars, 'length': n}."""
+    value = value.strip()
+    scheme, _, cred = value.partition(" ")
+    cred = cred.strip()
+    out = {"scheme": scheme}
+    param, eq, rest = cred.partition("=")
+    if eq and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,15}", param):
+        out["param"] = param
+        cred = rest
+    out["prefix"] = cred[:CRED_PREFIX]
+    out["length"] = len(cred)
+    if cred and re.fullmatch(r"[0-9a-fA-F]+", cred):
+        out["charset"] = "hex"
+    elif cred and re.fullmatch(r"[A-Za-z0-9+/]+=*", cred):
+        out["charset"] = "base64"
+    elif cred and re.fullmatch(r"[A-Za-z0-9_-]+=*", cred):
+        out["charset"] = "base64url"
+    return out
+
+
+def summarize_json(v, key=None):
+    """Structure of a JSON value with scalar values hidden unless the key is known-safe."""
+    if isinstance(v, dict):
+        return {k: summarize_json(x, k) for k, x in v.items()}
+    if isinstance(v, list):
+        return [summarize_json(x, key) for x in v[:5]] + ([f"<+{len(v) - 5} more>"] if len(v) > 5 else [])
+    safe = key is not None and key.lower() in SHOW_JSON_KEYS
+    if isinstance(v, bool) or v is None:
+        return v
+    if isinstance(v, (int, float)):
+        return v if safe or not (key and SECRET_KEY.search(key)) else "<num>"
+    s = str(v)
+    if safe and len(s) <= 200 and "@" not in s:
+        return s
+    return f"<str len={len(s)}>"
+
+
+def summarize_body(body, content_type):
+    if not body:
+        return {"length": 0}
+    out = {"length": len(body)}
+    try:
+        out["json"] = summarize_json(json.loads(body.decode("utf-8")))
+        return out
+    except (ValueError, UnicodeDecodeError):
+        pass
+    if "x-www-form-urlencoded" in (content_type or ""):
+        out["form_keys"] = [p.split("=", 1)[0] for p in body.decode("latin-1").split("&") if p]
+    else:
+        out["opaque"] = True
+    return out
+
+
+def _headers(lines):
+    names, shown, auth, raw = [], {}, None, {}
+    for line in lines:
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        k, v = k.strip(), v.strip()
+        names.append(k)
+        raw[k.lower()] = v
+        if k.lower() == "authorization":
+            auth = redact_authorization(v)
+        elif k.lower() in SHOW_HEADERS:
+            shown[k] = v
+    return names, shown, auth, raw
+
+
+def split_message(data):
+    """(head lines, body, complete?) for one HTTP/1.x message, or None if the head isn't complete yet."""
+    i = data.find(b"\r\n\r\n")
+    if i < 0:
+        return None
+    head = data[:i].decode("latin-1").split("\r\n")
+    rest = data[i + 4:]
+    hdr = {}
+    for line in head[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            hdr[k.strip().lower()] = v.strip()
+    if "chunked" in hdr.get("transfer-encoding", "").lower():
+        body, pos = b"", 0
+        while True:
+            j = rest.find(b"\r\n", pos)
+            if j < 0:
+                return head, body, False
+            try:
+                n = int(rest[pos:j].split(b";")[0], 16)
+            except ValueError:
+                return head, body, False
+            if n == 0:
+                return head, body, True
+            if len(rest) < j + 2 + n:
+                return head, body + rest[j + 2:], False
+            body += rest[j + 2:j + 2 + n]
+            pos = j + 2 + n + 2
+    n = int(hdr.get("content-length", "0") or 0)
+    return head, rest[:n], len(rest) >= n
+
+
+def redact_request(data):
+    """Raw HTTP/1.x request bytes -> redacted dict (never contains credential or body values)."""
+    parts = split_message(data)
+    if parts is None:
+        return {"kind": "request", "incomplete": True, "bytes": len(data)}
+    head, body, complete = parts
+    method, _, rest = head[0].partition(" ")
+    target, _, version = rest.rpartition(" ")
+    path, _, query = target.partition("?")
+    names, shown, auth, raw = _headers(head[1:])
+    out = {"kind": "request", "method": method, "path": path, "version": version, "header_names": names,
+           "headers": shown}
+    if query:
+        out["query_keys"] = [p.split("=", 1)[0] for p in query.split("&") if p]
+    if auth is not None:
+        out["authorization"] = auth
+    out["body"] = summarize_body(body, raw.get("content-type"))
+    if not complete:
+        out["incomplete"] = True
+    return out
+
+
+def redact_response(data):
+    parts = split_message(data)
+    if parts is None:
+        return {"kind": "response", "incomplete": True, "bytes": len(data)}
+    head, body, complete = parts
+    version, _, rest = head[0].partition(" ")
+    code, _, reason = rest.partition(" ")
+    names, shown, _, raw = _headers(head[1:])
+    out = {"kind": "response", "status": int(code) if code.isdigit() else code, "reason": reason,
+           "header_names": names, "headers": shown}
+    if raw.get("content-encoding", "identity").lower() not in ("identity", ""):
+        out["body"] = {"length": len(body), "encoded": raw["content-encoding"]}
+    else:
+        out["body"] = summarize_body(body, raw.get("content-type"))
+    if not complete:
+        out["incomplete"] = True
+    return out
+
+
+def winhttp_request(ev, body):
+    """Rebuild the request a WinHTTP SendRequest event describes, then redact it like a wire request."""
+    lines = [f"{ev.get('verb') or 'GET'} {ev.get('path') or '/'} HTTP/1.1"]
+    have = {l.split(":", 1)[0].strip().lower() for l in (ev.get("headers") or "").split("\r\n") if ":" in l}
+    if ev.get("host") and "host" not in have:
+        lines.append(f"Host: {ev['host']}" + (f":{ev['port']}" if ev.get("port") not in (None, 443, 80) else ""))
+    if ev.get("ua") and "user-agent" not in have:
+        lines.append(f"User-Agent: {ev['ua']}")
+    lines += [l for l in (ev.get("headers") or "").split("\r\n") if l.strip()]
+    body = body or b""
+    if "content-length" not in have:
+        lines.append(f"Content-Length: {len(body)}")
+    out = redact_request(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", "replace") + body)
+    out["via"] = "winhttp"
+    out["secure"] = ev.get("secure")
+    if ev.get("total") and ev["total"] != len(body):
+        out["body"]["declared_total"] = ev["total"]
+    return out
+
+
+class Assembler:
+    """Collects the agent's raw TLS plaintext per (context, direction) and emits redacted messages.
+    Raw bytes live only in memory here and are dropped as soon as a message is redacted."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.bufs = {}
+        self.done = set()
+
+    def feed(self, ctx, direction, data, start=False):
+        k = (ctx, direction)
+        if start:
+            self.flush(ctx, direction)
+            self.done.discard(k)
+            if direction == "out":
+                self.bufs.pop((ctx, "in"), None)
+                self.done.discard((ctx, "in"))
+        if k in self.done:
+            return
+        buf = self.bufs.get(k, b"") + data
+        if direction == "in" and not buf.startswith(b"HTTP/"):
+            return  # not the start of a response (e.g. a stray record); wait for one
+        buf = buf[:MAX_BUF]
+        self.bufs[k] = buf
+        parts = split_message(buf)
+        if parts is not None and parts[2]:
+            self._emit(ctx, direction, buf)
+            self.done.add(k)
+
+    def _emit(self, ctx, direction, buf):
+        self.bufs.pop((ctx, direction), None)
+        msg = redact_request(buf) if direction == "out" else redact_response(buf)
+        msg.update({"via": "tls", "ctx": ctx})
+        self.emit(msg)
+
+    def flush(self, ctx=None, direction=None):
+        for k in list(self.bufs):
+            if (ctx is None or k[0] == ctx) and (direction is None or k[1] == direction):
+                self._emit(k[0], k[1], self.bufs[k])
+
+
+class Recorder:
+    def __init__(self, out_path):
+        self.out = open(out_path, "a", encoding="utf-8")
+        self.lock = threading.RLock()
+        self.tls = Assembler(lambda msg: self.write({"ev": "http", **msg}))
+
+    def write(self, event):
+        event.setdefault("t", time.time())
+        with self.lock:
+            self.out.write(json.dumps(event) + "\n")
+            self.out.flush()
+            if event.get("kind") in ("request", "response"):
+                print(json.dumps(event, indent=1), flush=True)
+
+    def on_message(self, message, data):
+        if message["type"] == "error":
+            self.write({"ev": "agent-error", "detail": message.get("description")})
+            return
+        if message["type"] != "send":
+            return
+        ev = message["payload"]
+        kind = ev.get("ev")
+        data = data or b""
+        with self.lock:
+            if kind == "tls":
+                self.tls.feed(ev["ctx"], ev["dir"], data, ev.get("start", False))
+                return
+        if kind == "winhttp":
+            self.write({"ev": "http", **winhttp_request(ev, data), "pid": ev.get("pid")})
+        elif kind == "winhttp-data":
+            self.write({"ev": "http-data", "req": ev.get("req"), "body": summarize_body(data, None)})
+        else:  # hooked / agent-ready / http2: metadata only
+            self.write(ev)
+
+    def flush(self):
+        """Write whatever partial messages are still buffered (redacted, marked incomplete)."""
+        with self.lock:
+            self.tls.flush()
+
+
+def attach(device, pid, recorder, on_detached):
+    held = hold_process(pid)
+    try:
+        session = device.attach(pid)
+    finally:
+        _k32.CloseHandle(held)
+    session.on("detached", lambda reason, crash: on_detached(pid, reason))
+    with open(AGENT, encoding="utf-8") as f:
+        script = session.create_script(f.read())
+    script.on("message", recorder.on_message)
+    script.load()
+    recorder.write({"ev": "attached", "pid": pid})
+    print(f"attached {pid}", flush=True)
+    return session
+
+
+def main():
+    import frida
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", required=True)
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--pid", type=int)
+    mode.add_argument("--wait", action="store_true")
+    args = ap.parse_args()
+
+    device = frida.get_local_device()
+    recorder = Recorder(args.out)
+    done = threading.Event()
+    live = set()
+    sessions = []
+
+    def detached(pid, reason):
+        recorder.flush()
+        recorder.write({"ev": "detached", "pid": pid, "reason": reason})
+        print(f"detached {pid} ({reason})", flush=True)
+        live.discard(pid)
+        if args.pid is not None:
+            done.set()
+
+    try:
+        if args.pid is not None:
+            sessions.append(attach(device, pick_target(list_processes(), args.pid), recorder, detached))
+            live.add(args.pid)
+            done.wait()
+        else:
+            print(f"waiting for {TARGET} ... (Ctrl+C to stop)", flush=True)
+            while True:
+                for pid, name in list_processes():
+                    if name.lower() == TARGET and pid not in live:
+                        live.add(pid)
+                        try:
+                            sessions.append(attach(device, pid, recorder, detached))
+                        except Exception as e:
+                            if not isinstance(e, ValueError):
+                                live.discard(pid)
+                            recorder.write({"ev": "attach-failed", "pid": pid, "detail": str(e)})
+                            print(f"attach {pid} failed: {e}", flush=True)
+                time.sleep(0.05)
+    except KeyboardInterrupt:
+        recorder.flush()
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
