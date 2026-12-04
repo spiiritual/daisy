@@ -35,6 +35,10 @@ pub struct SteamTickets {
     pub app_id: u32,
     /// Base64 of the raw serialized `22.2` sub-message — the `t=` value the launcher sends.
     pub ticket: Option<String>,
+    /// `22.7.2`: the 128-char base64 Steam ticket, sent to demux `ownership_service` (`19.1`).
+    pub ticket_b64: Option<String>,
+    /// `22.9`: the hex Steam session ticket, sent to demux `ownership_service` (`19.3.2`).
+    pub session_ticket_hex: Option<String>,
 }
 
 impl fmt::Debug for SteamTickets {
@@ -43,6 +47,8 @@ impl fmt::Debug for SteamTickets {
             .field("steam_id", &self.steam_id)
             .field("app_id", &self.app_id)
             .field("ticket", &self.ticket.as_deref().map(redact))
+            .field("ticket_b64", &self.ticket_b64.as_deref().map(redact))
+            .field("session_ticket_hex", &self.session_ticket_hex.as_deref().map(redact))
             .finish()
     }
 }
@@ -57,6 +63,8 @@ impl From<&SteamBlock> for SteamTickets {
                 .as_deref()
                 .filter(|raw| !raw.is_empty())
                 .map(|raw| base64::engine::general_purpose::STANDARD.encode(raw)),
+            ticket_b64: b.ticket_b64.as_ref().and_then(|t| t.ticket.clone()).filter(|t| !t.is_empty()),
+            session_ticket_hex: b.session_ticket_hex.clone().filter(|t| !t.is_empty()),
         }
     }
 }

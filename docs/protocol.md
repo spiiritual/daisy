@@ -139,18 +139,31 @@ and length of the credential, JSON body keys, and the response status, error mes
   Service traffic then goes as `2 {1 {1: <connection id>, 2: <payload>}}`, and the payload is itself u32-BE framed
   protobuf (the recorder decodes it as `{"be32": [...]}`). On `ownership_service`, a 16-byte request gets the
   139 KB ownership list.
-- **The game ticket exchange (fifth capture, inner layer, confirmed):** on `ownership_service` the real launcher sends
-  `1 {1: 1, 2 {2: 1, 3: 7, 5: 0}}` (initialize; answered with the owned-games list), then
-  `1 {1: <req id>, 14 {1: 1843, 2: 0, 3: 1843}, 30: <UbiServices ticket>, 31: <UbiServices session id>}`, answered by
-  `1 {1: <req id>, 13 {1: 1, 2: <game ticket>}}`. upc-lite (`crates/upc-lite/src/dmx.rs`) connects to
-  `dmx.upc.ubisoft.com:443` (TLS, webpki roots), sends the version push, authenticates (request 0), opens
-  `ownership_service` (request 1), and asks for the ticket straight away (inner request 1), skipping the
-  owned-games download. Only if that's refused does it send the same initialize (inner request 2) and retry once
-  (inner request 3); the refusal's `result` code is logged. Unrelated responses and pushes are skipped, service
-  frames split across pushes are reassembled, and the socket is closed as soon as the ticket arrives (15 s timeout).
-  `UPC_LITE_DMX_ADDR=host:port` points it elsewhere (TLS); `UPC_LITE_DMX_ADDR=off` disables it. Logs show only
-  `game_ticket_len` / `ticket_len`, never the ticket. *Open:* field `31` was a UUID in the capture; upc-lite sends
-  the sign-in `sessionId` there (the profile id is also a UUID). If demux refuses it, the logged `result` says so.
+- **The game ticket exchange (fifth capture, inner layer, confirmed):** on `ownership_service` (opened as request 2,
+  after `friends_service` as request 1) the real launcher sends, waiting for each answer:
+  1. `1 {1: 1, 2 {2: 1, 3: 7, 5: 0}}` (initialize) → `1 {1: 1, 2 {1: 1, 2: <owned games>…}}` (≈139 KB, ≈190 ms);
+  2. `1 {1: 2, 19 {1: <22.7 base64 Steam ticket, 128 chars>, 2: 0, 3 {1: 359550, 2: <22.9 hex, 480 chars>,
+     3: <SteamID, 17 digits>}}, 30: <UbiServices ticket>, 31: <UbiServices session id>}` (the Steam proof) →
+     `1 {1: 2, 18 {1: 1}}` (≈70 ms);
+  3. about 3 s later, `1 {1: 3, 14 {1: 1843, 2: 0, 3: 1843}, 30: <UbiServices ticket>, 31: <session id>}` →
+     `1 {1: 3, 13 {1: 1, 2: <game ticket>}}`, then the push `2 {6 {1: 1843}}` (presumably "game started").
+
+  upc-lite (`crates/upc-lite/src/dmx.rs`) connects to `dmx.upc.ubisoft.com:443` (TLS, webpki roots), sends the version push,
+  authenticates (request 0), opens `ownership_service` (request 1) and replays steps 1–3 with the same inner ids,
+  waiting for each answer. Step 2 is skipped (with a warning) when `game_start` carried no `22.7`/`22.9`. Unrelated
+  responses and pushes are skipped, service frames split across pushes are reassembled, and the socket is closed as
+  soon as the ticket arrives. Each step is logged at `info` (`tcp connected`, `tls handshake ok`, `dmx
+  authenticated`, `opened ownership_service conn_id=…`, `ownership initialized`, `steam ownership answered`, `got
+  game ticket`, each with `ms` since the start), and the 15 s timeout reports the last completed step
+  (`demux timed out; last completed step: …`). `UPC_LITE_DMX_ADDR=host:port` points it elsewhere (TLS);
+  `UPC_LITE_DMX_ADDR=off` disables it. Logs show only lengths and result codes, never a ticket. *Open:* field `31`
+  was a UUID in the capture; upc-lite sends the sign-in `sessionId` there (the profile id is also a UUID).
+- **Demux TLS:** the server negotiates TLS 1.2 only (ECDHE-ECDSA-AES256-GCM-SHA384). rustls offering 1.3 + 1.2
+  completes the handshake as 1.2 in ≈90 ms; OpenSSL 3.5's default ClientHello is dropped with an immediate EOF, so
+  test with `openssl s_client -tls1_2`. There is no server greeting: the client speaks first.
+- **Live, 2026-12-03:** the earlier client (ticket request first, initialize only after a refusal, no Steam proof)
+  hit its 15 s timeout without saying where it stalled. Skipping steps 1–2 is the prime suspect, not confirmed; the
+  per-step logs will say.
 - **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
   `clientIpCountry`.
 - **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`

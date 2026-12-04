@@ -43,12 +43,20 @@ impl AuthProvider for FakeAuth {
 struct FakeGameTickets {
     fail: bool,
     calls: Mutex<Vec<(String, String, u32)>>,
+    steam: Mutex<Vec<SteamTickets>>,
+}
+
+impl FakeGameTickets {
+    fn new(fail: bool) -> Arc<Self> {
+        Arc::new(Self { fail, calls: Mutex::new(Vec::new()), steam: Mutex::new(Vec::new()) })
+    }
 }
 
 #[async_trait]
 impl GameTicketProvider for FakeGameTickets {
-    async fn game_ticket(&self, s: &AccountSession, product_id: u32) -> Result<GameTicket, DmxError> {
+    async fn game_ticket(&self, s: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
         self.calls.lock().unwrap().push((s.ticket.clone(), s.session_id.clone(), product_id));
+        self.steam.lock().unwrap().push(steam.clone());
         if self.fail {
             return Err(DmxError::TicketRefused { result: Some(3) });
         }
@@ -122,6 +130,8 @@ fn game_start_in() -> GameStartIn {
                     steam_id: Some("7656".into()),
                     app_id: Some(359550),
                     auth_blob: Some(vec![0x08, 0x02]),
+                    ticket_b64: Some(SteamTicketB64 { id: Some(1), ticket: Some("STEAM_B64".into()) }),
+                    session_ticket_hex: Some("beef".into()),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -312,7 +322,7 @@ async fn game_start_non_utf8_path_still_signs_in() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn init_carries_the_demux_game_ticket() {
-    let g = Arc::new(FakeGameTickets { fail: false, calls: Mutex::new(Vec::new()) });
+    let g = FakeGameTickets::new(false);
     let s = start_with(Duration::ZERO, Some(g.clone()));
     do_game_start(&s.names).await;
     let mut ipc = connect(&s.names.ipc).await;
@@ -322,13 +332,17 @@ async fn init_carries_the_demux_game_ticket() {
     assert_eq!(init.app.unwrap().app_id, UBI_APP_ID_SIEGE);
     // Asked with the launcher ticket and session id from sign-in, for Siege.
     assert_eq!(*g.calls.lock().unwrap(), [("FAKE_TICKET".to_string(), "sess".to_string(), 1843)]);
+    // …and with the Steam proof from game_start, which demux's ownership_service gets before the ticket request.
+    let steam = g.steam.lock().unwrap()[0].clone();
+    assert_eq!((steam.steam_id.as_str(), steam.app_id), ("7656", 359550));
+    assert_eq!((steam.ticket_b64.as_deref(), steam.session_ticket_hex.as_deref()), (Some("STEAM_B64"), Some("beef")));
     assert_eq!(s.state.session().unwrap().game_ticket.as_deref(), Some("GAME_TICKET"));
     s.stop.send(true).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn init_falls_back_to_the_launcher_ticket_when_demux_fails() {
-    let g = Arc::new(FakeGameTickets { fail: true, calls: Mutex::new(Vec::new()) });
+    let g = FakeGameTickets::new(true);
     let s = start_with(Duration::ZERO, Some(g.clone()));
     do_game_start(&s.names).await;
     let mut ipc = connect(&s.names.ipc).await;

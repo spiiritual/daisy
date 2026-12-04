@@ -7,14 +7,17 @@
 //! 2. request `1 {1: 0, 2 {1 {3: <UbiServices ticket>}, 2: "uplay_pc", 4: 0}}` → response `1 {1: 0, 2 {1: 1}}`;
 //! 3. request `1 {1: 1, 3 {2: "ownership_service"}}` → response `1 {1: 1, 3 {1: <connection id>, 2: 1}}`;
 //! 4. service data `2 {1 {1: <connection id>, 2: <payload>}}`, where the payload is itself u32-BE framed protobuf.
-//!    On `ownership_service` the request `1 {1: <req id>, 14 {1: product, 2: 0, 3: product}, 30: <UbiServices
-//!    ticket>, 31: <UbiServices session id>}` is answered by `1 {1: <req id>, 13 {1: 1, 2: <game ticket>}}`.
 //!
-//! The real launcher sends an `InitializeReq` (`1 {1: <id>, 2 {2: 1, 3: 7, 5: 0}}`, answered with the whole owned-games
-//! list) before the ticket request. We skip it and only send it, then retry once, if the ticket request is refused.
+//! On `ownership_service` we replay the real launcher's state machine, waiting for each answer:
+//!
+//! 1. `InitializeReq` `1 {1: 1, 2 {2: 1, 3: 7, 5: 0}}` → `1 {1: 1, 2 {1: 1, 2: <owned games>…}}` (≈140 KB);
+//! 2. for a Steam launch, the Steam proof `1 {1: 2, 19 {1: <22.7 ticket>, 2: 0, 3 {1: <Steam app id>, 2: <22.9 hex>,
+//!    3: <SteamID>}}, 30: <UbiServices ticket>, 31: <session id>}` → `1 {1: 2, 18 {1: 1}}`;
+//! 3. the game ticket `1 {1: 3, 14 {1: product, 2: 0, 3: product}, 30: <UbiServices ticket>, 31: <session id>}` →
+//!    `1 {1: 3, 13 {1: 1, 2: <game ticket>}}`.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -22,7 +25,7 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::auth::AccountSession;
+use crate::auth::{AccountSession, SteamTickets};
 use crate::framing::{read_frame, write_frame};
 use crate::proto::redact;
 use crate::MAX_FRAME_LEN;
@@ -181,6 +184,8 @@ pub struct OwnershipReq {
     pub initialize: Option<InitializeReq>,
     #[prost(message, optional, tag = "14")]
     pub game_ticket: Option<GameTicketReq>,
+    #[prost(message, optional, tag = "19")]
+    pub steam_ownership: Option<SteamOwnershipReq>,
     /// `30`: the UbiServices (launcher) ticket.
     #[prost(string, optional, tag = "30")]
     pub ubi_ticket: Option<String>,
@@ -195,6 +200,49 @@ impl fmt::Debug for OwnershipReq {
             .field("request_id", &self.request_id)
             .field("initialize", &self.initialize)
             .field("game_ticket", &self.game_ticket)
+            .field("steam_ownership", &self.steam_ownership)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `19 {1: <22.7 base64 Steam ticket>, 2: 0, 3 {…}}`: the Steam proof a Steam-launched game's owner sends.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct SteamOwnershipReq {
+    #[prost(string, optional, tag = "1")]
+    pub steam_ticket: Option<String>,
+    #[prost(uint32, optional, tag = "2")]
+    pub unknown2: Option<u32>,
+    #[prost(message, optional, tag = "3")]
+    pub steam: Option<SteamSessionProof>,
+}
+
+impl fmt::Debug for SteamOwnershipReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamOwnershipReq")
+            .field("steam_ticket_len", &self.steam_ticket.as_ref().map(String::len))
+            .field("steam", &self.steam)
+            .finish()
+    }
+}
+
+/// `19.3 {1: Steam app id, 2: <22.9 hex session ticket>, 3: <SteamID as decimal string>}`.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct SteamSessionProof {
+    #[prost(uint32, optional, tag = "1")]
+    pub app_id: Option<u32>,
+    #[prost(string, optional, tag = "2")]
+    pub session_ticket_hex: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    pub steam_id: Option<String>,
+}
+
+impl fmt::Debug for SteamSessionProof {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamSessionProof")
+            .field("app_id", &self.app_id)
+            .field("session_ticket_len", &self.session_ticket_hex.as_ref().map(String::len))
             .finish_non_exhaustive()
     }
 }
@@ -225,8 +273,21 @@ pub struct GameTicketReq {
 pub struct OwnershipRsp {
     #[prost(uint32, optional, tag = "1")]
     pub request_id: Option<u32>,
+    /// `2 {1: result, 2: <owned games, not decoded>}`.
+    #[prost(message, optional, tag = "2")]
+    pub initialize: Option<ResultRsp>,
     #[prost(message, optional, tag = "13")]
     pub game_ticket: Option<GameTicketRsp>,
+    /// `18 {1: result}`.
+    #[prost(message, optional, tag = "18")]
+    pub steam_ownership: Option<ResultRsp>,
+}
+
+/// `{1: result (1 = ok)}`; other fields are skipped.
+#[derive(Clone, PartialEq, Message)]
+pub struct ResultRsp {
+    #[prost(uint32, optional, tag = "1")]
+    pub result: Option<u32>,
 }
 
 /// `13 {1: result (1 = ok), 2: game ticket}`.
@@ -284,12 +345,13 @@ pub enum DmxError {
     Io(String),
     /// The server closed the connection before answering.
     Closed,
-    Timeout,
+    /// No answer in time; the payload is the last step that completed (see [`step`]).
+    TimedOut(&'static str),
     /// Authentication answered without `success: 1`.
     AuthRejected(Option<u32>),
     /// `ownership_service` could not be opened.
     OpenRejected(Option<u32>),
-    /// The ticket request was answered without `result: 1` and a ticket (after one Initialize + retry).
+    /// The ticket request was answered without `result: 1` and a ticket.
     TicketRefused { result: Option<u32> },
     /// A frame that doesn't decode as the expected message.
     Protocol(String),
@@ -300,7 +362,7 @@ impl fmt::Display for DmxError {
         match self {
             DmxError::Io(e) => write!(f, "demux connection failed: {e}"),
             DmxError::Closed => write!(f, "demux closed the connection"),
-            DmxError::Timeout => write!(f, "demux timed out"),
+            DmxError::TimedOut(last) => write!(f, "demux timed out; last completed step: {last}"),
             DmxError::AuthRejected(s) => write!(f, "demux rejected authentication (success = {s:?})"),
             DmxError::OpenRejected(s) => write!(f, "demux refused to open {OWNERSHIP_SERVICE} (success = {s:?})"),
             DmxError::TicketRefused { result } => write!(f, "{OWNERSHIP_SERVICE} refused the game ticket (result = {result:?})"),
@@ -322,10 +384,52 @@ impl From<std::io::Error> for DmxError {
     }
 }
 
+/// The steps of a demux exchange, in order. Each is logged at `info` when it completes, and
+/// [`DmxError::TimedOut`] carries the last one.
+pub mod step {
+    pub const NONE: &str = "none (tcp connect pending)";
+    pub const TCP: &str = "tcp connected";
+    pub const TLS: &str = "tls handshake ok";
+    pub const AUTH: &str = "dmx authenticated";
+    pub const OPEN: &str = "opened ownership_service";
+    pub const INIT: &str = "ownership initialized";
+    pub const STEAM: &str = "steam ownership answered";
+    pub const TICKET: &str = "got game ticket";
+}
+
+/// Records the last completed [`step`], so a timeout can say where the exchange stalled.
+#[derive(Clone)]
+pub struct Progress {
+    last: Arc<Mutex<&'static str>>,
+    start: tokio::time::Instant,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self { last: Arc::new(Mutex::new(step::NONE)), start: tokio::time::Instant::now() }
+    }
+}
+
+impl Progress {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark `step` done and return the milliseconds since the exchange started (for the log line).
+    pub fn done(&self, step: &'static str) -> u64 {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = step;
+        self.start.elapsed().as_millis() as u64
+    }
+
+    pub fn last(&self) -> &'static str {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Where `InitRsp.8` comes from: the demux server in production, a fake in tests.
 #[async_trait]
 pub trait GameTicketProvider: Send + Sync {
-    async fn game_ticket(&self, session: &AccountSession, product_id: u32) -> Result<GameTicket, DmxError>;
+    async fn game_ticket(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError>;
 }
 
 struct Session<'a, S> {
@@ -336,6 +440,7 @@ struct Session<'a, S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
     async fn send<M: Message>(&mut self, m: &M) -> Result<(), DmxError> {
+        // `write_frame` flushes, so nothing sits in a TLS buffer while we wait for the answer.
         Ok(write_frame(self.stream, &m.encode_to_vec()).await?)
     }
 
@@ -398,29 +503,39 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         }
     }
 
-    async fn request_ticket(&mut self, conn: u32, req_id: u32, s: &AccountSession, product_id: u32) -> Result<GameTicketRsp, DmxError> {
-        let req = OwnershipReq {
-            request_id: Some(req_id),
-            game_ticket: Some(GameTicketReq { product_id: Some(product_id), unknown2: Some(0), product_id_2: Some(product_id) }),
-            ubi_ticket: Some(s.ticket.clone()),
-            ubi_session_id: Some(s.session_id.clone()),
-            ..Default::default()
-        };
-        self.service_send(conn, req).await?;
-        let rsp = self.service_response(conn, req_id).await?;
-        Ok(rsp.game_ticket.unwrap_or_default())
+    /// Send `req` (tagged `req_id`) on `conn` and wait for its answer.
+    async fn service_call(&mut self, conn: u32, req_id: u32, req: OwnershipReq) -> Result<OwnershipRsp, DmxError> {
+        self.service_send(conn, OwnershipReq { request_id: Some(req_id), ..req }).await?;
+        self.service_response(conn, req_id).await
     }
 }
 
-fn ok_ticket(r: &GameTicketRsp) -> Option<GameTicket> {
-    match (r.result, r.ticket.as_deref()) {
-        (Some(1), Some(t)) if !t.is_empty() => Some(GameTicket(t.to_owned())),
-        _ => None,
+/// `19 {…}` from the `game_start` Steam block, if it carried everything the launcher sends.
+fn steam_ownership(steam: &SteamTickets) -> Option<SteamOwnershipReq> {
+    let ticket = steam.ticket_b64.as_deref().filter(|t| !t.is_empty())?;
+    let hex = steam.session_ticket_hex.as_deref().filter(|t| !t.is_empty())?;
+    if steam.steam_id.is_empty() || steam.app_id == 0 {
+        return None;
     }
+    Some(SteamOwnershipReq {
+        steam_ticket: Some(ticket.to_owned()),
+        unknown2: Some(0),
+        steam: Some(SteamSessionProof {
+            app_id: Some(steam.app_id),
+            session_ticket_hex: Some(hex.to_owned()),
+            steam_id: Some(steam.steam_id.clone()),
+        }),
+    })
 }
 
 /// Run the demux exchange on an already-connected (TLS) stream and return the game ticket for `product_id`.
-pub async fn fetch_game_ticket<S>(stream: &mut S, session: &AccountSession, product_id: u32) -> Result<GameTicket, DmxError>
+pub async fn fetch_game_ticket<S>(
+    stream: &mut S,
+    session: &AccountSession,
+    steam: &SteamTickets,
+    product_id: u32,
+    progress: &Progress,
+) -> Result<GameTicket, DmxError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -442,7 +557,8 @@ where
     if success != Some(1) {
         return Err(DmxError::AuthRejected(success));
     }
-    tracing::debug!("demux: authenticated");
+    let ms = progress.done(step::AUTH);
+    tracing::info!(ms, "demux: {}", step::AUTH);
 
     let open = OpenConnectionReq { service_name: Some(OWNERSHIP_SERVICE.into()) };
     s.send(&Upstream { request: Some(Req { request_id: Some(1), authenticate: None, open_connection: Some(open) }), push: None })
@@ -452,23 +568,49 @@ where
         (Some(1), Some(c)) => c,
         _ => return Err(DmxError::OpenRejected(open.success)),
     };
-    tracing::debug!(conn, "demux: {OWNERSHIP_SERVICE} open");
+    let ms = progress.done(step::OPEN);
+    tracing::info!(conn_id = conn, ms, "demux: {}", step::OPEN);
 
-    let first = s.request_ticket(conn, 1, session, product_id).await?;
-    if let Some(t) = ok_ticket(&first) {
-        return Ok(t);
-    }
-    tracing::warn!(result = ?first.result, has_ticket = first.ticket.is_some(),
-        "demux: game ticket refused; sending InitializeReq like the real launcher and retrying once");
+    // The ids below are the real launcher's: 1 = Initialize, 2 = Steam proof, 3 = game ticket.
     let init = OwnershipReq {
-        request_id: Some(2),
         initialize: Some(InitializeReq { unknown2: Some(1), unknown3: Some(7), unknown5: Some(0) }),
         ..Default::default()
     };
-    s.service_send(conn, init).await?;
-    s.service_response(conn, 2).await?;
-    let second = s.request_ticket(conn, 3, session, product_id).await?;
-    ok_ticket(&second).ok_or(DmxError::TicketRefused { result: second.result })
+    let r = s.service_call(conn, 1, init).await?.initialize.and_then(|i| i.result);
+    let ms = progress.done(step::INIT);
+    tracing::info!(result = ?r, ms, "demux: {}", step::INIT);
+
+    let with_ubi = |req: OwnershipReq| OwnershipReq {
+        ubi_ticket: Some(session.ticket.clone()),
+        ubi_session_id: Some(session.session_id.clone()),
+        ..req
+    };
+    match steam_ownership(steam) {
+        Some(proof) => {
+            let req = with_ubi(OwnershipReq { steam_ownership: Some(proof), ..Default::default() });
+            let r = s.service_call(conn, 2, req).await?.steam_ownership.and_then(|o| o.result);
+            if r != Some(1) {
+                tracing::warn!(result = ?r, "demux: Steam ownership not confirmed; asking for the ticket anyway");
+            }
+            let ms = progress.done(step::STEAM);
+            tracing::info!(result = ?r, ms, "demux: {}", step::STEAM);
+        }
+        None => tracing::warn!("demux: no Steam proof from game_start (22.7/22.9); skipping that step"),
+    }
+
+    let req = with_ubi(OwnershipReq {
+        game_ticket: Some(GameTicketReq { product_id: Some(product_id), unknown2: Some(0), product_id_2: Some(product_id) }),
+        ..Default::default()
+    });
+    let rsp = s.service_call(conn, 3, req).await?.game_ticket.unwrap_or_default();
+    match (rsp.result, rsp.ticket) {
+        (Some(1), Some(t)) if !t.is_empty() => {
+            let ms = progress.done(step::TICKET);
+            tracing::info!(product_id, game_ticket_len = t.len(), ms, "demux: {}", step::TICKET);
+            Ok(GameTicket(t))
+        }
+        (result, _) => Err(DmxError::TicketRefused { result }),
+    }
 }
 
 /// The production provider: a fresh TLS connection to demux per sign-in, closed as soon as the ticket arrives.
@@ -492,6 +634,7 @@ impl DmxClient {
         // ring, like reqwest here: aws-lc-rs (rustls' post-quantum default) would add a C/cmake build dependency.
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
+        // The server speaks TLS 1.2 only; rustls offers 1.3 and 1.2 and settles on 1.2 (checked live).
         let config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("ring supports the default TLS versions")
@@ -511,21 +654,27 @@ impl DmxClient {
         self
     }
 
-    async fn run(&self, session: &AccountSession, product_id: u32) -> Result<GameTicket, DmxError> {
+    async fn run(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32, progress: &Progress) -> Result<GameTicket, DmxError> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         tcp.set_nodelay(true).ok();
+        let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+        let ms = progress.done(step::TCP);
+        tracing::info!(host = %self.host, port = self.port, %peer, ms, "demux: {}", step::TCP);
         match &self.tls {
             Some(tls) => {
                 let name = tokio_rustls::rustls::pki_types::ServerName::try_from(self.host.clone())
                     .map_err(|e| DmxError::Io(format!("bad server name: {e}")))?;
-                let mut stream = tls.connect(name, tcp).await?;
-                let r = fetch_game_ticket(&mut stream, session, product_id).await;
+                let mut stream = tls.connect(name, tcp).await.map_err(|e| DmxError::Io(format!("TLS handshake: {e}")))?;
+                let version = stream.get_ref().1.protocol_version();
+                let ms = progress.done(step::TLS);
+                tracing::info!(?version, ms, "demux: {}", step::TLS);
+                let r = fetch_game_ticket(&mut stream, session, steam, product_id, progress).await;
                 stream.shutdown().await.ok();
                 r
             }
             None => {
                 let mut stream = tcp;
-                let r = fetch_game_ticket(&mut stream, session, product_id).await;
+                let r = fetch_game_ticket(&mut stream, session, steam, product_id, progress).await;
                 stream.shutdown().await.ok();
                 r
             }
@@ -535,7 +684,11 @@ impl DmxClient {
 
 #[async_trait]
 impl GameTicketProvider for DmxClient {
-    async fn game_ticket(&self, session: &AccountSession, product_id: u32) -> Result<GameTicket, DmxError> {
-        tokio::time::timeout(self.timeout, self.run(session, product_id)).await.map_err(|_| DmxError::Timeout)?
+    async fn game_ticket(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
+        let progress = Progress::new();
+        match tokio::time::timeout(self.timeout, self.run(session, steam, product_id, &progress)).await {
+            Ok(r) => r,
+            Err(_) => Err(DmxError::TimedOut(progress.last())),
+        }
     }
 }

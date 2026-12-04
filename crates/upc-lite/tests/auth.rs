@@ -79,7 +79,13 @@ async fn mock(respond: Responder) -> (String, Arc<Mutex<Vec<Seen>>>) {
 const APP_ID: &str = "00000000-aaaa-bbbb-cccc-000000000000";
 
 fn tickets() -> SteamTickets {
-    SteamTickets { steam_id: "76561190000000000".into(), app_id: 359550, ticket: Some("CAIQSECRETB64+/==".into()) }
+    SteamTickets {
+        steam_id: "76561190000000000".into(),
+        app_id: 359550,
+        ticket: Some("CAIQSECRETB64+/==".into()),
+        ticket_b64: Some("STEAMSECRET227".into()),
+        session_ticket_hex: Some("cafeSECRET229".into()),
+    }
 }
 
 const SESSION_JSON: &str = r#"{
@@ -182,7 +188,9 @@ fn redacts_tokens_in_debug() {
     assert!(s.contains("prof-1"));
 
     let t = format!("{:?}", tickets());
-    assert!(!t.contains("SECRETB64"), "{t}");
+    for secret in ["SECRETB64", "SECRET227", "SECRET229"] {
+        assert!(!t.contains(secret), "{t}");
+    }
 }
 
 #[test]
@@ -202,11 +210,15 @@ fn steam_tickets_from_game_start_block() {
         auth_blob: Some(raw_22_2),
         app_id: Some(359550),
         session_ticket_hex: Some("abcd".into()),
+        ticket_b64: Some(upc_lite::proto::SteamTicketB64 { id: Some(1), ticket: Some("B64TICKET".into()) }),
         ..Default::default()
     };
     let t = SteamTickets::from(&block);
     assert_eq!(t.steam_id, "7656");
     assert_eq!(t.app_id, 359550);
     assert_eq!(t.ticket.as_deref(), Some("CAIQARgAIFQqAt6t"));
+    // 22.7.2 and 22.9 are kept for demux's ownership_service.
+    assert_eq!(t.ticket_b64.as_deref(), Some("B64TICKET"));
+    assert_eq!(t.session_ticket_hex.as_deref(), Some("abcd"));
     assert_eq!(SteamTickets::from(&SteamBlock { auth_blob: Some(vec![]), ..block }).ticket, None);
 }

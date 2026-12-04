@@ -121,7 +121,7 @@ impl AppState {
                 tracing::info!(profile_id = %s.profile_id, name = %s.display_name, "signed in to UbiServices");
                 // Published only after the game ticket attempt, so InitReq waits for the ticket the game needs.
                 if let Some(p) = &self.game_tickets {
-                    match p.game_ticket(&s, self.product_id).await {
+                    match p.game_ticket(&s, &tickets, self.product_id).await {
                         Ok(t) => {
                             tracing::info!(game_ticket_len = t.len(), "got the game ticket from demux");
                             s.game_ticket = Some(t.into_string());

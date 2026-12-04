@@ -5,33 +5,46 @@ use std::time::Duration;
 
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
-use upc_lite::auth::AccountSession;
+use upc_lite::auth::{AccountSession, SteamTickets};
 use upc_lite::dmx::*;
 use upc_lite::framing::{read_frame, write_frame};
 
 const LAUNCHER_TICKET: &str = "LAUNCHER_TICKET_SECRET";
 const SESSION_ID: &str = "11111111-2222-3333-4444-555555555555";
 const GAME_TICKET: &str = "eyJlbmMiOiJBMTI4Q0JD.GAME_TICKET_SECRET.sig";
+const STEAM_TICKET: &str = "STEAM_227_SECRET";
+const STEAM_HEX: &str = "beefSTEAM229SECRET";
+const STEAM_ID: &str = "76561190000000000";
 
 fn session() -> AccountSession {
     AccountSession { ticket: LAUNCHER_TICKET.into(), session_id: SESSION_ID.into(), ..Default::default() }
 }
 
-#[derive(Clone, Copy, Default)]
+fn steam() -> SteamTickets {
+    SteamTickets {
+        steam_id: STEAM_ID.into(),
+        app_id: 359550,
+        ticket: None,
+        ticket_b64: Some(STEAM_TICKET.into()),
+        session_ticket_hex: Some(STEAM_HEX.into()),
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Script {
     auth_success: u32,
     open_success: u32,
-    /// Refuse the first ticket request with this result (the client then sends InitializeReq and retries).
-    refuse_first_with: Option<u32>,
-    /// Refuse every ticket request.
-    always_refuse: bool,
+    /// Answer the ticket request with this result and no ticket.
+    refuse_ticket: Option<u32>,
     /// Close right after authentication.
     close_after_auth: bool,
+    /// Never answer InitializeReq.
+    stall_on_init: bool,
 }
 
 impl Script {
     fn ok() -> Self {
-        Self { auth_success: 1, open_success: 1, ..Default::default() }
+        Self { auth_success: 1, open_success: 1, refuse_ticket: None, close_after_auth: false, stall_on_init: false }
     }
 }
 
@@ -41,6 +54,24 @@ struct Seen {
     raw: Vec<Vec<u8>>,
     ownership: Vec<OwnershipReq>,
     ownership_raw: Vec<Vec<u8>>,
+}
+
+impl Seen {
+    /// `(request id, kind)` for every ownership request, in order.
+    fn kinds(&self) -> Vec<(Option<u32>, &'static str)> {
+        self.ownership
+            .iter()
+            .map(|o| {
+                let kind = match (&o.initialize, &o.steam_ownership, &o.game_ticket) {
+                    (Some(_), None, None) => "init",
+                    (None, Some(_), None) => "steam",
+                    (None, None, Some(_)) => "ticket",
+                    _ => "mixed",
+                };
+                (o.request_id, kind)
+            })
+            .collect()
+    }
 }
 
 const CONN: u32 = 2;
@@ -59,9 +90,27 @@ async fn send<S: AsyncWrite + Unpin, M: Message>(s: &mut S, m: &M) {
     write_frame(s, &m.encode_to_vec()).await.unwrap();
 }
 
+/// Appends a length-delimited field (`key` already encoded as one byte).
+fn ld(key: u8, body: &[u8], out: &mut Vec<u8>) {
+    out.push(key);
+    prost::encoding::encode_varint(body.len() as u64, out);
+    out.extend_from_slice(body);
+}
+
+/// `1 {1: rid, 2 {1: 1, 2: <owned games>}}`, with a ≈140 KB owned-games blob like the real one.
+fn initialize_reply(rid: Option<u32>) -> Vec<u8> {
+    let mut init = vec![0x08, 0x01];
+    ld(0x12, &[0x5a; 140_000], &mut init);
+    let mut rsp = vec![0x08];
+    prost::encoding::encode_varint(u64::from(rid.unwrap_or(0)), &mut rsp);
+    ld(0x12, &init, &mut rsp);
+    let mut out = Vec::new();
+    ld(0x0a, &rsp, &mut out);
+    out
+}
+
 /// Plays dmx.upc.ubisoft.com.
 async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen: Arc<Mutex<Seen>>) {
-    let mut tickets_asked = 0;
     while let Ok(Some(frame)) = read_frame(&mut s).await {
         seen.lock().unwrap().raw.push(frame.clone());
         let up = Upstream::decode(frame.as_slice()).unwrap();
@@ -87,6 +136,7 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
             assert_eq!(n + 4, data.len(), "one u32-BE framed ownership message per push");
             let inner = data[4..].to_vec();
             let req = OwnershipUpstream::decode(inner.as_slice()).unwrap().request.unwrap();
+            let initialized = seen.lock().unwrap().ownership.iter().any(|o| o.initialize.is_some());
             {
                 let mut g = seen.lock().unwrap();
                 g.ownership.push(req.clone());
@@ -94,41 +144,54 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
             }
             let rid = req.request_id;
             let reply = if req.initialize.is_some() {
-                OwnershipRsp { request_id: rid, game_ticket: None }
+                if script.stall_on_init {
+                    continue;
+                }
+                initialize_reply(rid)
+            } else if req.steam_ownership.is_some() {
+                let r = OwnershipRsp { request_id: rid, steam_ownership: Some(ResultRsp { result: Some(1) }), ..Default::default() };
+                OwnershipDownstream { response: Some(r) }.encode_to_vec()
             } else {
-                tickets_asked += 1;
-                let refuse = script.always_refuse || (tickets_asked == 1 && script.refuse_first_with.is_some());
-                let r = if refuse {
-                    GameTicketRsp { result: Some(script.refuse_first_with.unwrap_or(5)), ticket: None }
-                } else {
-                    GameTicketRsp { result: Some(1), ticket: Some(GAME_TICKET.into()) }
+                // Like the real server (we think): no ticket before Initialize.
+                assert!(initialized, "ticket requested before InitializeReq");
+                let r = match script.refuse_ticket {
+                    Some(code) => GameTicketRsp { result: Some(code), ticket: None },
+                    None => GameTicketRsp { result: Some(1), ticket: Some(GAME_TICKET.into()) },
                 };
-                OwnershipRsp { request_id: rid, game_ticket: Some(r) }
+                OwnershipDownstream { response: Some(OwnershipRsp { request_id: rid, game_ticket: Some(r), ..Default::default() }) }.encode_to_vec()
             };
-            // An unrelated ownership message first, then the reply split across two data pushes.
-            let mut bytes = be32(&OwnershipDownstream { response: Some(OwnershipRsp { request_id: Some(500), game_ticket: None }) }.encode_to_vec());
-            bytes.extend(be32(&OwnershipDownstream { response: Some(reply) }.encode_to_vec()));
-            let cut = bytes.len() - 7;
-            send(&mut s, &data_push(CONN, bytes[..cut].to_vec())).await;
-            send(&mut s, &data_push(CONN, bytes[cut..].to_vec())).await;
+            // An unrelated ownership message first, then the reply split across pushes.
+            let mut bytes = be32(&OwnershipDownstream { response: Some(OwnershipRsp { request_id: Some(500), ..Default::default() }) }.encode_to_vec());
+            bytes.extend(be32(&reply));
+            for chunk in bytes.chunks(bytes.len() / 3 + 1) {
+                send(&mut s, &data_push(CONN, chunk.to_vec())).await;
+            }
         }
     }
 }
 
-async fn run(script: Script) -> (Result<GameTicket, DmxError>, Arc<Mutex<Seen>>) {
+async fn run_with(script: Script, steam: SteamTickets) -> (Result<GameTicket, DmxError>, Arc<Mutex<Seen>>, Progress) {
     let (mut client, server) = tokio::io::duplex(1 << 16);
     let seen = Arc::new(Mutex::new(Seen::default()));
     let p = tokio::spawn(peer(server, script, seen.clone()));
-    let r = tokio::time::timeout(Duration::from_secs(10), fetch_game_ticket(&mut client, &session(), 1843)).await.expect("no hang");
+    let progress = Progress::new();
+    let r = tokio::time::timeout(Duration::from_secs(10), fetch_game_ticket(&mut client, &session(), &steam, 1843, &progress))
+        .await
+        .expect("no hang");
     drop(client);
     p.await.unwrap();
-    (r, seen)
+    (r, seen, progress)
+}
+
+async fn run(script: Script) -> (Result<GameTicket, DmxError>, Arc<Mutex<Seen>>, Progress) {
+    run_with(script, steam()).await
 }
 
 #[tokio::test]
 async fn fetches_the_game_ticket_like_the_launcher() {
-    let (r, seen) = run(Script::ok()).await;
+    let (r, seen, progress) = run(Script::ok()).await;
     assert_eq!(r.unwrap().as_str(), GAME_TICKET);
+    assert_eq!(progress.last(), step::TICKET);
     let seen = seen.lock().unwrap();
 
     // 1. Client version push, byte for byte: 2 {4 {1: 13423}}.
@@ -140,44 +203,53 @@ async fn fetches_the_game_ticket_like_the_launcher() {
     assert_eq!(a.token.unwrap().ubi_ticket.as_deref(), Some(LAUNCHER_TICKET));
     assert_eq!((a.client_id.as_deref(), a.unknown4), (Some("uplay_pc"), Some(0)));
     assert!(seen.raw[1].starts_with(&[0x0a]) && seen.raw[1][2..4] == [0x08, 0x00], "request id 0 is explicit");
-    // 3. Open ownership_service.
-    let open = Upstream::decode(seen.raw[2].as_slice()).unwrap().request.unwrap();
-    assert_eq!(open.request_id, Some(1));
-    assert_eq!(open.open_connection.unwrap().service_name.as_deref(), Some("ownership_service"));
-    // 4. One ticket request, no InitializeReq: 1 {1: id, 14 {1: 1843, 2: 0, 3: 1843}, 30: ticket, 31: session id}.
-    assert_eq!(seen.ownership.len(), 1);
-    let t = &seen.ownership[0];
-    assert!(t.initialize.is_none());
+    assert!(seen.raw[1].ends_with(b"\x12\x08uplay_pc\x20\x00"));
+    // 3. Open ownership_service: 1 {1: 1, 3 {2: "ownership_service"}}.
+    assert_eq!(seen.raw[2], b"\x0a\x17\x08\x01\x1a\x13\x12\x11ownership_service");
+
+    // 4. Ownership, in the real launcher's order and with its request ids.
+    assert_eq!(seen.kinds(), [(Some(1), "init"), (Some(2), "steam"), (Some(3), "ticket")]);
+    // InitializeReq exactly as captured: 1 {1: 1, 2 {2: 1, 3: 7, 5: 0}}.
+    assert_eq!(seen.ownership_raw[0], [0x0a, 0x0a, 0x08, 0x01, 0x12, 0x06, 0x10, 0x01, 0x18, 0x07, 0x28, 0x00]);
+    // Steam proof: 19 {1: 22.7 ticket, 2: 0, 3 {1: 359550, 2: 22.9 hex, 3: SteamID}}, 30, 31.
+    let st = &seen.ownership[1];
+    let proof = st.steam_ownership.clone().unwrap();
+    assert_eq!((proof.steam_ticket.as_deref(), proof.unknown2), (Some(STEAM_TICKET), Some(0)));
+    let p = proof.steam.unwrap();
+    assert_eq!((p.app_id, p.session_ticket_hex.as_deref(), p.steam_id.as_deref()), (Some(359550), Some(STEAM_HEX), Some(STEAM_ID)));
+    assert_eq!((st.ubi_ticket.as_deref(), st.ubi_session_id.as_deref()), (Some(LAUNCHER_TICKET), Some(SESSION_ID)));
+    assert!(seen.ownership_raw[1].windows(2).any(|w| w == [0x9a, 0x01]), "field 19, length-delimited");
+    // Ticket: 1 {1: 3, 14 {1: 1843, 2: 0, 3: 1843}, 30: ticket, 31: session id}.
+    let t = &seen.ownership[2];
     assert_eq!(t.game_ticket.clone().unwrap(), GameTicketReq { product_id: Some(1843), unknown2: Some(0), product_id_2: Some(1843) });
     assert_eq!((t.ubi_ticket.as_deref(), t.ubi_session_id.as_deref()), (Some(LAUNCHER_TICKET), Some(SESSION_ID)));
-    // 14 {08 b3 0e 10 00 18 b3 0e}: the 0 is explicit, as captured.
-    assert!(seen.ownership_raw[0].windows(10).any(|w| w == [0x72, 0x08, 0x08, 0xb3, 0x0e, 0x10, 0x00, 0x18, 0xb3, 0x0e]));
+    assert!(seen.ownership_raw[2].windows(10).any(|w| w == [0x72, 0x08, 0x08, 0xb3, 0x0e, 0x10, 0x00, 0x18, 0xb3, 0x0e]));
 }
 
 #[tokio::test]
-async fn retries_after_initialize_when_refused() {
-    let (r, seen) = run(Script { refuse_first_with: Some(3), ..Script::ok() }).await;
-    assert_eq!(r.unwrap().as_str(), GAME_TICKET);
-    let seen = seen.lock().unwrap();
-    let kinds: Vec<_> = seen.ownership.iter().map(|o| (o.request_id, o.initialize.is_some(), o.game_ticket.is_some())).collect();
-    assert_eq!(kinds, [(Some(1), false, true), (Some(2), true, false), (Some(3), false, true)]);
-    // InitializeReq exactly as captured: 2 {2: 1, 3: 7, 5: 0}.
-    assert_eq!(seen.ownership[1].initialize.clone().unwrap(), InitializeReq { unknown2: Some(1), unknown3: Some(7), unknown5: Some(0) });
+async fn skips_the_steam_step_without_a_steam_proof() {
+    for steam in [SteamTickets::default(), SteamTickets { session_ticket_hex: None, ..steam() }] {
+        let (r, seen, _) = run_with(Script::ok(), steam).await;
+        assert_eq!(r.unwrap().as_str(), GAME_TICKET);
+        assert_eq!(seen.lock().unwrap().kinds(), [(Some(1), "init"), (Some(3), "ticket")]);
+    }
 }
 
 #[tokio::test]
 async fn reports_failures_without_leaking_tickets() {
     let cases = [
-        (Script { always_refuse: true, refuse_first_with: Some(4), ..Script::ok() }, "result = Some(4)"),
-        (Script { auth_success: 0, ..Script::ok() }, "rejected authentication"),
-        (Script { open_success: 0, ..Script::ok() }, "refused to open ownership_service"),
-        (Script { close_after_auth: true, ..Script::ok() }, "closed"),
+        (Script { refuse_ticket: Some(4), ..Script::ok() }, "result = Some(4)", step::STEAM),
+        (Script { auth_success: 0, ..Script::ok() }, "rejected authentication", step::NONE),
+        (Script { open_success: 0, ..Script::ok() }, "refused to open ownership_service", step::AUTH),
+        (Script { close_after_auth: true, ..Script::ok() }, "closed", step::AUTH),
     ];
-    for (script, want) in cases {
-        let err = run(script).await.0.unwrap_err();
+    for (script, want, last) in cases {
+        let (r, _, progress) = run(script).await;
+        let err = r.unwrap_err();
         let text = format!("{err} {err:?}");
         assert!(text.contains(want), "{text}");
-        for secret in [LAUNCHER_TICKET, SESSION_ID, "GAME_TICKET_SECRET"] {
+        assert_eq!(progress.last(), last, "{text}");
+        for secret in [LAUNCHER_TICKET, SESSION_ID, "GAME_TICKET_SECRET", STEAM_TICKET, STEAM_HEX] {
             assert!(!text.contains(secret), "{text}");
         }
     }
@@ -185,33 +257,51 @@ async fn reports_failures_without_leaking_tickets() {
 
 #[test]
 fn debug_output_redacts_tickets() {
-    let req = OwnershipReq { ubi_ticket: Some(LAUNCHER_TICKET.into()), ubi_session_id: Some(SESSION_ID.into()), ..Default::default() };
+    let proof = SteamOwnershipReq {
+        steam_ticket: Some(STEAM_TICKET.into()),
+        unknown2: Some(0),
+        steam: Some(SteamSessionProof { app_id: Some(359550), session_ticket_hex: Some(STEAM_HEX.into()), steam_id: Some(STEAM_ID.into()) }),
+    };
+    let req = OwnershipReq {
+        ubi_ticket: Some(LAUNCHER_TICKET.into()),
+        ubi_session_id: Some(SESSION_ID.into()),
+        steam_ownership: Some(proof),
+        ..Default::default()
+    };
     let rsp = GameTicketRsp { result: Some(1), ticket: Some(GAME_TICKET.into()) };
     let auth = AuthenticateReq { token: Some(Token { ubi_ticket: Some(LAUNCHER_TICKET.into()) }), client_id: None, unknown4: None };
     let text = format!("{req:?} {rsp:?} {auth:?}");
-    for secret in [LAUNCHER_TICKET, SESSION_ID, "GAME_TICKET_SECRET"] {
+    for secret in [LAUNCHER_TICKET, SESSION_ID, "GAME_TICKET_SECRET", STEAM_TICKET, STEAM_HEX, STEAM_ID] {
         assert!(!text.contains(secret), "{text}");
     }
 }
 
 #[tokio::test]
-async fn client_over_tcp_and_timeout() {
+async fn client_over_tcp_and_timeouts_name_the_last_step() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Seen::default()));
     let s2 = seen.clone();
     tokio::spawn(async move {
         let (sock, _) = listener.accept().await.unwrap();
-        peer(sock, Script::ok(), s2).await;
-        // A second connection that never answers.
+        peer(sock, Script::ok(), s2.clone()).await;
+        // A server that authenticates and opens, then never answers InitializeReq.
+        let (sock, _) = listener.accept().await.unwrap();
+        peer(sock, Script { stall_on_init: true, ..Script::ok() }, s2).await;
+        // One that never says anything.
         let (_sock, _) = listener.accept().await.unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
     let client = DmxClient::plaintext_for_tests("127.0.0.1", port);
-    let t = client.game_ticket(&session(), 1843).await.unwrap();
+    let t = client.game_ticket(&session(), &steam(), 1843).await.unwrap();
     assert_eq!(t.len(), GAME_TICKET.len());
     assert!(!format!("{t:?}").contains("GAME_TICKET_SECRET"));
 
-    let slow = DmxClient::plaintext_for_tests("127.0.0.1", port).with_timeout(Duration::from_millis(200));
-    assert!(matches!(slow.game_ticket(&session(), 1843).await, Err(DmxError::Timeout)));
+    let slow = DmxClient::plaintext_for_tests("127.0.0.1", port).with_timeout(Duration::from_millis(300));
+    let err = slow.game_ticket(&session(), &steam(), 1843).await.unwrap_err();
+    assert!(matches!(err, DmxError::TimedOut(step::OPEN)), "{err:?}");
+    assert_eq!(err.to_string(), "demux timed out; last completed step: opened ownership_service");
+
+    let err = slow.game_ticket(&session(), &steam(), 1843).await.unwrap_err();
+    assert!(matches!(err, DmxError::TimedOut(step::TCP)), "{err:?}");
 }
