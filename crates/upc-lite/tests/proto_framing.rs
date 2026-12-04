@@ -1,0 +1,262 @@
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use prost::Message;
+use tokio::io::{AsyncRead, ReadBuf};
+use upc_lite::framing::{read_frame, write_frame};
+use upc_lite::proto::*;
+use upc_lite::MAX_FRAME_LEN;
+
+/// Hands out at most one byte per read, to exercise reassembly of split frames.
+struct OneByte(Vec<u8>, usize);
+
+impl AsyncRead for OneByte {
+    fn poll_read(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.1 < self.0.len() && buf.remaining() > 0 {
+            let b = self.0[self.1];
+            buf.put_slice(&[b]);
+            self.1 += 1;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn varint(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn field_varint(tag: u32, v: u64, out: &mut Vec<u8>) {
+    varint(((tag as u64) << 3) | 0, out);
+    varint(v, out);
+}
+
+fn field_bytes(tag: u32, b: &[u8], out: &mut Vec<u8>) {
+    varint(((tag as u64) << 3) | 2, out);
+    varint(b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+fn hex(s: &str) -> Vec<u8> {
+    let s: String = s.split_whitespace().collect();
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn framing_roundtrip_and_split_reads() {
+    let mut wire = Vec::new();
+    write_frame(&mut wire, b"hello").await.unwrap();
+    write_frame(&mut wire, &[]).await.unwrap();
+    write_frame(&mut wire, &[7u8; 300]).await.unwrap();
+    assert_eq!(&wire[..9], &[0, 0, 0, 5, b'h', b'e', b'l', b'l', b'o']);
+
+    let mut r = OneByte(wire, 0);
+    assert_eq!(read_frame(&mut r).await.unwrap().unwrap(), b"hello");
+    assert_eq!(read_frame(&mut r).await.unwrap().unwrap(), Vec::<u8>::new());
+    assert_eq!(read_frame(&mut r).await.unwrap().unwrap(), vec![7u8; 300]);
+    assert!(read_frame(&mut r).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn framing_rejects_oversized_and_truncated() {
+    let too_big = ((MAX_FRAME_LEN + 1) as u32).to_be_bytes().to_vec();
+    let err = read_frame(&mut OneByte(too_big, 0)).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    let mut truncated = 10u32.to_be_bytes().to_vec();
+    truncated.extend_from_slice(b"abc");
+    let err = read_frame(&mut OneByte(truncated, 0)).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    let err = read_frame(&mut OneByte(vec![0, 0], 0)).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+    let mut sink = Vec::new();
+    let err = write_frame(&mut sink, &vec![0u8; MAX_FRAME_LEN + 1]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn game_start_progress_and_result_wire_match() {
+    let frames: Vec<Vec<u8>> = GameStartOut::handshake().iter().map(|m| m.encode_to_vec()).collect();
+    assert_eq!(frames.len(), 3);
+    // 1.5.1.1 {1:3, 2:123, 3:0, 4:0, 5:0} — 18 bytes, zeros encoded explicitly.
+    assert_eq!(frames[0], hex("0a10 2a0e 0a0c 0a0a 0803 107b 1800 2000 2800"));
+    // 1.5.1.1 {1:1, 2:113, 3:0, 4:1, 5:0}
+    assert_eq!(frames[1], hex("0a10 2a0e 0a0c 0a0a 0801 1071 1800 2001 2800"));
+    // 2.1 {1:1, 2:0, 8:3, 9 {1 {step 1/113}, 1 {step 3/123}}} — 36 bytes.
+    assert_eq!(
+        frames[2],
+        hex("1222 0a20 0801 1000 4003 4a18 0a0a 0801 1071 1800 2001 2800 0a0a 0803 107b 1800 2000 2800")
+    );
+}
+
+#[test]
+fn game_start_in_extracts_steam_block() {
+    let mut blob = Vec::new();
+    field_varint(1, 2, &mut blob);
+    field_bytes(5, &[0xab; 4], &mut blob);
+    let mut t7 = Vec::new();
+    field_varint(1, 99, &mut t7);
+    field_bytes(2, b"B64TICKET", &mut t7);
+    let mut steam = Vec::new();
+    field_bytes(1, b"7656119800000000", &mut steam);
+    field_bytes(2, &blob, &mut steam);
+    field_bytes(3, b"7656119800000000", &mut steam);
+    field_varint(4, 359550, &mut steam);
+    field_bytes(7, &t7, &mut steam);
+    field_bytes(9, b"deadbeef", &mut steam);
+    field_varint(11, 1, &mut steam);
+    field_bytes(12, b"C:\\Games\\Siege", &mut steam);
+    let mut info = Vec::new();
+    field_varint(1, 13423, &mut info);
+    field_varint(2, 1843, &mut info);
+    field_varint(4, 1, &mut info);
+    field_bytes(10, b"C:\\Games\\Siege\\RainbowSix.exe", &mut info);
+    field_bytes(11, b" -uplay_steam_mode", &mut info);
+    field_varint(12, 134408173427808777, &mut info);
+    field_varint(17, 2, &mut info);
+    field_bytes(22, &steam, &mut info);
+    field_bytes(23, &[], &mut info);
+    let mut req = Vec::new();
+    field_bytes(1, &info, &mut req);
+    let mut top = Vec::new();
+    field_bytes(1, &req, &mut top);
+
+    let msg = GameStartIn::decode(top.as_slice()).unwrap();
+    let info = msg.info().expect("game start info");
+    assert_eq!(info.launcher_build, Some(13423));
+    assert_eq!(info.product_id, Some(1843));
+    assert_eq!(info.game_args.as_deref(), Some(" -uplay_steam_mode"));
+    let steam = info.steam.as_ref().unwrap();
+    assert_eq!(steam.steam_id.as_deref(), Some("7656119800000000"));
+    assert_eq!(steam.app_id, Some(359550));
+    assert_eq!(steam.auth_blob.as_ref().unwrap().data.as_deref(), Some(&[0xab; 4][..]));
+    assert_eq!(steam.ticket_b64.as_ref().unwrap().ticket.as_deref(), Some("B64TICKET"));
+    assert_eq!(steam.session_ticket_hex.as_deref(), Some("deadbeef"));
+    assert_eq!(steam.game_dir.as_deref(), Some(&b"C:\\Games\\Siege"[..]));
+}
+
+#[test]
+fn process_reg_roundtrip() {
+    let mut inner = Vec::new();
+    field_varint(1, 1843, &mut inner);
+    field_varint(2, 4242, &mut inner);
+    field_varint(3, 33556736, &mut inner);
+    field_varint(5, 1, &mut inner);
+    let mut top = Vec::new();
+    field_bytes(2, &inner, &mut top);
+
+    let reg = ApiProcessIn::decode(top.as_slice()).unwrap().register.unwrap();
+    assert_eq!((reg.product_id, reg.pid, reg.api_version, reg.unknown5), (1843, 4242, 33556736, 1));
+
+    let out = ApiProcessOut::registered().encode_to_vec();
+    // 13 {1:1, 3:1, 4:3, 6:0} — 10 bytes as captured.
+    assert_eq!(out, hex("6a08 0801 1801 2003 3000"));
+}
+
+#[test]
+fn ipc_init_product_overlay_store_roundtrip() {
+    // Requests as captured.
+    let product_req = hex("ba01 06 0a04 08808004");
+    let req = IpcReq::decode(product_req.as_slice()).unwrap();
+    assert_eq!(req.product.unwrap().header.unwrap().req_id, 65536);
+
+    let overlay_req = hex("4208 1a06 08808030 1006");
+    let req = IpcReq::decode(overlay_req.as_slice()).unwrap();
+    let ov = req.overlay.unwrap().body.unwrap();
+    assert_eq!((ov.req_id, ov.kind), (786432, 6));
+
+    let mut av = Vec::new();
+    field_varint(1, 327680, &mut av);
+    field_bytes(2, b"00000000-0000-0000-0000-000000000000", &mut av);
+    field_varint(3, 2, &mut av);
+    let mut av1 = Vec::new();
+    field_bytes(1, &av, &mut av1);
+    let mut top = Vec::new();
+    field_bytes(10, &av1, &mut top);
+    let a = IpcReq::decode(top.as_slice()).unwrap().avatar.unwrap().body.unwrap();
+    assert_eq!((a.req_id, a.profile_id.as_str(), a.size), (327680, "00000000-0000-0000-0000-000000000000", 2));
+
+    let mut init = Vec::new();
+    for (t, v) in [(1u32, 1843u64), (2, 7084), (3, 33556736), (4, 1), (5, 1), (11, 1)] {
+        field_varint(t, v, &mut init);
+    }
+    let mut top = Vec::new();
+    field_bytes(1, &init, &mut top);
+    let i = IpcReq::decode(top.as_slice()).unwrap().init.unwrap();
+    assert_eq!((i.product_id, i.pid, i.api_version), (1843, 7084, 33556736));
+
+    // Replies.
+    let init_rsp = IpcRsp::init(InitRsp::new(
+        Account {
+            profile_id: "pid".into(),
+            display_name: "Disp".into(),
+            username: "user".into(),
+            email: "e@x".into(),
+            alt_name: "Disp".into(),
+            country: "US".into(),
+        },
+        1843,
+        vec![1843],
+        "TICKET".into(),
+    ));
+    let bytes = init_rsp.encode_to_vec();
+    let back = IpcRsp::decode(bytes.as_slice()).unwrap().init.unwrap();
+    assert_eq!(back.result, 1);
+    assert_eq!(back.product_id, 1843);
+    assert_eq!(back.owned_products, vec![1843]);
+    assert_eq!(back.ticket, "TICKET");
+    assert_eq!(back.account.unwrap().country, "US");
+    assert_eq!(back.cd_keys.len(), 1, "base product carries an empty CD key entry");
+    assert_eq!(back.cd_keys[0].cd_key, "");
+    // Owned products are unpacked (one tag per id), as captured: 28 b3 0e = field 5 varint 1843.
+    let i5 = bytes.windows(3).position(|w| w == [0x28, 0xb3, 0x0e]);
+    assert!(i5.is_some(), "owned product ids must be unpacked varints");
+    // 7:0 is encoded explicitly.
+    assert!(bytes.windows(2).any(|w| w == [0x38, 0x00]));
+
+    let p = IpcRsp::product(65536, vec![ProductEntry::base_game(1843)]).encode_to_vec();
+    // 15 {1 {1:65536, 2:1, 3 {1:1843, 2:1, 3:1, 4:3, 6:1}}}
+    assert_eq!(p, hex("7a15 0a13 08808004 1001 1a0b 08b30e 1001 1801 2003 3001"));
+
+    let o = IpcRsp::overlay(786432).encode_to_vec();
+    // 5 {3 {1:786432, 2:1}} — 10 bytes as captured.
+    assert_eq!(o, hex("2a08 1a06 08808030 1001"));
+
+    let s = IpcRsp::store(131072).encode_to_vec();
+    // 14 {1 {1:131072, 2:1}} — empty catalogue.
+    assert_eq!(s, hex("7208 0a06 08808008 1001"));
+    let back = IpcRsp::decode(s.as_slice()).unwrap().store.unwrap().list.unwrap();
+    assert_eq!(back.req_id, 131072);
+    assert!(back.products.is_empty());
+
+    let av = IpcRsp::avatar(983040, vec![1, 2, 3, 4]).encode_to_vec();
+    let back = IpcRsp::decode(av.as_slice()).unwrap().avatar.unwrap().body.unwrap();
+    assert_eq!((back.req_id, back.pixels.as_slice(), back.result), (983040, &[1u8, 2, 3, 4][..], 1));
+}
+
+#[test]
+fn inspect_unknown_req_extracts_field_and_req_id() {
+    let mut inner = Vec::new();
+    field_varint(1, 65540, &mut inner);
+    let mut sub = Vec::new();
+    field_bytes(1, &inner, &mut sub);
+    let mut top = Vec::new();
+    field_bytes(42, &sub, &mut top);
+    assert_eq!(inspect_unknown_req(&top), Some((42, Some(65540))));
+
+    // Overlay-style request id at <sub>.3.1 is found too.
+    assert_eq!(inspect_unknown_req(&hex("4208 1a06 08808030 1006")), Some((8, Some(786432))));
+    // No request id.
+    let mut top = Vec::new();
+    field_varint(99, 5, &mut top);
+    assert_eq!(inspect_unknown_req(&top), Some((99, None)));
+    // Garbage.
+    assert_eq!(inspect_unknown_req(&[0xff]), None);
+    assert_eq!(inspect_unknown_req(&[]), None);
+}

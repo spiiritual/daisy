@@ -53,6 +53,27 @@ All named `\\.\pipe\terminal_<session>_<name>` (session 1 here; derive from the 
 - `8`: **UbiServices ticket** (≈684 chars, JWE-style, `{"enc":"A128CBC","environment":"prod",…}`) — what the game uses to talk to Ubisoft directly
 - `9`: repeated `{id, 0}` (≈12 entries, ids 2241…; unknown — achievements? subscriptions?)
 
+## Exact layouts (re-checked against `siege-1` for upc-lite)
+Encoding is proto2-style: the launcher writes zero-valued fields explicitly (e.g. step `{3: 0, 4: 0, 5: 0}`, `InitRsp.7: 0`),
+and repeated scalars are **unpacked** (`InitRsp.5` is one tag per product id). `crates/upc-lite/src/proto.rs` reproduces the
+captured bytes exactly for every reply below.
+
+- **game_start in** `1 {1 {…}}`: `1` build (varint), `2` product, `4: 1`, `10` exe (string), `11` args (string), `12` u64, `17: 2`,
+  `22` Steam block, `23` empty bytes. Steam block: `1` SteamID (string), `2 {1: 2, 2: int, 3: 0, 4: 84, 5: 128 raw bytes}`,
+  `3` SteamID again, `4` app id (`359550`), `7 {1: int, 2: 128-char base64 string}`, `9` hex string (480 chars ⇒ a 240-byte
+  Steam auth session ticket), `11: 1`, `12` game dir (raw bytes), `13: 0`.
+- **game_start out**: progress is four levels deep — `1 {5 {1 {1 {step}}}}` (18 bytes); result `2 {1 {1: 1, 2: 0, 8: 3, 9 {1 {step}, 1 {step}}}}`
+  (36 bytes), steps listed in the order `{1,113}`, `{3,123}`. A step is `{1, 2, 3, 4, 5}` all always written.
+- **ProductRsp** `15 {1 {1: req_id, 2: 1, 3: [entries]}}`. The base game's entry is `{1: 1843, 2: 1, 3: 1, 4: 3, 6: 1}` (`2: 1`, not `2: 2`
+  like DLC); some entries also carry `5: 0`, and some omit `3`/`4`. The real list has 45 entries.
+- **OverlayRsp** `5 {3 {1: req_id, 2: 1}}`.
+- **StoreRsp** `14 {1 {1: req_id, 2: 1, 3: [catalogue]}}`; the unprompted push is `14 {2: {}}`.
+- **AvatarRsp** `7 {1 {1: req_id, 2: 65,536 raw bytes, 3: 1}}` — no width/height fields; 4 bytes per pixel with alpha last (`…ff`).
+- **InitRsp.6** CD-key entries always write `2`, even empty (the base game's entry is `{1: 1843, 2: ""}`).
+- **InitRsp.2** account strings: `1` profile id (UUID; same as the user id the launcher logs), `2`, `3`, `5` three different names
+  (which is display name vs. username is a guess), `4` email, `6` two-letter country.
+- Request ids are `n << 16` for the first request of a kind and then count up (`65536, 65537, …`).
+
 ## Where friends come from
 **Not from the launcher.** Siege never asked upc for a friend list; it gets friends from Ubisoft itself using the ticket from InitRsp, and only asks upc for the friends' **avatars** (`10 → 7`).
 

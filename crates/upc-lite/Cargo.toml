@@ -1,0 +1,13 @@
+[package]
+name = "upc-lite"
+version = "0.1.0"
+edition = "2021"
+description = "Windowless stand-in for Ubisoft Connect's upc.exe, for Rainbow Six Siege launched from Steam"
+
+[lib]
+name = "upc_lite"
+path = "src/lib.rs"
+
+[dependencies]
+prost = "0.13"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time"] }

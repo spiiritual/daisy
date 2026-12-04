@@ -1,0 +1,706 @@
+//! Protobuf messages on the three pipes upc-lite serves, as decoded from capture `siege-1`
+//! (see `docs/protocol.md`). Field names are ours; field numbers and wire types are the capture's.
+//!
+//! Fields the real launcher always writes (including zeros) are `required`, so prost encodes them
+//! unconditionally and our bytes match the capture. Types holding tickets or emails skip prost's
+//! derived `Debug` and redact instead.
+
+use std::fmt;
+
+use prost::Message;
+
+/// Rainbow Six Siege (Steam) product id.
+pub const SIEGE_PRODUCT_ID: u32 = 1843;
+
+pub(crate) fn redact(s: &str) -> String {
+    if s.is_empty() {
+        String::new()
+    } else {
+        format!("<redacted {} chars>", s.len())
+    }
+}
+
+// ───────────────────────────── game_start pipe ─────────────────────────────
+
+/// In: `1 { 1 { …info… } }` from `UbisoftGameLauncher.exe`.
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartIn {
+    #[prost(message, optional, tag = "1")]
+    pub request: Option<GameStartRequest>,
+}
+
+impl GameStartIn {
+    pub fn info(&self) -> Option<&GameStartInfo> {
+        self.request.as_ref()?.info.as_ref()
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartRequest {
+    #[prost(message, optional, tag = "1")]
+    pub info: Option<GameStartInfo>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartInfo {
+    #[prost(uint32, optional, tag = "1")]
+    pub launcher_build: Option<u32>,
+    #[prost(uint32, optional, tag = "2")]
+    pub product_id: Option<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub unknown4: Option<u32>,
+    #[prost(string, optional, tag = "10")]
+    pub game_exe: Option<String>,
+    #[prost(string, optional, tag = "11")]
+    pub game_args: Option<String>,
+    #[prost(uint64, optional, tag = "12")]
+    pub unknown12: Option<u64>,
+    #[prost(uint32, optional, tag = "17")]
+    pub unknown17: Option<u32>,
+    #[prost(message, optional, tag = "22")]
+    pub steam: Option<SteamBlock>,
+}
+
+/// `22`: what the launcher got from Steam for this game session.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct SteamBlock {
+    #[prost(string, optional, tag = "1")]
+    pub steam_id: Option<String>,
+    /// `22.2`: `{1,2,3,4: ints, 5: 128 raw bytes}` — auth-ticket-like blob.
+    #[prost(message, optional, tag = "2")]
+    pub auth_blob: Option<SteamAuthBlob>,
+    #[prost(string, optional, tag = "3")]
+    pub steam_id_2: Option<String>,
+    #[prost(uint32, optional, tag = "4")]
+    pub app_id: Option<u32>,
+    /// `22.7`: `{1: id, 2: 128-char base64 ticket}`.
+    #[prost(message, optional, tag = "7")]
+    pub ticket_b64: Option<SteamTicketB64>,
+    /// `22.9`: hex-encoded Steam session ticket (≈480 hex chars).
+    #[prost(string, optional, tag = "9")]
+    pub session_ticket_hex: Option<String>,
+    #[prost(uint32, optional, tag = "11")]
+    pub unknown11: Option<u32>,
+    /// `22.12`: game directory as raw bytes.
+    #[prost(bytes = "vec", optional, tag = "12")]
+    pub game_dir: Option<Vec<u8>>,
+    #[prost(uint32, optional, tag = "13")]
+    pub unknown13: Option<u32>,
+}
+
+impl fmt::Debug for SteamBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamBlock")
+            .field("steam_id", &self.steam_id)
+            .field("app_id", &self.app_id)
+            .field("auth_blob", &self.auth_blob.as_ref().map(|_| "<redacted>"))
+            .field("ticket_b64", &self.ticket_b64.as_ref().map(|_| "<redacted>"))
+            .field("session_ticket_hex", &self.session_ticket_hex.as_deref().map(redact))
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct SteamAuthBlob {
+    #[prost(uint32, optional, tag = "1")]
+    pub unknown1: Option<u32>,
+    #[prost(uint32, optional, tag = "2")]
+    pub unknown2: Option<u32>,
+    #[prost(uint32, optional, tag = "3")]
+    pub unknown3: Option<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub unknown4: Option<u32>,
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub data: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for SteamAuthBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SteamAuthBlob(<redacted>)")
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct SteamTicketB64 {
+    #[prost(uint32, optional, tag = "1")]
+    pub id: Option<u32>,
+    #[prost(string, optional, tag = "2")]
+    pub ticket: Option<String>,
+}
+
+impl fmt::Debug for SteamTicketB64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SteamTicketB64(<redacted>)")
+    }
+}
+
+/// Out: either a progress push (`1.5.1.1`) or the final result (`2.1`).
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartOut {
+    #[prost(message, optional, tag = "1")]
+    pub push: Option<GameStartPush>,
+    #[prost(message, optional, tag = "2")]
+    pub result: Option<GameStartResultWrap>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartPush {
+    #[prost(message, optional, tag = "5")]
+    pub progress: Option<GameStartProgressOut>,
+}
+
+/// `1.5`
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartProgressOut {
+    #[prost(message, optional, tag = "1")]
+    pub update: Option<GameStartProgressUpdate>,
+}
+
+/// `1.5.1`
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartProgressUpdate {
+    #[prost(message, optional, tag = "1")]
+    pub step: Option<GameStartStep>,
+}
+
+/// One start-up step `{1: step, 2: code, 3, 4, 5}`; all five always encoded.
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartStep {
+    #[prost(uint32, required, tag = "1")]
+    pub step: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub code: u32,
+    #[prost(uint32, required, tag = "3")]
+    pub unknown3: u32,
+    #[prost(uint32, required, tag = "4")]
+    pub unknown4: u32,
+    #[prost(uint32, required, tag = "5")]
+    pub unknown5: u32,
+}
+
+impl GameStartStep {
+    pub fn new(step: u32, code: u32, unknown4: u32) -> Self {
+        Self { step, code, unknown3: 0, unknown4, unknown5: 0 }
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartResultWrap {
+    #[prost(message, optional, tag = "1")]
+    pub result: Option<GameStartResultOut>,
+}
+
+/// `2.1 {1: 1, 2: 0, 8: 3, 9: {1: [steps]}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartResultOut {
+    #[prost(uint32, required, tag = "1")]
+    pub result: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub error: u32,
+    #[prost(uint32, required, tag = "8")]
+    pub unknown8: u32,
+    #[prost(message, optional, tag = "9")]
+    pub steps: Option<GameStartStepList>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GameStartStepList {
+    #[prost(message, repeated, tag = "1")]
+    pub steps: Vec<GameStartStep>,
+}
+
+impl GameStartOut {
+    pub fn progress(step: GameStartStep) -> Self {
+        Self {
+            push: Some(GameStartPush {
+                progress: Some(GameStartProgressOut { update: Some(GameStartProgressUpdate { step: Some(step) }) }),
+            }),
+            result: None,
+        }
+    }
+
+    pub fn result(steps: Vec<GameStartStep>) -> Self {
+        Self {
+            push: None,
+            result: Some(GameStartResultWrap {
+                result: Some(GameStartResultOut {
+                    result: 1,
+                    error: 0,
+                    unknown8: 3,
+                    steps: Some(GameStartStepList { steps }),
+                }),
+            }),
+        }
+    }
+
+    /// The three frames the real launcher sends after a successful start, in order.
+    pub fn handshake() -> Vec<Self> {
+        let a = GameStartStep::new(3, 123, 0);
+        let b = GameStartStep::new(1, 113, 1);
+        vec![Self::progress(a.clone()), Self::progress(b.clone()), Self::result(vec![b, a])]
+    }
+}
+
+// ───────────────────────────── uplay_api_process pipe ─────────────────────────────
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ApiProcessIn {
+    #[prost(message, optional, tag = "2")]
+    pub register: Option<ProcessRegIn>,
+}
+
+/// `2 {1: product, 2: pid, 3: api version (0x02000900 = 2.9.0), 5: 1}`
+#[derive(Clone, PartialEq, Message)]
+pub struct ProcessRegIn {
+    #[prost(uint32, tag = "1")]
+    pub product_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub pid: u32,
+    #[prost(uint32, tag = "3")]
+    pub api_version: u32,
+    #[prost(uint32, tag = "5")]
+    pub unknown5: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ApiProcessOut {
+    #[prost(message, optional, tag = "13")]
+    pub registered: Option<ProcessRegOut>,
+}
+
+/// `13 {1: 1, 3: 1, 4: 3, 6: 0}`
+#[derive(Clone, PartialEq, Message)]
+pub struct ProcessRegOut {
+    #[prost(uint32, required, tag = "1")]
+    pub result: u32,
+    #[prost(uint32, required, tag = "3")]
+    pub unknown3: u32,
+    #[prost(uint32, required, tag = "4")]
+    pub unknown4: u32,
+    #[prost(uint32, required, tag = "6")]
+    pub unknown6: u32,
+}
+
+impl ApiProcessOut {
+    pub fn registered() -> Self {
+        Self { registered: Some(ProcessRegOut { result: 1, unknown3: 1, unknown4: 3, unknown6: 0 }) }
+    }
+}
+
+// ───────────────────────────── uplay_ipc pipe ─────────────────────────────
+
+#[derive(Clone, PartialEq, Message)]
+pub struct IpcReq {
+    #[prost(message, optional, tag = "1")]
+    pub init: Option<InitReq>,
+    #[prost(message, optional, tag = "8")]
+    pub overlay: Option<OverlayReq>,
+    #[prost(message, optional, tag = "10")]
+    pub avatar: Option<AvatarReq>,
+    #[prost(message, optional, tag = "20")]
+    pub store: Option<StoreReq>,
+    #[prost(message, optional, tag = "23")]
+    pub product: Option<ProductReq>,
+}
+
+/// `1 {1: product, 2: pid, 3: api version, 4..=11: subsystem flags}`
+#[derive(Clone, PartialEq, Message)]
+pub struct InitReq {
+    #[prost(uint32, tag = "1")]
+    pub product_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub pid: u32,
+    #[prost(uint32, tag = "3")]
+    pub api_version: u32,
+}
+
+/// `{1: req_id}` — the request header carried by most requests.
+#[derive(Clone, PartialEq, Message)]
+pub struct ReqHeader {
+    #[prost(uint32, tag = "1")]
+    pub req_id: u32,
+}
+
+/// `23 {1 {1: req_id}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct ProductReq {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<ReqHeader>,
+}
+
+/// `20 {1 {1: req_id}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct StoreReq {
+    #[prost(message, optional, tag = "1")]
+    pub header: Option<ReqHeader>,
+}
+
+/// `8 {3 {1: req_id, 2: kind}}` (captured kind: 6)
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayReq {
+    #[prost(message, optional, tag = "3")]
+    pub body: Option<OverlayReqBody>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayReqBody {
+    #[prost(uint32, tag = "1")]
+    pub req_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub kind: u32,
+}
+
+/// `10 {1 {1: req_id, 2: profile id, 3: size enum}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct AvatarReq {
+    #[prost(message, optional, tag = "1")]
+    pub body: Option<AvatarReqBody>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct AvatarReqBody {
+    #[prost(uint32, tag = "1")]
+    pub req_id: u32,
+    #[prost(string, tag = "2")]
+    pub profile_id: String,
+    #[prost(uint32, tag = "3")]
+    pub size: u32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct IpcRsp {
+    #[prost(message, optional, tag = "1")]
+    pub init: Option<InitRsp>,
+    #[prost(message, optional, tag = "5")]
+    pub overlay: Option<OverlayRsp>,
+    #[prost(message, optional, tag = "7")]
+    pub avatar: Option<AvatarRsp>,
+    #[prost(message, optional, tag = "14")]
+    pub store: Option<StoreRsp>,
+    #[prost(message, optional, tag = "15")]
+    pub product: Option<ProductRsp>,
+}
+
+/// `1`: the game's session — account, owned products, CD keys and the UbiServices ticket.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct InitRsp {
+    #[prost(uint32, required, tag = "1")]
+    pub result: u32,
+    #[prost(message, optional, tag = "2")]
+    pub account: Option<Account>,
+    #[prost(uint32, required, tag = "3")]
+    pub unknown3: u32,
+    #[prost(uint32, required, tag = "4")]
+    pub product_id: u32,
+    /// Unpacked, one tag per id, as captured.
+    #[prost(uint32, repeated, packed = "false", tag = "5")]
+    pub owned_products: Vec<u32>,
+    #[prost(message, repeated, tag = "6")]
+    pub cd_keys: Vec<CdKeyEntry>,
+    #[prost(uint32, required, tag = "7")]
+    pub unknown7: u32,
+    #[prost(string, required, tag = "8")]
+    pub ticket: String,
+    #[prost(message, repeated, tag = "9")]
+    pub unknown9: Vec<InitExtra>,
+}
+
+impl InitRsp {
+    /// A successful init for `product_id`; the base product gets the empty CD-key entry the real launcher sends.
+    pub fn new(account: Account, product_id: u32, owned_products: Vec<u32>, ticket: String) -> Self {
+        Self {
+            result: 1,
+            account: Some(account),
+            unknown3: 1,
+            product_id,
+            owned_products,
+            cd_keys: vec![CdKeyEntry { product_id, cd_key: String::new() }],
+            unknown7: 0,
+            ticket,
+            unknown9: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for InitRsp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitRsp")
+            .field("result", &self.result)
+            .field("account", &self.account)
+            .field("product_id", &self.product_id)
+            .field("owned_products", &self.owned_products)
+            .field("cd_keys", &self.cd_keys)
+            .field("ticket", &redact(&self.ticket))
+            .field("unknown9", &self.unknown9)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `1.2 {1: profile id, 2: display name, 3: username, 4: email, 5: other name, 6: country}`.
+/// Names 2/3/5 are our best guess at which is which (see `docs/protocol.md`).
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct Account {
+    #[prost(string, tag = "1")]
+    pub profile_id: String,
+    #[prost(string, tag = "2")]
+    pub display_name: String,
+    #[prost(string, tag = "3")]
+    pub username: String,
+    #[prost(string, tag = "4")]
+    pub email: String,
+    #[prost(string, tag = "5")]
+    pub alt_name: String,
+    #[prost(string, tag = "6")]
+    pub country: String,
+}
+
+impl fmt::Debug for Account {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Account")
+            .field("profile_id", &self.profile_id)
+            .field("display_name", &self.display_name)
+            .field("username", &self.username)
+            .field("email", &redact(&self.email))
+            .field("country", &self.country)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `1.6 {1: product id, 2: CD key}` — key is encoded even when empty.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct CdKeyEntry {
+    #[prost(uint32, required, tag = "1")]
+    pub product_id: u32,
+    #[prost(string, required, tag = "2")]
+    pub cd_key: String,
+}
+
+impl fmt::Debug for CdKeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CdKeyEntry({}, {})", self.product_id, redact(&self.cd_key))
+    }
+}
+
+/// `1.9 {1: id, 2: 0}` — meaning unknown.
+#[derive(Clone, PartialEq, Message)]
+pub struct InitExtra {
+    #[prost(uint32, required, tag = "1")]
+    pub id: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub value: u32,
+}
+
+/// `15 {1 {1: req_id, 2: result, 3: [products]}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct ProductRsp {
+    #[prost(message, optional, tag = "1")]
+    pub list: Option<ProductList>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ProductList {
+    #[prost(uint32, required, tag = "1")]
+    pub req_id: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub result: u32,
+    #[prost(message, repeated, tag = "3")]
+    pub products: Vec<ProductEntry>,
+}
+
+/// `{1: product id, 2: type, 3, 4, 5, 6}`; presence varies per product, so all but the id are optional.
+#[derive(Clone, PartialEq, Message)]
+pub struct ProductEntry {
+    #[prost(uint32, required, tag = "1")]
+    pub product_id: u32,
+    #[prost(uint32, optional, tag = "2")]
+    pub kind: Option<u32>,
+    #[prost(uint32, optional, tag = "3")]
+    pub unknown3: Option<u32>,
+    #[prost(uint32, optional, tag = "4")]
+    pub unknown4: Option<u32>,
+    #[prost(uint32, optional, tag = "5")]
+    pub unknown5: Option<u32>,
+    #[prost(uint32, optional, tag = "6")]
+    pub unknown6: Option<u32>,
+}
+
+impl ProductEntry {
+    /// The base game's entry as captured: `{1: id, 2: 1, 3: 1, 4: 3, 6: 1}`.
+    pub fn base_game(product_id: u32) -> Self {
+        Self {
+            product_id,
+            kind: Some(1),
+            unknown3: Some(1),
+            unknown4: Some(3),
+            unknown5: None,
+            unknown6: Some(1),
+        }
+    }
+}
+
+/// `5 {3 {1: req_id, 2: result}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayRsp {
+    #[prost(message, optional, tag = "3")]
+    pub body: Option<OverlayRspBody>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayRspBody {
+    #[prost(uint32, required, tag = "1")]
+    pub req_id: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub result: u32,
+}
+
+/// `14 {1 {1: req_id, 2: result, 3: [store products]}}`, or the unprompted `14 {2: {}}` push.
+#[derive(Clone, PartialEq, Message)]
+pub struct StoreRsp {
+    #[prost(message, optional, tag = "1")]
+    pub list: Option<StoreList>,
+    #[prost(message, optional, tag = "2")]
+    pub push: Option<Empty>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct StoreList {
+    #[prost(uint32, required, tag = "1")]
+    pub req_id: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub result: u32,
+    /// Catalogue entries; upc-lite always sends none, so their layout is left opaque.
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub products: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Empty {}
+
+/// `7 {1 {1: req_id, 2: raw pixels, 3: result}}`
+#[derive(Clone, PartialEq, Message)]
+pub struct AvatarRsp {
+    #[prost(message, optional, tag = "1")]
+    pub body: Option<AvatarRspBody>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct AvatarRspBody {
+    #[prost(uint32, required, tag = "1")]
+    pub req_id: u32,
+    #[prost(bytes = "vec", required, tag = "2")]
+    pub pixels: Vec<u8>,
+    #[prost(uint32, required, tag = "3")]
+    pub result: u32,
+}
+
+impl fmt::Debug for AvatarRspBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AvatarRspBody(req {}, {} bytes, result {})", self.req_id, self.pixels.len(), self.result)
+    }
+}
+
+impl IpcRsp {
+    pub fn init(rsp: InitRsp) -> Self {
+        Self { init: Some(rsp), ..Default::default() }
+    }
+
+    pub fn product(req_id: u32, products: Vec<ProductEntry>) -> Self {
+        Self { product: Some(ProductRsp { list: Some(ProductList { req_id, result: 1, products }) }), ..Default::default() }
+    }
+
+    pub fn overlay(req_id: u32) -> Self {
+        Self { overlay: Some(OverlayRsp { body: Some(OverlayRspBody { req_id, result: 1 }) }), ..Default::default() }
+    }
+
+    /// An empty store catalogue.
+    pub fn store(req_id: u32) -> Self {
+        Self {
+            store: Some(StoreRsp { list: Some(StoreList { req_id, result: 1, products: Vec::new() }), push: None }),
+            ..Default::default()
+        }
+    }
+
+    /// Avatar pixels; result `1` as captured. An empty `pixels` means "no avatar".
+    pub fn avatar(req_id: u32, pixels: Vec<u8>) -> Self {
+        Self { avatar: Some(AvatarRsp { body: Some(AvatarRspBody { req_id, pixels, result: 1 }) }), ..Default::default() }
+    }
+}
+
+// ───────────────────────────── raw inspection ─────────────────────────────
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    for shift in (0..64).step_by(7) {
+        let b = *buf.get(*pos)?;
+        *pos += 1;
+        v |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// One field: (number, wire type, payload slice for length-delimited / varint value).
+enum Field<'a> {
+    Varint(u32, u64),
+    Bytes(u32, &'a [u8]),
+    Other(u32),
+}
+
+fn next_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<Field<'a>> {
+    let key = read_varint(buf, pos)?;
+    let num = u32::try_from(key >> 3).ok().filter(|n| *n > 0)?;
+    match key & 7 {
+        0 => Some(Field::Varint(num, read_varint(buf, pos)?)),
+        1 => {
+            *pos = pos.checked_add(8).filter(|p| *p <= buf.len())?;
+            Some(Field::Other(num))
+        }
+        2 => {
+            let len = usize::try_from(read_varint(buf, pos)?).ok()?;
+            let end = pos.checked_add(len).filter(|e| *e <= buf.len())?;
+            let s = &buf[*pos..end];
+            *pos = end;
+            Some(Field::Bytes(num, s))
+        }
+        5 => {
+            *pos = pos.checked_add(4).filter(|p| *p <= buf.len())?;
+            Some(Field::Other(num))
+        }
+        _ => None,
+    }
+}
+
+/// For logging requests we don't understand: the top-level field number, and the request id if one
+/// sits at `<sub>.<n>.1` (usually `<sub>.1.1`; the overlay request uses `<sub>.3.1`).
+pub fn inspect_unknown_req(raw: &[u8]) -> Option<(u32, Option<u32>)> {
+    let mut pos = 0;
+    match next_field(raw, &mut pos)? {
+        Field::Varint(n, _) | Field::Other(n) => Some((n, None)),
+        Field::Bytes(n, sub) => {
+            let mut p = 0;
+            let mut req_id = None;
+            while p < sub.len() && req_id.is_none() {
+                match next_field(sub, &mut p) {
+                    Some(Field::Bytes(_, child)) => {
+                        let mut q = 0;
+                        if let Some(Field::Varint(1, v)) = next_field(child, &mut q) {
+                            req_id = u32::try_from(v).ok();
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            Some((n, req_id))
+        }
+    }
+}
