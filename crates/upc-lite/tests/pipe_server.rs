@@ -1,0 +1,247 @@
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use prost::Message;
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::sync::watch;
+use tokio::time::timeout;
+use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
+use upc_lite::framing::{read_frame, write_frame};
+use upc_lite::handler::{AppState, StubAvatarProvider};
+use upc_lite::pipes::{self, PipeNames};
+use upc_lite::proto::*;
+
+struct FakeAuth {
+    calls: Mutex<Vec<SteamTickets>>,
+    delay: Duration,
+}
+
+#[async_trait]
+impl AuthProvider for FakeAuth {
+    async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
+        self.calls.lock().unwrap().push(steam.clone());
+        tokio::time::sleep(self.delay).await;
+        Ok(AccountSession {
+            profile_id: "prof-1".into(),
+            user_id: "prof-1".into(),
+            display_name: "Disp".into(),
+            username: "user".into(),
+            email: "e@example.com".into(),
+            country: "US".into(),
+            ticket: "FAKE_TICKET".into(),
+            session_id: "sess".into(),
+            expiration: None,
+        })
+    }
+}
+
+static N: AtomicU32 = AtomicU32::new(0);
+
+fn unique_prefix() -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
+    format!("upclite_test_{}_{}_{}_", std::process::id(), N.fetch_add(1, Ordering::SeqCst), nanos)
+}
+
+struct Server {
+    names: PipeNames,
+    auth: Arc<FakeAuth>,
+    state: Arc<AppState>,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+fn start(auth_delay: Duration) -> Server {
+    let names = PipeNames::with_prefix(&unique_prefix());
+    let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: auth_delay });
+    let state = Arc::new(AppState::new(auth.clone(), Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID));
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+    Server { names, auth, state, stop, task }
+}
+
+async fn connect(path: &str) -> NamedPipeClient {
+    for _ in 0..200 {
+        match ClientOptions::new().open(path) {
+            Ok(c) => return c,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    panic!("could not connect to {path}");
+}
+
+async fn send<M: Message>(c: &mut NamedPipeClient, m: &M) {
+    write_frame(c, &m.encode_to_vec()).await.unwrap();
+}
+
+async fn send_raw(c: &mut NamedPipeClient, b: &[u8]) {
+    write_frame(c, b).await.unwrap();
+}
+
+async fn recv<M: Message + Default>(c: &mut NamedPipeClient) -> M {
+    let f = timeout(Duration::from_secs(10), read_frame(c)).await.expect("reply timed out").unwrap().expect("pipe closed");
+    M::decode(f.as_slice()).unwrap()
+}
+
+fn game_start_in() -> GameStartIn {
+    GameStartIn {
+        request: Some(GameStartRequest {
+            info: Some(GameStartInfo {
+                launcher_build: Some(13423),
+                product_id: Some(SIEGE_PRODUCT_ID),
+                game_args: Some(" -uplay_steam_mode".into()),
+                steam: Some(SteamBlock {
+                    steam_id: Some("7656".into()),
+                    app_id: Some(359550),
+                    session_ticket_hex: Some("abcdef".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        }),
+    }
+}
+
+fn req_id_header(id: u32) -> Option<ReqHeader> {
+    Some(ReqHeader { req_id: id })
+}
+
+async fn do_game_start(names: &PipeNames) {
+    let mut gs = connect(&names.game_start).await;
+    send(&mut gs, &game_start_in()).await;
+    let expected = GameStartOut::handshake();
+    for e in &expected {
+        let got: GameStartOut = recv(&mut gs).await;
+        assert_eq!(&got, e);
+    }
+}
+
+/// One Siege stage: register on api_process, then init + product/overlay/store/avatar on uplay_ipc.
+async fn do_stage(names: &PipeNames, pid: u32) {
+    let mut api = connect(&names.api_process).await;
+    send(&mut api, &ApiProcessIn { register: Some(ProcessRegIn { product_id: 1843, pid, api_version: 33556736, unknown5: 1 }) }).await;
+    let out: ApiProcessOut = recv(&mut api).await;
+    assert_eq!(out, ApiProcessOut::registered());
+
+    let mut ipc = connect(&names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 33556736 }), ..Default::default() }).await;
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    let init = rsp.init.expect("InitRsp");
+    assert_eq!(init.result, 1);
+    assert_eq!(init.ticket, "FAKE_TICKET");
+    assert_eq!(init.product_id, 1843);
+    assert_eq!(init.owned_products, vec![1843]);
+    let acct = init.account.unwrap();
+    assert_eq!((acct.profile_id.as_str(), acct.display_name.as_str(), acct.username.as_str()), ("prof-1", "Disp", "user"));
+    assert_eq!((acct.email.as_str(), acct.country.as_str()), ("e@example.com", "US"));
+
+    send(&mut ipc, &IpcReq { product: Some(ProductReq { header: req_id_header(65536) }), ..Default::default() }).await;
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    assert_eq!(rsp, IpcRsp::product(65536, vec![ProductEntry::base_game(1843)]));
+
+    send(&mut ipc, &IpcReq { overlay: Some(OverlayReq { body: Some(OverlayReqBody { req_id: 786432, kind: 6 }) }), ..Default::default() }).await;
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    assert_eq!(rsp, IpcRsp::overlay(786432));
+
+    send(&mut ipc, &IpcReq { store: Some(StoreReq { header: req_id_header(131072) }), ..Default::default() }).await;
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    assert_eq!(rsp, IpcRsp::store(131072));
+
+    let avatar = AvatarReq { body: Some(AvatarReqBody { req_id: 327680, profile_id: "prof-2".into(), size: 2 }) };
+    send(&mut ipc, &IpcReq { avatar: Some(avatar), ..Default::default() }).await;
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    let body = rsp.avatar.expect("AvatarRsp").body.unwrap();
+    assert_eq!(body.req_id, 327680);
+    assert!(body.pixels.is_empty(), "stub provider has no avatar");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_launch_sequence_three_pipes() {
+    let s = start(Duration::ZERO);
+    do_game_start(&s.names).await;
+    for pid in [7084, 7012, 10628] {
+        do_stage(&s.names, pid).await;
+    }
+    let calls = s.auth.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].session_ticket_22_9.as_deref(), Some("abcdef"));
+    assert_eq!(calls[0].app_id, 359550);
+    assert!(s.state.ipc_served());
+
+    s.stop.send(true).unwrap();
+    timeout(Duration::from_secs(5), s.task).await.expect("serve_all stops on shutdown").unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_waits_for_game_start_login() {
+    let s = start(Duration::from_millis(300));
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    // Init arrives before game_start: the reply must wait for the login, not go out empty.
+    let names = s.names.clone();
+    tokio::spawn(async move { do_game_start(&names).await });
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    assert_eq!(rsp.init.unwrap().ticket, "FAKE_TICKET");
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handles_multi_stage_connections() {
+    let s = start(Duration::ZERO);
+    do_game_start(&s.names).await;
+    let mut a = connect(&s.names.ipc).await;
+    let mut b = connect(&s.names.ipc).await;
+    for _ in 0..100 {
+        if s.state.ipc_active() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.state.ipc_active(), 2, "both stages connected at once");
+    for (c, id) in [(&mut a, 1u32), (&mut b, 2)] {
+        send(c, &IpcReq { init: Some(InitReq { product_id: 1843, pid: id, api_version: 1 }), ..Default::default() }).await;
+        send(c, &IpcReq { product: Some(ProductReq { header: req_id_header(id) }), ..Default::default() }).await;
+    }
+    for (c, id) in [(&mut b, 2u32), (&mut a, 1)] {
+        let r: IpcRsp = recv(c).await;
+        assert_eq!(r.init.unwrap().ticket, "FAKE_TICKET");
+        let r: IpcRsp = recv(c).await;
+        assert_eq!(r.product.unwrap().list.unwrap().req_id, id);
+    }
+    drop(a);
+    drop(b);
+    for _ in 0..100 {
+        if s.state.ipc_active() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.state.ipc_active(), 0);
+    assert!(s.state.ipc_idle_since().is_some());
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_ipc_request_does_not_drop_connection() {
+    let s = start(Duration::ZERO);
+    let mut ipc = connect(&s.names.ipc).await;
+    // 42 { 1 { 1: 65540 } }
+    send_raw(&mut ipc, &[0xd2, 0x02, 0x06, 0x0a, 0x04, 0x08, 0x84, 0x80, 0x04]).await;
+    // Not even protobuf.
+    send_raw(&mut ipc, &[0xff, 0xff, 0xff]).await;
+    send(&mut ipc, &IpcReq { product: Some(ProductReq { header: req_id_header(65536) }), ..Default::default() }).await;
+    let rsp: IpcRsp = recv(&mut ipc).await;
+    assert_eq!(rsp.product.unwrap().list.unwrap().req_id, 65536);
+    s.stop.send(true).unwrap();
+}
+
+#[test]
+fn pipe_names_derive_from_session() {
+    let sid = pipes::current_session_id().unwrap();
+    let n = PipeNames::for_session(sid);
+    assert_eq!(n.game_start, format!(r"\\.\pipe\terminal_{sid}_game_start_ipc_pipe_"));
+    assert_eq!(n.api_process, format!(r"\\.\pipe\terminal_{sid}_uplay_api_process_ipc_pipe_"));
+    assert_eq!(n.ipc, format!(r"\\.\pipe\terminal_{sid}_uplay_ipc_pipe_"));
+    assert!(n.stubs.iter().any(|p| p.ends_with("upc_api_process_ipc_pipe_standard")));
+}

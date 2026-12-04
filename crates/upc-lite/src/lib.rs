@@ -2,6 +2,8 @@
 
 pub mod auth;
 pub mod framing;
+pub mod handler;
+pub mod pipes;
 pub mod proto;
 
 /// Largest frame accepted on any pipe. Real frames top out around 66 KB (avatars).

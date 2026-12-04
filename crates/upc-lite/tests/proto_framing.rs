@@ -31,7 +31,7 @@ fn varint(mut v: u64, out: &mut Vec<u8>) {
 }
 
 fn field_varint(tag: u32, v: u64, out: &mut Vec<u8>) {
-    varint(((tag as u64) << 3) | 0, out);
+    varint((tag as u64) << 3, out);
     varint(v, out);
 }
 
