@@ -1,10 +1,12 @@
 //! UbiServices sign-in from the Steam tickets `UbisoftGameLauncher.exe` hands over in `game_start`.
 //!
 //! Confirmed from the real launcher's own log: Steam-ticket login is `POST /v3/profiles/sessions`
-//! on `public-ubiservices.ubi.com` (a 401 there means `AccountsNotLinked`), and the launcher's
-//! UbiServices application id is [`UBI_APP_ID_CONNECT`]. Not yet confirmed (see `docs/protocol.md`):
-//! the exact `Authorization` value. We send `steam t=<ticket>` and try the handshake's tickets in turn
-//! (`22.9`, then `22.7`, then `22.2`) while the server answers 401, so the first live run tells us which.
+//! on `public-ubiservices.ubi.com` (a 401 there means `AccountsNotLinked`). The `Ubi-AppId` must be
+//! the **game's** UbiServices application id ([`ubi_app_id_for_product`]), not Ubisoft Connect's:
+//! the Steam ticket is minted for the game's Steam app, and UbiServices validates it against the
+//! Steam app its application id maps to (the launcher's id gets `401 Steam ticket is invalid`).
+//! We send `steam t=<ticket>` and try the handshake's tickets in turn (`22.9`, then `22.7`, then
+//! `22.2`) while the server answers 401; see `docs/protocol.md`.
 
 use std::fmt;
 use std::time::Duration;
@@ -17,6 +19,16 @@ use crate::proto::{redact, SteamBlock};
 pub const UBISERVICES_URL: &str = "https://public-ubiservices.ubi.com";
 /// Ubisoft Connect PC's UbiServices application id (the launcher reports metrics under it).
 pub const UBI_APP_ID_CONNECT: &str = "f68a4bb5-608a-4ff2-8123-be8ef797e0a6";
+/// Rainbow Six Siege's UbiServices application id (the real launcher hands it to the game in `InitRsp.22.1`).
+pub const UBI_APP_ID_SIEGE: &str = "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40";
+
+/// The UbiServices application id to sign in under for `product_id`; Ubisoft Connect's for unknown products.
+pub fn ubi_app_id_for_product(product_id: u32) -> &'static str {
+    match product_id {
+        crate::proto::SIEGE_PRODUCT_ID => UBI_APP_ID_SIEGE,
+        _ => UBI_APP_ID_CONNECT,
+    }
+}
 
 /// The Steam tickets from the `game_start` handshake (`22.2`, `22.7`, `22.9`).
 #[derive(Clone, Default)]
@@ -193,9 +205,9 @@ impl UbiServicesAuth {
         Self { client, base_url: base_url.into().trim_end_matches('/').to_string(), app_id: app_id.into() }
     }
 
-    /// Production UbiServices with Ubisoft Connect's application id.
-    pub fn production() -> Self {
-        Self::new(UBISERVICES_URL, UBI_APP_ID_CONNECT)
+    /// Production UbiServices under `product_id`'s application id.
+    pub fn production(product_id: u32) -> Self {
+        Self::new(UBISERVICES_URL, ubi_app_id_for_product(product_id))
     }
 
     async fn create_session(&self, ticket: &str) -> Result<SessionResponse, AuthError> {

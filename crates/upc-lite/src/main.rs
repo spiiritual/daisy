@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
-use upc_lite::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
+use upc_lite::auth::{ubi_app_id_for_product, UbiServicesAuth, UBISERVICES_URL};
 use upc_lite::cli::Cli;
 use upc_lite::handler::{AppState, StubAvatarProvider};
 use upc_lite::lifecycle::{wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
@@ -78,9 +78,10 @@ fn claim_single_instance(sid: u32) -> bool {
 
 async fn run(cli: Cli, sid: u32) -> ExitCode {
     let base = std::env::var("UPC_LITE_UBI_URL").unwrap_or_else(|_| UBISERVICES_URL.into());
-    let app_id = std::env::var("UPC_LITE_UBI_APP_ID").unwrap_or_else(|_| UBI_APP_ID_CONNECT.into());
-    let auth = Arc::new(UbiServicesAuth::new(base, app_id));
     let product_id = cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID);
+    let app_id = std::env::var("UPC_LITE_UBI_APP_ID").unwrap_or_else(|_| ubi_app_id_for_product(product_id).into());
+    tracing::info!(product_id, %app_id, "UbiServices application id");
+    let auth = Arc::new(UbiServicesAuth::new(base, app_id));
     let state = Arc::new(AppState::new(auth, Arc::new(StubAvatarProvider), product_id));
 
     let (stop, stop_rx) = watch::channel(false);

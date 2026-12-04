@@ -224,6 +224,16 @@ fn redacts_tokens_in_debug() {
 }
 
 #[test]
+fn ubi_app_id_is_the_games_not_the_launchers() {
+    use upc_lite::auth::{ubi_app_id_for_product, UBI_APP_ID_CONNECT, UBI_APP_ID_SIEGE};
+    // The Steam ticket is minted for the game's Steam app (359550), so UbiServices must be
+    // asked under the game's application id; Ubisoft Connect's id gets "Steam ticket is invalid".
+    assert_eq!(UBI_APP_ID_SIEGE, "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40");
+    assert_eq!(ubi_app_id_for_product(upc_lite::proto::SIEGE_PRODUCT_ID), UBI_APP_ID_SIEGE);
+    assert_eq!(ubi_app_id_for_product(1), UBI_APP_ID_CONNECT);
+}
+
+#[test]
 fn steam_tickets_from_game_start_block() {
     use upc_lite::proto::{SteamAuthBlob, SteamBlock, SteamTicketB64};
     let block = SteamBlock {

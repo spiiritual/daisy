@@ -88,8 +88,17 @@ was captured (the sniffer only sees pipes), so items marked *unconfirmed* are be
 - **Endpoint (confirmed):** `POST https://public-ubiservices.ubi.com/v3/profiles/sessions`. The launcher logs
   `Login Type: ticket, platform: Steam`; when the Steam account isn't linked this call returns **401** and the launcher logs
   `AccountsNotLinked` / "Steam account not linked".
-- **`Ubi-AppId` (confirmed):** Ubisoft Connect PC is `f68a4bb5-608a-4ff2-8123-be8ef797e0a6` (it posts metrics to
-  `/v2/applications/<that id>/…`).
+- **`Ubi-AppId` must be the game's, not the launcher's.** Ubisoft Connect PC's own id is
+  `f68a4bb5-608a-4ff2-8123-be8ef797e0a6` (it posts metrics to `/v2/applications/<that id>/…`), but signing in with it got
+  `401 {"message":"Steam ticket is invalid"}` for every ticket on the first live run (Task 5). That message means
+  UbiServices accepted the `steam t=` scheme and asked Steam to validate the ticket, and Steam refused. The ticket is minted
+  for the game's Steam app: `22.9` decodes as a standard Steam auth ticket whose ownership section names app `359550`
+  (= `22.4`) and the handshake's SteamID. So UbiServices has to validate it under the Steam app its application id maps to,
+  which means the game's id. Rainbow Six Siege (product `1843`) is `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40`. The real launcher
+  hands this id to the game as `InitRsp.22 {1: <app id>}` (seen in `siege-1`, together with `InitRsp.11`–`23`, which
+  upc-lite doesn't send yet). The product-config schema shipped with the launcher (`data/resources/product_config_schema_2_0.yml`)
+  also has a per-product `app_id`/`space_id`. upc-lite picks the id from the `-upc_uplay_id` product
+  (`auth::ubi_app_id_for_product`), and `UPC_LITE_UBI_APP_ID` overrides it. *Confirm on the next live run.*
 - **`Authorization` (unconfirmed):** upc-lite sends `steam t=<ticket>` with `Ubi-RequestedPlatformType: uplay` and body `{}`,
   trying `22.9` (hex session ticket), then `22.7.2` (base64), then `22.2.5` (hex) while the answer is 401; any other error
   stops. The log line `UbiServices Steam login succeeded ticket=…` names the one that worked.
@@ -112,7 +121,7 @@ was captured (the sniffer only sees pipes), so items marked *unconfirmed* are be
 - Store catalogue: could be an empty list if Siege accepts it (Steam copies buy through Steam anyway) — **open question**.
 
 ## Open questions (for phase 2)
-1. Exact UbiServices call to turn the Steam ticket(s) from the handshake into a session — endpoint and app id now confirmed; which of `22.2`/`22.7`/`22.9` and the `Authorization` scheme still to confirm live (see above).
+1. Exact UbiServices call to turn the Steam ticket(s) from the handshake into a session — endpoint and `steam t=` scheme now known to be parsed; the game's app id (not Connect's) and which of `22.2`/`22.7`/`22.9` succeeds still to confirm live (see above).
 2. Does Siege accept a minimal owned-products list / no CD keys / empty store?
 3. What request `8.3 {2: 6}` is.
 4. What `InitRsp.9` is.
