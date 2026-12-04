@@ -134,6 +134,13 @@ and length of the credential, JSON body keys, and the response status, error mes
   schema-less. Only small integers, lowercase service/method names and version numbers are kept as they are.
   Everything else becomes a description: tickets (`<jwe len=N>`), UUIDs, emails, CD keys, hex ids, other strings,
   binary blobs and 64-bit integers.
+- **Demux session (fourth capture, outer layer):** client sends `2 {4 {1: 13423}}` (launcher build), then
+  `1 {1: 0, 2 {1 {3: <UbiServices ticket>}, 2: "uplay_pc", 4: 0}}` (authenticate) → `1 {1: 0, 2 {1: 1}}`; then
+  `1 {1: 2, 3 {2: "ownership_service"}}` (open connection) → `1 {1: 2, 3 {1: 2, 2: 1}}` (connection id 2, ok).
+  Service traffic then goes as `2 {1 {1: <connection id>, 2: <payload>}}`, and the payload is itself u32-BE framed
+  protobuf (the recorder decodes it as `{"be32": [...]}`). On `ownership_service`, a 16-byte request gets the
+  139 KB ownership list; a 3601-byte request (big enough to hold the 3539-character UbiServices ticket) gets the
+  701-byte answer that carries the game ticket (`InitRsp.8`) as field `2`. Inner field numbers: pending the next capture.
 - **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
   `clientIpCountry`.
 - **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`

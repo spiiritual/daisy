@@ -205,6 +205,32 @@ class Demux(unittest.TestCase):
         tree = sniff_http.decode_frame(pb((1, blob)))
         self.assertEqual(tree, [[1, "<bytes>"]])
 
+    def test_decodes_u32be_framed_channel_payloads(self):
+        # Demux channel data (outer 2.1.2) carries its own u32-BE framed protobuf, e.g. ownership_service traffic.
+        req = pb((1, 7), (2, pb((1, 1843), (2, GAME_TICKET), (3, FAKE_UUID))))
+        rsp = pb((1, 7), (2, pb((1, 1), (2, GAME_TICKET))))
+        out = []
+        d = sniff_http.DmxAssembler(out.append)
+        def channel_frame(payload):  # outer demux frame: 2 {1 {1: connection id 2, 2: payload}}
+            return be32(pb((2, pb((1, pb((1, 2), (2, payload)))))))
+
+        d.feed("c", "out", channel_frame(be32(req)))
+        d.feed("c", "in", channel_frame(be32(rsp) + be32(pb((1, 3)))))
+        self.assertEqual(out[0]["pb"], [[2, [[1, [[1, 2], [2, {"be32": [
+            [[1, 7], [2, [[1, 1843], [2, f"<jwe len={len(GAME_TICKET)}>"], [3, "<uuid>"]]]]]}]]]]]])
+        self.assertEqual(out[1]["pb"][0][1][0][1][1][1]["be32"], [
+            [[1, 7], [2, [[1, 1], [2, f"<jwe len={len(GAME_TICKET)}>"]]]], [[1, 3]]])
+        rendered = "\n".join(sniff_http.render_pb(out[1]["pb"]))
+        self.assertIn("[u32-BE frame 1]", rendered)
+        text = json.dumps(out) + rendered
+        assert_no_secrets(self, text)
+        self.assertNotIn(FAKE_UUID, text)
+
+    def test_binary_is_not_shown_as_a_string(self):
+        # A 16-byte payload starting with a u32 length is ASCII but not text (this was "<str len=16>").
+        self.assertEqual(sniff_http.redact_str(b"\x00\x00\x00\x0cABCDEFGHIJKL"), "<bytes len=16>")
+        self.assertIsNone(sniff_http.decode_framed(b"\x00\x00\x00\x0cABCDEFGHIJKL"))  # tiles, but not protobuf
+
     def test_agent_source_sets_hosts(self):
         src = sniff_http.agent_source(["dmx.example"])
         self.assertTrue(src.startswith('const DMX_HOSTS = ["dmx.example"];\n'))

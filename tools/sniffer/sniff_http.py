@@ -32,7 +32,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from decode import decode_pb  # noqa: E402
+from decode import decode_pb, split_frames  # noqa: E402
 from sniff import TARGET, _k32, hold_process, list_processes, pick_target  # noqa: E402
 
 AGENT = os.path.join(HERE, "http_agent.js")
@@ -290,6 +290,8 @@ def redact_str(b):
         s = b.decode("ascii")
     except UnicodeDecodeError:
         return f"<bytes len={n}>"
+    if not s.isprintable():  # NULs and control bytes are ASCII too: binary, not a string
+        return f"<bytes len={n}>"
     if s.startswith(("eyJ", "ewog")) or s.count(".") >= 2 and n >= 100:
         return f"<jwe len={n}>"
     if UUID.fullmatch(s):
@@ -317,7 +319,8 @@ def redact_pb(fields):
         if isinstance(value, list):
             out.append([num, redact_pb(value) if _plausible(value) else "<bytes>"])
         elif isinstance(value, (bytes, bytearray)):
-            out.append([num, redact_str(bytes(value))])
+            framed = decode_framed(bytes(value))
+            out.append([num, {"be32": framed} if framed is not None else redact_str(bytes(value))])
         elif wire == 0 and value < 2 ** 32:
             out.append([num, value])
         else:
@@ -325,10 +328,32 @@ def redact_pb(fields):
     return out
 
 
+def decode_framed(b):
+    """A bytes value that is itself one or more u32-BE length-prefixed protobuf messages (demux channel payloads,
+    e.g. `ownership_service` requests) -> [redacted tree per message], else None."""
+    if len(b) < 4:
+        return None
+    frames = split_frames(b, "be32")
+    if not frames:
+        return None
+    trees = []
+    for f in frames:
+        fields = decode_pb(f) if f else []
+        if fields is None or not _plausible(fields):
+            return None
+        trees.append(redact_pb(fields))
+    return trees
+
+
 def render_pb(tree, indent="  "):
     lines = []
     for num, value in tree:
-        if isinstance(value, list):
+        if isinstance(value, dict):
+            for i, inner in enumerate(value["be32"]):
+                lines.append(f"{indent}{num} [u32-BE frame {i}] {{")
+                lines.extend(render_pb(inner, indent + "  "))
+                lines.append(f"{indent}}}")
+        elif isinstance(value, list):
             lines.append(f"{indent}{num} {{")
             lines.extend(render_pb(value, indent + "  "))
             lines.append(f"{indent}}}")
@@ -438,7 +463,10 @@ class Recorder:
                 what = "opaque" if event.get("opaque") else ""
                 print(f"dmx {event['dir']:>3} {event['len']} bytes {what}", flush=True)
                 if event.get("pb"):
-                    print("\n".join(render_pb(event["pb"])), flush=True)
+                    lines = render_pb(event["pb"])
+                    if len(lines) > 200:  # e.g. the ownership list; the JSONL has all of it
+                        lines = lines[:200] + [f"  ... {len(lines) - 200} more lines in the JSONL"]
+                    print("\n".join(lines), flush=True)
             elif event.get("ev") in ("ticket-seen", "dmx-open", "dmx-desync"):
                 print(json.dumps(event), flush=True)
 
