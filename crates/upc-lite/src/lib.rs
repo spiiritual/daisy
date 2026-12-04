@@ -1,8 +1,10 @@
 //! upc-lite: answers Siege's Ubisoft launcher pipes without the real launcher.
 
 pub mod auth;
+pub mod cli;
 pub mod framing;
 pub mod handler;
+pub mod lifecycle;
 pub mod pipes;
 pub mod proto;
 

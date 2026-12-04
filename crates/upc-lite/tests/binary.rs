@@ -1,0 +1,108 @@
+use std::fs;
+use std::sync::Arc;
+use std::time::Duration;
+
+use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
+use upc_lite::cli::Cli;
+use upc_lite::handler::{handle_ipc, AppState, StubAvatarProvider};
+use upc_lite::lifecycle::{wait_for_exit, ExitReason};
+
+#[test]
+fn binary_passes_upcswap_install() {
+    let exe = env!("CARGO_BIN_EXE_upc-lite");
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("upc.exe"), b"the real Ubisoft launcher").unwrap();
+
+    upcswap::install(dir.path(), exe.as_ref(), false).expect("upcswap accepts the upc-lite binary");
+    assert_eq!(upcswap::status(dir.path()), upcswap::State::Lite);
+    assert_eq!(fs::read(dir.path().join("upc.exe")).unwrap(), fs::read(exe).unwrap());
+
+    upcswap::restore(dir.path(), false).unwrap();
+    assert_eq!(upcswap::status(dir.path()), upcswap::State::Real);
+    assert_eq!(fs::read(dir.path().join("upc.exe")).unwrap(), b"the real Ubisoft launcher");
+}
+
+#[test]
+fn cli_accepts_ubisoft_flags() {
+    let args = ["-upc_uplay_id", "1843", "-uplay_steam_mode", "-upc_game_starter", "-unknown_flag", "foo"];
+    let cli = Cli::parse(args.iter().map(|s| s.to_string()));
+    assert_eq!(cli.uplay_id, Some(1843));
+    assert!(cli.steam_mode);
+    assert!(cli.game_starter);
+    assert!(!cli.bind_stub_pipes);
+    assert_eq!(cli.ignored, vec!["-unknown_flag".to_string(), "foo".to_string()]);
+
+    let cli = Cli::parse(
+        ["-upc_uplay_id", "1843", "-upc_old_patch_version", "13416", "--bind-stub-pipes", "-upc_uplay_id"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    assert_eq!(cli.uplay_id, Some(1843), "a trailing flag without value is ignored, not fatal");
+    assert!(cli.bind_stub_pipes);
+
+    let cli = Cli::parse(["-upc_uplay_id", "notanumber"].iter().map(|s| s.to_string()));
+    assert_eq!(cli.uplay_id, None);
+    assert_eq!(Cli::parse(std::iter::empty()).uplay_id, None);
+}
+
+struct NoAuth;
+
+#[async_trait::async_trait]
+impl AuthProvider for NoAuth {
+    async fn login_steam(&self, _: &SteamTickets) -> Result<AccountSession, AuthError> {
+        Err(AuthError::MissingTicket)
+    }
+}
+
+fn state() -> Arc<AppState> {
+    Arc::new(AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), 1843))
+}
+
+#[tokio::test]
+async fn lifecycle_exits_after_grace_once_game_leaves() {
+    let st = state();
+    let ms = Duration::from_millis;
+
+    // Nobody ever connects: exit after the startup timeout.
+    let r = wait_for_exit(&st, ms(100), ms(150), ms(10)).await;
+    assert_eq!(r, ExitReason::NoGameConnected);
+
+    // A game connects: no exit while it stays connected.
+    let st = state();
+    let (client, server) = tokio::io::duplex(1024);
+    let conn = tokio::spawn(handle_ipc(server, st.clone()));
+    let early = tokio::time::timeout(ms(300), wait_for_exit(&st, ms(100), ms(150), ms(10))).await;
+    assert!(early.is_err(), "must not exit while a uplay_ipc connection is open");
+
+    // Game closes the pipe: exit once it has been gone for the grace period.
+    drop(client);
+    conn.await.unwrap().unwrap();
+    let t = std::time::Instant::now();
+    let r = wait_for_exit(&st, ms(200), ms(150), ms(10)).await;
+    assert_eq!(r, ExitReason::GameExited);
+    assert!(t.elapsed() >= ms(150), "waited roughly the grace period");
+}
+
+/// If the launcher pipes are already taken (real upc.exe running), upc-lite logs and exits 1 — no panic.
+#[tokio::test(flavor = "multi_thread")]
+async fn binary_exits_cleanly_when_pipes_taken() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let sid = upc_lite::pipes::current_session_id().unwrap();
+    let names = upc_lite::pipes::PipeNames::for_session(sid);
+    // Hold the game_start pipe ourselves; if the real launcher already holds it, that works too.
+    let _held = ServerOptions::new().first_pipe_instance(true).create(&names.game_start).ok();
+
+    let logs = tempfile::tempdir().unwrap();
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_upc-lite"))
+        .args(["-upc_uplay_id", "1843", "-uplay_steam_mode", "-upc_game_starter"])
+        .env("UPC_LITE_LOG_DIR", logs.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.expect("exits promptly").unwrap();
+    assert_eq!(status.code(), Some(1), "clean failure exit, not a panic (101)");
+    let log = fs::read_to_string(logs.path().join("upc-lite.log")).unwrap();
+    assert!(log.contains("pipe server failed"), "{log}");
+    assert!(log.contains("UPC-LITE-MARKER-v1"));
+}
