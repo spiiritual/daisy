@@ -113,10 +113,22 @@ and length of the credential, JSON body keys, and the response status, error mes
   "typ":"JWE",…}`), not the ≈3.5k-character launcher ticket. It comes from demux (see below), and upc-lite fetches it
   there after sign-in (`dmx.rs`); if that fails, the game gets the launcher ticket instead.
   The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`;
-  upc-lite sends it too. The rest of `InitRsp.11`–`23` in `siege-1` (upc-lite doesn't send these yet): `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
-  `15 {1: 1, 2: 3}`, `16 {1: int, 2: int, 3: 1065353216 (= 1.0f)}`, `17` save-game directory (string, profile id in the
-  path), `18 {1: repeated UUIDs, 2: 1}`, `19 {1: 1, 2: 0}`, `20 {2: 1}`, `21 {1: repeated UUIDs, 2: 1}`, `22 {1: app id}`,
-  `23` empty.
+  upc-lite sends it too. The rest of `InitRsp.11`–`23` in `siege-1`: `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
+  `15 {1: 1, 2: 3}`, `16 {1: int, 2: int, 3: 1065353216 (= 1.0f)}`, `17 {1: <savegame dir>}`,
+  `18 {1: repeated UUIDs, 2: 1}`, `19 {1: 1, 2: 0}`, `20 {2: 1}`, `21 {1: repeated UUIDs, 2: 1}`, `22 {1: app id}`,
+  `23` empty. Meanings are unknown except 17 and 22.
+- **`InitRsp.17` (savegame directory):** a nested message `{1: string}` (107 bytes captured: `0a 69` + 105 characters),
+  not a plain string: `C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/<Account.1>/1843/`. That is
+  the launcher's install directory with forward slashes, `savegames/`, the same UUID as `InitRsp.2.1` (the profile
+  id), the product id, and a trailing slash. upc-lite sends `<its own directory>/savegames/<profile id>/<product>/`
+  (it sits at `upc.exe`'s path, so that is the same directory; `UPC_LITE_LAUNCHER_DIR` overrides it). It creates the
+  directory before replying (best effort; a failure is logged and the path is still sent). The id must be letters,
+  digits and `-`, or 17 is left out. upc-lite also sends 11, 12, 14, 15, 19 and 20 with the captured values. It
+  leaves out 16 (looks machine-specific), 18 and 21 (UUID lists of unknown meaning) and 23.
+- **No storage IPC:** in `siege-1`, Siege's `uplay_ipc` requests are only fields 1 (init), 8, 10 (×13), 20 and 23
+  (×5); there are no storage requests on any pipe. Saves presumably go straight to the `InitRsp.17` directory.
+  Live, Siege reached the "saved data conflict" screen with the demux ticket but no `17`, and neither choice got
+  past it. That is why 17 was added.
 - **Sniffing caveat (upc.exe start-up race):** upc.exe aborts with `FATAL DataUser.cpp: Cannot switch modes after
   logging in` when its Steam sign-in finishes before its start-up thread logs `Client launched` (every good run in
   `launcher_log.txt` has `Client launched` first). That start-up thread makes its own UbiServices GETs (`connecturls`,

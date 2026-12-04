@@ -417,6 +417,27 @@ pub struct InitRsp {
     pub ticket: String,
     #[prost(message, repeated, tag = "9")]
     pub unknown9: Vec<InitExtra>,
+    /// `11 {1: 0}` (meaning unknown; the real launcher's value).
+    #[prost(message, optional, tag = "11")]
+    pub unknown11: Option<InitInts>,
+    /// `12: 0` (meaning unknown).
+    #[prost(uint32, optional, tag = "12")]
+    pub unknown12: Option<u32>,
+    /// `14 {1: 0}` (meaning unknown).
+    #[prost(message, optional, tag = "14")]
+    pub unknown14: Option<InitInts>,
+    /// `15 {1: 1, 2: 3}` (meaning unknown).
+    #[prost(message, optional, tag = "15")]
+    pub unknown15: Option<InitInts>,
+    /// `17 {1: "<launcher dir>/savegames/<Account.1>/<product id>/"}`: where the game keeps its saves.
+    #[prost(message, optional, tag = "17")]
+    pub savegames: Option<InitSavegames>,
+    /// `19 {1: 1, 2: 0}` (meaning unknown).
+    #[prost(message, optional, tag = "19")]
+    pub unknown19: Option<InitInts>,
+    /// `20 {2: 1}` (meaning unknown).
+    #[prost(message, optional, tag = "20")]
+    pub unknown20: Option<InitInts>,
     /// `22 {1: <the game's UbiServices application id>}`.
     #[prost(message, optional, tag = "22")]
     pub app: Option<InitApp>,
@@ -427,6 +448,41 @@ pub struct InitRsp {
 pub struct InitApp {
     #[prost(string, tag = "1")]
     pub app_id: String,
+}
+
+/// `InitRsp.17`.
+#[derive(Clone, PartialEq, Message)]
+pub struct InitSavegames {
+    /// Forward slashes and a trailing slash, as the real launcher writes it.
+    #[prost(string, tag = "1")]
+    pub path: String,
+}
+
+/// The small `{1: int, 2: int}` messages in `InitRsp` 11–20; zeros are written explicitly, as captured.
+#[derive(Clone, PartialEq, Message)]
+pub struct InitInts {
+    #[prost(uint32, optional, tag = "1")]
+    pub a: Option<u32>,
+    #[prost(uint32, optional, tag = "2")]
+    pub b: Option<u32>,
+}
+
+impl InitInts {
+    pub fn new(a: Option<u32>, b: Option<u32>) -> Self {
+        Self { a, b }
+    }
+}
+
+/// `InitRsp.17`'s path: `<launcher dir>/savegames/<account id>/<product id>/`, with forward slashes and a trailing
+/// slash like the real launcher (`C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/<uuid>/1843/`).
+/// `None` if `account_id` is empty or isn't a plain id (letters, digits, `-`), so it can never escape the directory.
+pub fn savegame_dir(launcher_dir: &std::path::Path, account_id: &str, product_id: u32) -> Option<String> {
+    if account_id.is_empty() || !account_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let dir = launcher_dir.to_string_lossy().replace('\\', "/");
+    let dir = dir.strip_prefix("//?/").unwrap_or(&dir).trim_end_matches('/');
+    Some(format!("{dir}/savegames/{account_id}/{product_id}/"))
 }
 
 impl InitRsp {
@@ -442,6 +498,13 @@ impl InitRsp {
             unknown7: 0,
             ticket,
             unknown9: Vec::new(),
+            unknown11: Some(InitInts::new(Some(0), None)),
+            unknown12: Some(0),
+            unknown14: Some(InitInts::new(Some(0), None)),
+            unknown15: Some(InitInts::new(Some(1), Some(3))),
+            savegames: None,
+            unknown19: Some(InitInts::new(Some(1), Some(0))),
+            unknown20: Some(InitInts::new(None, Some(1))),
             app: None,
         }
     }
@@ -449,6 +512,12 @@ impl InitRsp {
     /// Adds `22 {1: app_id}` (the real launcher sends the game's UbiServices application id there).
     pub fn with_app_id(mut self, app_id: Option<&str>) -> Self {
         self.app = app_id.map(|a| InitApp { app_id: a.to_owned() });
+        self
+    }
+
+    /// Adds `17 {1: path}`, the savegame directory (see [`savegame_dir`]).
+    pub fn with_savegames(mut self, path: Option<String>) -> Self {
+        self.savegames = path.map(|path| InitSavegames { path });
         self
     }
 }
@@ -463,6 +532,7 @@ impl fmt::Debug for InitRsp {
             .field("cd_keys", &self.cd_keys)
             .field("ticket", &redact(&self.ticket))
             .field("unknown9", &self.unknown9)
+            .field("savegames", &self.savegames.is_some())
             .field("app", &self.app)
             .finish_non_exhaustive()
     }

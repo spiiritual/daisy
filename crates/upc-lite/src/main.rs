@@ -84,6 +84,14 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     tracing::info!(product_id, %app_id, "UbiServices application id");
     let auth = Arc::new(UbiServicesAuth::new(base, app_id));
     let mut state = AppState::new(auth, Arc::new(StubAvatarProvider), product_id);
+    // Saves go under the launcher's own directory (`InitRsp.17`), like the real upc.exe's.
+    let launcher_dir = std::env::var_os("UPC_LITE_LAUNCHER_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from));
+    match launcher_dir {
+        Some(dir) => state = state.with_launcher_dir(dir),
+        None => tracing::warn!("cannot locate upc-lite's directory; the game gets no savegame directory"),
+    }
     match std::env::var("UPC_LITE_DMX_ADDR").ok().as_deref() {
         Some("off") => tracing::warn!("demux disabled (UPC_LITE_DMX_ADDR=off): the game gets the launcher ticket"),
         Some(addr) => match addr.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {

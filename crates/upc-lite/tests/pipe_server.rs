@@ -84,13 +84,16 @@ fn start(auth_delay: Duration) -> Server {
 }
 
 fn start_with(auth_delay: Duration, game_tickets: Option<Arc<dyn GameTicketProvider>>) -> Server {
+    start_custom(auth_delay, |state| match game_tickets {
+        Some(g) => state.with_game_tickets(g),
+        None => state,
+    })
+}
+
+fn start_custom(auth_delay: Duration, configure: impl FnOnce(AppState) -> AppState) -> Server {
     let names = PipeNames::with_prefix(&unique_prefix());
     let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: auth_delay });
-    let mut state = AppState::new(auth.clone(), Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID);
-    if let Some(g) = game_tickets {
-        state = state.with_game_tickets(g);
-    }
-    let state = Arc::new(state);
+    let state = Arc::new(configure(AppState::new(auth.clone(), Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID)));
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
     Server { names, auth, state, stop, task }
@@ -350,5 +353,34 @@ async fn init_falls_back_to_the_launcher_ticket_when_demux_fails() {
     let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
     assert_eq!(init.ticket, "FAKE_TICKET");
     assert_eq!(g.calls.lock().unwrap().len(), 1);
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_sends_and_creates_the_savegame_directory() {
+    let launcher = tempfile::tempdir().unwrap();
+    let dir = launcher.path().to_path_buf();
+    let s = start_custom(Duration::ZERO, move |st| st.with_launcher_dir(dir));
+    do_game_start(&s.names).await;
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
+    let path = init.savegames.unwrap().path;
+    // <launcher dir>/savegames/<Account.1>/<product>/ with forward slashes, like the real launcher.
+    let want = format!("{}/savegames/prof-1/1843/", launcher.path().to_string_lossy().replace('\\', "/"));
+    assert_eq!(path, want);
+    assert!(launcher.path().join("savegames").join("prof-1").join("1843").is_dir(), "created before replying");
+    // The captured 11–20 settings ride along.
+    assert_eq!(init.unknown15, Some(InitInts::new(Some(1), Some(3))));
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_without_a_launcher_dir_sends_no_savegame_directory() {
+    let s = start(Duration::ZERO);
+    do_game_start(&s.names).await;
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    assert!(recv::<IpcRsp>(&mut ipc).await.init.unwrap().savegames.is_none());
     s.stop.send(true).unwrap();
 }

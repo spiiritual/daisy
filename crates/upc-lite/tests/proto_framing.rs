@@ -230,6 +230,24 @@ fn ipc_init_product_overlay_store_roundtrip() {
     assert!(with_app.ends_with(&tail), "field 22 is last and laid out as captured");
     assert_eq!(InitRsp::decode(with_app.as_slice()).unwrap().app.unwrap().app_id, app);
 
+    // 11–20 as captured, in tag order, between 9 and 22: 11 {1:0}, 12:0, 14 {1:0}, 15 {1:1,2:3},
+    // 17 {1: "<dir>/savegames/<id>/1843/"}, 19 {1:1,2:0}, 20 {2:1}.
+    let path = "C:/Launcher/savegames/11111111-2222-3333-4444-555555555555/1843/";
+    let full = InitRsp::new(Account::default(), 1843, vec![1843], "T".into())
+        .with_savegames(Some(path.into()))
+        .with_app_id(Some(app))
+        .encode_to_vec();
+    let mut mid = hex("5a02 0800 6000 7202 0800 7a04 0801 1003 8a01");
+    mid.push(path.len() as u8 + 2);
+    mid.extend([0x0a, path.len() as u8]);
+    mid.extend_from_slice(path.as_bytes());
+    mid.extend(hex("9a01 0408 0110 00 a201 0210 01"));
+    mid.extend(&tail);
+    assert!(full.ends_with(&mid), "InitRsp 11–22 laid out as captured");
+    assert_eq!(InitRsp::decode(full.as_slice()).unwrap().savegames.unwrap().path, path);
+    // Without a path, 17 is simply absent.
+    assert!(!with_app.windows(2).any(|w| w == [0x8a, 0x01]));
+
     let p = IpcRsp::product(65536, vec![ProductEntry::base_game(1843)]).encode_to_vec();
     // 15 {1 {1:65536, 2:1, 3 {1:1843, 2:1, 3:1, 4:3, 6:1}}}
     assert_eq!(p, hex("7a15 0a13 08808004 1001 1a0b 08b30e 1001 1801 2003 3001"));
@@ -269,4 +287,23 @@ fn inspect_unknown_req_extracts_field_and_req_id() {
     // Garbage.
     assert_eq!(inspect_unknown_req(&[0xff]), None);
     assert_eq!(inspect_unknown_req(&[]), None);
+}
+
+#[test]
+fn savegame_dir_matches_the_launcher_format() {
+    use std::path::Path;
+    let id = "11111111-2222-3333-4444-555555555555";
+    // Forward slashes and a trailing slash, as in the captured InitRsp.17.
+    assert_eq!(
+        savegame_dir(Path::new(r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher"), id, 1843).as_deref(),
+        Some("C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/11111111-2222-3333-4444-555555555555/1843/")
+    );
+    // A trailing separator or a verbatim prefix doesn't change it.
+    for dir in [r"C:\Launcher\", r"\\?\C:\Launcher", "C:/Launcher/"] {
+        assert_eq!(savegame_dir(Path::new(dir), "abc", 1843).as_deref(), Some("C:/Launcher/savegames/abc/1843/"), "{dir}");
+    }
+    // Anything but a plain id is refused, so the path can't escape savegames/.
+    for bad in ["", "..", "a/b", r"a\b", "a b", "x/../../y"] {
+        assert_eq!(savegame_dir(Path::new(r"C:\L"), bad, 1843), None, "{bad:?}");
+    }
 }

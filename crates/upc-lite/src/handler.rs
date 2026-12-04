@@ -1,5 +1,6 @@
 //! What upc-lite says on each pipe. Transport-agnostic: every handler takes any async byte stream.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,6 +47,9 @@ pub struct AppState {
     game_tickets: Option<Arc<dyn GameTicketProvider>>,
     product_id: u32,
     init_timeout: Duration,
+    /// The launcher's install directory (upc-lite's own, since it sits at `upc.exe`'s path): saves go under
+    /// `<dir>/savegames/` (`InitRsp.17`). `None`: no savegame directory is sent.
+    launcher_dir: Option<PathBuf>,
     /// `None` until a `game_start` login finishes; then the latest session (or `None` again never).
     session: watch::Sender<Option<AccountSession>>,
     /// Set when a login attempt has finished, successfully or not, so waiters stop waiting early.
@@ -67,6 +71,7 @@ impl AppState {
             game_tickets: None,
             product_id,
             init_timeout: DEFAULT_INIT_TIMEOUT,
+            launcher_dir: None,
             session: watch::channel(None).0,
             login_done: watch::channel(false).0,
             ipc_active: AtomicUsize::new(0),
@@ -85,6 +90,28 @@ impl AppState {
     pub fn with_init_timeout(mut self, t: Duration) -> Self {
         self.init_timeout = t;
         self
+    }
+
+    /// Where `savegames/` lives (normally the directory of `upc.exe`, i.e. ours).
+    pub fn with_launcher_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.launcher_dir = Some(dir.into());
+        self
+    }
+
+    /// `InitRsp.17` for `account_id`, after making sure the directory exists (best effort: the game may still
+    /// manage, and a failure is logged).
+    async fn prepare_savegames(&self, account_id: &str) -> Option<String> {
+        let dir = self.launcher_dir.as_deref()?;
+        let Some(path) = savegame_dir(dir, account_id, self.product_id) else {
+            tracing::warn!("InitRsp: no usable account id; sending no savegame directory");
+            return None;
+        };
+        // A few directory creations at most, once per InitReq: not worth a blocking-pool hop.
+        match std::fs::create_dir_all(&path) {
+            Ok(()) => tracing::info!(%path, "InitRsp savegame directory"),
+            Err(e) => tracing::warn!(%path, error = %e, "cannot create the savegame directory; sending it anyway"),
+        }
+        Some(path)
     }
 
     pub fn session(&self) -> Option<AccountSession> {
@@ -320,8 +347,10 @@ where
                 None => (s.ticket, "launcher ticket"),
             };
             tracing::info!(ticket_len = ticket.len(), source, "InitRsp ticket");
+            let savegames = state.prepare_savegames(&account.profile_id).await;
             let rsp = InitRsp::new(account, state.product_id, vec![state.product_id], ticket)
-                .with_app_id(game_app_id(state.product_id));
+                .with_app_id(game_app_id(state.product_id))
+                .with_savegames(savegames);
             reply(&w, &IpcRsp::init(rsp)).await?;
         } else if let Some(p) = req.product {
             let req_id = p.header.map_or(0, |h| h.req_id);
