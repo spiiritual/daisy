@@ -220,6 +220,15 @@ fn ipc_init_product_overlay_store_roundtrip() {
     assert!(i5.is_some(), "owned product ids must be unpacked varints");
     // 7:0 is encoded explicitly.
     assert!(bytes.windows(2).any(|w| w == [0x38, 0x00]));
+    assert!(back.app.is_none());
+
+    // 22 {1: app id} — `b2 01 26 0a 24 <36 bytes>`, as captured (38 bytes of payload).
+    let app = "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40";
+    let with_app = InitRsp::new(Account::default(), 1843, vec![1843], "T".into()).with_app_id(Some(app)).encode_to_vec();
+    let mut tail = vec![0xb2, 0x01, 0x26, 0x0a, 0x24];
+    tail.extend_from_slice(app.as_bytes());
+    assert!(with_app.ends_with(&tail), "field 22 is last and laid out as captured");
+    assert_eq!(InitRsp::decode(with_app.as_slice()).unwrap().app.unwrap().app_id, app);
 
     let p = IpcRsp::product(65536, vec![ProductEntry::base_game(1843)]).encode_to_vec();
     // 15 {1 {1:65536, 2:1, 3 {1:1843, 2:1, 3:1, 4:3, 6:1}}}

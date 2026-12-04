@@ -109,12 +109,11 @@ and length of the credential, JSON body keys, and the response status, error mes
   `AccountsNotLinked`.
 - **Dead ends (live runs before the capture):** `22.9`/`22.7`/`22.2.5` under Connect's id → `401 Steam ticket is invalid`;
   the same under Siege's id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` → `403 The operation is not allowed`.
-- **Siege's own ticket (open):** the game's `InitRsp.8` is a different, ≈684-character JWE (`{"enc":"A128CBC","int":"HS256",
-  "typ":"JWE",…}`), not the ≈3.5k-character launcher ticket, and the capture showed no second `/profiles/sessions` call.
-  Until the call that mints it is known, upc-lite passes the launcher ticket. The sniffer now records every UbiServices
-  request, so one more run with the real `upc.exe` (through Siege reaching the menu) shows which call returns it.
-  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`.
-  The rest of `InitRsp.11`–`23` in `siege-1` (upc-lite doesn't send these yet): `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
+- **Siege's own ticket:** the game's `InitRsp.8` is a different, ≈684-character JWE (`{"enc":"A128CBC","int":"HS256",
+  "typ":"JWE",…}`), not the ≈3.5k-character launcher ticket. It comes from demux (see below), and upc-lite fetches it
+  there after sign-in (`dmx.rs`); if that fails, the game gets the launcher ticket instead.
+  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`;
+  upc-lite sends it too. The rest of `InitRsp.11`–`23` in `siege-1` (upc-lite doesn't send these yet): `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
   `15 {1: 1, 2: 3}`, `16 {1: int, 2: int, 3: 1065353216 (= 1.0f)}`, `17` save-game directory (string, profile id in the
   path), `18 {1: repeated UUIDs, 2: 1}`, `19 {1: 1, 2: 0}`, `20 {2: 1}`, `21 {1: repeated UUIDs, 2: 1}`, `22 {1: app id}`,
   `23` empty.
@@ -139,8 +138,19 @@ and length of the credential, JSON body keys, and the response status, error mes
   `1 {1: 2, 3 {2: "ownership_service"}}` (open connection) → `1 {1: 2, 3 {1: 2, 2: 1}}` (connection id 2, ok).
   Service traffic then goes as `2 {1 {1: <connection id>, 2: <payload>}}`, and the payload is itself u32-BE framed
   protobuf (the recorder decodes it as `{"be32": [...]}`). On `ownership_service`, a 16-byte request gets the
-  139 KB ownership list; a 3601-byte request (big enough to hold the 3539-character UbiServices ticket) gets the
-  701-byte answer that carries the game ticket (`InitRsp.8`) as field `2`. Inner field numbers: pending the next capture.
+  139 KB ownership list.
+- **The game ticket exchange (fifth capture, inner layer, confirmed):** on `ownership_service` the real launcher sends
+  `1 {1: 1, 2 {2: 1, 3: 7, 5: 0}}` (initialize; answered with the owned-games list), then
+  `1 {1: <req id>, 14 {1: 1843, 2: 0, 3: 1843}, 30: <UbiServices ticket>, 31: <UbiServices session id>}`, answered by
+  `1 {1: <req id>, 13 {1: 1, 2: <game ticket>}}`. upc-lite (`crates/upc-lite/src/dmx.rs`) connects to
+  `dmx.upc.ubisoft.com:443` (TLS, webpki roots), sends the version push, authenticates (request 0), opens
+  `ownership_service` (request 1), and asks for the ticket straight away (inner request 1), skipping the
+  owned-games download. Only if that's refused does it send the same initialize (inner request 2) and retry once
+  (inner request 3); the refusal's `result` code is logged. Unrelated responses and pushes are skipped, service
+  frames split across pushes are reassembled, and the socket is closed as soon as the ticket arrives (15 s timeout).
+  `UPC_LITE_DMX_ADDR=host:port` points it elsewhere (TLS); `UPC_LITE_DMX_ADDR=off` disables it. Logs show only
+  `game_ticket_len` / `ticket_len`, never the ticket. *Open:* field `31` was a UUID in the capture; upc-lite sends
+  the sign-in `sessionId` there (the profile id is also a UUID). If demux refuses it, the logged `result` says so.
 - **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
   `clientIpCountry`.
 - **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`

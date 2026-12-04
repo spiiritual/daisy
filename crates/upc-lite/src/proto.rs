@@ -417,6 +417,16 @@ pub struct InitRsp {
     pub ticket: String,
     #[prost(message, repeated, tag = "9")]
     pub unknown9: Vec<InitExtra>,
+    /// `22 {1: <the game's UbiServices application id>}`.
+    #[prost(message, optional, tag = "22")]
+    pub app: Option<InitApp>,
+}
+
+/// `InitRsp.22`.
+#[derive(Clone, PartialEq, Message)]
+pub struct InitApp {
+    #[prost(string, tag = "1")]
+    pub app_id: String,
 }
 
 impl InitRsp {
@@ -432,7 +442,14 @@ impl InitRsp {
             unknown7: 0,
             ticket,
             unknown9: Vec::new(),
+            app: None,
         }
+    }
+
+    /// Adds `22 {1: app_id}` (the real launcher sends the game's UbiServices application id there).
+    pub fn with_app_id(mut self, app_id: Option<&str>) -> Self {
+        self.app = app_id.map(|a| InitApp { app_id: a.to_owned() });
+        self
     }
 }
 
@@ -446,6 +463,7 @@ impl fmt::Debug for InitRsp {
             .field("cd_keys", &self.cd_keys)
             .field("ticket", &redact(&self.ticket))
             .field("unknown9", &self.unknown9)
+            .field("app", &self.app)
             .finish_non_exhaustive()
     }
 }

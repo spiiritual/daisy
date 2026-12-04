@@ -20,6 +20,11 @@ pub const UBI_APP_ID_CONNECT: &str = "f68a4bb5-608a-4ff2-8123-be8ef797e0a6";
 /// Rainbow Six Siege's UbiServices application id (the real launcher hands it to the game in `InitRsp.22.1`).
 /// Signing in with it directly is refused (`403 The operation is not allowed`).
 pub const UBI_APP_ID_SIEGE: &str = "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40";
+/// The game's UbiServices application id for `product_id`, if known (`InitRsp.22.1`).
+pub fn game_app_id(product_id: u32) -> Option<&'static str> {
+    (product_id == crate::proto::SIEGE_PRODUCT_ID).then_some(UBI_APP_ID_SIEGE)
+}
+
 /// The real launcher's `User-Agent` (Ubisoft Connect 175.2, build 13423).
 pub const USER_AGENT: &str = "Massgate_175.2.0.13423";
 
@@ -68,6 +73,8 @@ pub struct AccountSession {
     pub ticket: String,
     pub session_id: String,
     pub expiration: Option<String>,
+    /// The game's own ticket from demux (`InitRsp.8`), once fetched; `ticket` is the launcher's.
+    pub game_ticket: Option<String>,
 }
 
 impl fmt::Debug for AccountSession {
@@ -82,6 +89,7 @@ impl fmt::Debug for AccountSession {
             .field("ticket", &redact(&self.ticket))
             .field("session_id", &redact(&self.session_id))
             .field("expiration", &self.expiration)
+            .field("game_ticket", &self.game_ticket.as_deref().map(redact))
             .finish()
     }
 }
@@ -246,6 +254,7 @@ impl AuthProvider for UbiServicesAuth {
             ticket: s.ticket,
             session_id: s.session_id,
             expiration: s.expiration,
+            game_ticket: None,
         })
     }
 }

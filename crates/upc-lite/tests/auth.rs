@@ -173,9 +173,11 @@ fn redacts_tokens_in_debug() {
         ticket: "UBI_TICKET_SECRET".into(),
         session_id: "sess-1".into(),
         expiration: None,
+        game_ticket: Some("GAME_TICKET_SECRET".into()),
     };
     let s = format!("{session:?}");
     assert!(!s.contains("UBI_TICKET_SECRET"), "{s}");
+    assert!(!s.contains("GAME_TICKET_SECRET"), "{s}");
     assert!(!s.contains("person@example.com"), "{s}");
     assert!(s.contains("prof-1"));
 

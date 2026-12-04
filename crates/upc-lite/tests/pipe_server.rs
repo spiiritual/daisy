@@ -7,7 +7,8 @@ use prost::Message;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::watch;
 use tokio::time::timeout;
-use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
+use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets, UBI_APP_ID_SIEGE};
+use upc_lite::dmx::{DmxError, GameTicket, GameTicketProvider};
 use upc_lite::framing::{read_frame, write_frame};
 use upc_lite::handler::{AppState, StubAvatarProvider};
 use upc_lite::pipes::{self, PipeNames};
@@ -33,7 +34,25 @@ impl AuthProvider for FakeAuth {
             ticket: "FAKE_TICKET".into(),
             session_id: "sess".into(),
             expiration: None,
+            game_ticket: None,
         })
+    }
+}
+
+/// Stands in for demux: hands out GAME_TICKET (or fails) and records what it was asked with.
+struct FakeGameTickets {
+    fail: bool,
+    calls: Mutex<Vec<(String, String, u32)>>,
+}
+
+#[async_trait]
+impl GameTicketProvider for FakeGameTickets {
+    async fn game_ticket(&self, s: &AccountSession, product_id: u32) -> Result<GameTicket, DmxError> {
+        self.calls.lock().unwrap().push((s.ticket.clone(), s.session_id.clone(), product_id));
+        if self.fail {
+            return Err(DmxError::TicketRefused { result: Some(3) });
+        }
+        Ok(GameTicket::new("GAME_TICKET"))
     }
 }
 
@@ -53,9 +72,17 @@ struct Server {
 }
 
 fn start(auth_delay: Duration) -> Server {
+    start_with(auth_delay, None)
+}
+
+fn start_with(auth_delay: Duration, game_tickets: Option<Arc<dyn GameTicketProvider>>) -> Server {
     let names = PipeNames::with_prefix(&unique_prefix());
     let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: auth_delay });
-    let state = Arc::new(AppState::new(auth.clone(), Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID));
+    let mut state = AppState::new(auth.clone(), Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID);
+    if let Some(g) = game_tickets {
+        state = state.with_game_tickets(g);
+    }
+    let state = Arc::new(state);
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
     Server { names, auth, state, stop, task }
@@ -129,8 +156,9 @@ async fn do_stage(names: &PipeNames, pid: u32) {
     let rsp: IpcRsp = recv(&mut ipc).await;
     let init = rsp.init.expect("InitRsp");
     assert_eq!(init.result, 1);
-    assert_eq!(init.ticket, "FAKE_TICKET");
+    assert_eq!(init.ticket, "FAKE_TICKET", "no demux provider: the launcher ticket");
     assert_eq!(init.product_id, 1843);
+    assert_eq!(init.app.as_ref().map(|a| a.app_id.as_str()), Some(UBI_APP_ID_SIEGE), "InitRsp.22 carries Siege's app id");
     assert_eq!(init.owned_products, vec![1843]);
     let acct = init.account.unwrap();
     assert_eq!((acct.profile_id.as_str(), acct.display_name.as_str(), acct.username.as_str()), ("prof-1", "Disp", "user"));
@@ -279,5 +307,34 @@ async fn game_start_non_utf8_path_still_signs_in() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(s.auth.calls.lock().unwrap()[0].ticket.as_deref(), Some("CAI="));
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_carries_the_demux_game_ticket() {
+    let g = Arc::new(FakeGameTickets { fail: false, calls: Mutex::new(Vec::new()) });
+    let s = start_with(Duration::ZERO, Some(g.clone()));
+    do_game_start(&s.names).await;
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
+    assert_eq!(init.ticket, "GAME_TICKET");
+    assert_eq!(init.app.unwrap().app_id, UBI_APP_ID_SIEGE);
+    // Asked with the launcher ticket and session id from sign-in, for Siege.
+    assert_eq!(*g.calls.lock().unwrap(), [("FAKE_TICKET".to_string(), "sess".to_string(), 1843)]);
+    assert_eq!(s.state.session().unwrap().game_ticket.as_deref(), Some("GAME_TICKET"));
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn init_falls_back_to_the_launcher_ticket_when_demux_fails() {
+    let g = Arc::new(FakeGameTickets { fail: true, calls: Mutex::new(Vec::new()) });
+    let s = start_with(Duration::ZERO, Some(g.clone()));
+    do_game_start(&s.names).await;
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
+    assert_eq!(init.ticket, "FAKE_TICKET");
+    assert_eq!(g.calls.lock().unwrap().len(), 1);
     s.stop.send(true).unwrap();
 }

@@ -11,6 +11,7 @@ use tokio::sync::watch;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
 use upc_lite::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
+use upc_lite::dmx::DmxClient;
 use upc_lite::cli::Cli;
 use upc_lite::handler::{AppState, StubAvatarProvider};
 use upc_lite::lifecycle::{wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
@@ -82,7 +83,16 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     let app_id = std::env::var("UPC_LITE_UBI_APP_ID").unwrap_or_else(|_| UBI_APP_ID_CONNECT.into());
     tracing::info!(product_id, %app_id, "UbiServices application id");
     let auth = Arc::new(UbiServicesAuth::new(base, app_id));
-    let state = Arc::new(AppState::new(auth, Arc::new(StubAvatarProvider), product_id));
+    let mut state = AppState::new(auth, Arc::new(StubAvatarProvider), product_id);
+    match std::env::var("UPC_LITE_DMX_ADDR").ok().as_deref() {
+        Some("off") => tracing::warn!("demux disabled (UPC_LITE_DMX_ADDR=off): the game gets the launcher ticket"),
+        Some(addr) => match addr.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
+            Some((host, port)) => state = state.with_game_tickets(Arc::new(DmxClient::tls(host, port))),
+            None => tracing::error!(%addr, "UPC_LITE_DMX_ADDR must be host:port or off; demux disabled"),
+        },
+        None => state = state.with_game_tickets(Arc::new(DmxClient::production())),
+    }
+    let state = Arc::new(state);
 
     let (stop, stop_rx) = watch::channel(false);
     let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, cli.bind_stub_pipes));

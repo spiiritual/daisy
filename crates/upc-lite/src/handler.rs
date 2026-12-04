@@ -9,7 +9,8 @@ use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::sync::watch;
 
-use crate::auth::{AccountSession, AuthProvider, SteamTickets};
+use crate::auth::{game_app_id, AccountSession, AuthProvider, SteamTickets};
+use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::proto::*;
 
@@ -41,6 +42,8 @@ impl AvatarProvider for StubAvatarProvider {
 pub struct AppState {
     auth: Arc<dyn AuthProvider>,
     avatars: Arc<dyn AvatarProvider>,
+    /// Fetches the game's own ticket (demux) after sign-in; `None`: the game gets the launcher ticket.
+    game_tickets: Option<Arc<dyn GameTicketProvider>>,
     product_id: u32,
     init_timeout: Duration,
     /// `None` until a `game_start` login finishes; then the latest session (or `None` again never).
@@ -61,6 +64,7 @@ impl AppState {
         Self {
             auth,
             avatars,
+            game_tickets: None,
             product_id,
             init_timeout: DEFAULT_INIT_TIMEOUT,
             session: watch::channel(None).0,
@@ -71,6 +75,11 @@ impl AppState {
             game_served: AtomicBool::new(false),
             game_last_close: Mutex::new(None),
         }
+    }
+
+    pub fn with_game_tickets(mut self, p: Arc<dyn GameTicketProvider>) -> Self {
+        self.game_tickets = Some(p);
+        self
     }
 
     pub fn with_init_timeout(mut self, t: Duration) -> Self {
@@ -108,8 +117,18 @@ impl AppState {
 
     async fn login(&self, tickets: SteamTickets) {
         match self.auth.login_steam(&tickets).await {
-            Ok(s) => {
+            Ok(mut s) => {
                 tracing::info!(profile_id = %s.profile_id, name = %s.display_name, "signed in to UbiServices");
+                // Published only after the game ticket attempt, so InitReq waits for the ticket the game needs.
+                if let Some(p) = &self.game_tickets {
+                    match p.game_ticket(&s, self.product_id).await {
+                        Ok(t) => {
+                            tracing::info!(game_ticket_len = t.len(), "got the game ticket from demux");
+                            s.game_ticket = Some(t.into_string());
+                        }
+                        Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
+                    }
+                }
                 self.session.send_replace(Some(s));
             }
             Err(e) => tracing::error!(error = %e, "UbiServices sign-in failed; the game will start without a session"),
@@ -296,7 +315,13 @@ where
                 alt_name: s.display_name.clone(),
                 country: s.country.clone(),
             };
-            let rsp = InitRsp::new(account, state.product_id, vec![state.product_id], s.ticket);
+            let (ticket, source) = match s.game_ticket {
+                Some(t) => (t, "demux game ticket"),
+                None => (s.ticket, "launcher ticket"),
+            };
+            tracing::info!(ticket_len = ticket.len(), source, "InitRsp ticket");
+            let rsp = InitRsp::new(account, state.product_id, vec![state.product_id], ticket)
+                .with_app_id(game_app_id(state.product_id));
             reply(&w, &IpcRsp::init(rsp)).await?;
         } else if let Some(p) = req.product {
             let req_id = p.header.map_or(0, |h| h.req_id);

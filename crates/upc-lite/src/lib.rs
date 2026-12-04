@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod cli;
+pub mod dmx;
 pub mod framing;
 pub mod handler;
 pub mod lifecycle;
