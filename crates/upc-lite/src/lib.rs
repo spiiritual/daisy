@@ -1,6 +1,7 @@
 //! upc-lite: answers Siege's Ubisoft launcher pipes without the real launcher.
 
 pub mod auth;
+pub mod avatars;
 pub mod cli;
 pub mod dmx;
 pub mod framing;

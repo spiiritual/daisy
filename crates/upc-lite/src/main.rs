@@ -13,7 +13,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 use upc_lite::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use upc_lite::dmx::DmxClient;
 use upc_lite::cli::Cli;
-use upc_lite::handler::{AppState, StubAvatarProvider};
+use upc_lite::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
+use upc_lite::handler::{AppState, AvatarProvider, StubAvatarProvider};
 use upc_lite::lifecycle::{wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
 use upc_lite::pipes::{self, PipeNames};
 use upc_lite::proto::SIEGE_PRODUCT_ID;
@@ -83,7 +84,15 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     let app_id = std::env::var("UPC_LITE_UBI_APP_ID").unwrap_or_else(|_| UBI_APP_ID_CONNECT.into());
     tracing::info!(product_id, %app_id, "UbiServices application id");
     let auth = Arc::new(UbiServicesAuth::new(base, app_id));
-    let mut state = AppState::new(auth, Arc::new(StubAvatarProvider), product_id);
+    let avatars: Arc<dyn AvatarProvider> = match std::env::var("UPC_LITE_AVATAR_URL").ok().as_deref() {
+        Some("off") => {
+            tracing::warn!("avatars disabled (UPC_LITE_AVATAR_URL=off)");
+            Arc::new(StubAvatarProvider)
+        }
+        Some(url) => Arc::new(CdnAvatarProvider::new(url)),
+        None => Arc::new(CdnAvatarProvider::new(AVATAR_CDN_URL)),
+    };
+    let mut state = AppState::new(auth, avatars, product_id);
     // Saves go under the launcher's own directory (`InitRsp.17`), like the real upc.exe's.
     let launcher_dir = std::env::var_os("UPC_LITE_LAUNCHER_DIR")
         .map(PathBuf::from)

@@ -75,7 +75,10 @@ captured bytes exactly for every reply below.
   like DLC); some entries also carry `5: 0`, and some omit `3`/`4`. The real list has 45 entries.
 - **OverlayRsp** `5 {3 {1: req_id, 2: 1}}`.
 - **StoreRsp** `14 {1 {1: req_id, 2: 1, 3: [catalogue]}}`; the unprompted push is `14 {2: {}}`.
-- **AvatarRsp** `7 {1 {1: req_id, 2: 65,536 raw bytes, 3: 1}}` — no width/height fields; 4 bytes per pixel with alpha last (`…ff`).
+- **AvatarRsp** `7 {1 {1: req_id, 2: raw pixels, 3: 1}}` — no width/height fields. Pixels are **BGRA**, straight
+  (not premultiplied) alpha, rows top to bottom, side² × 4 bytes. Confirmed by matching captured responses against the
+  CDN image (mean abs error ≈ 2/255 as BGRA vs ≈ 34 as RGBA; a translucent avatar matched straight alpha, not
+  premultiplied). See [Avatars](#avatars).
 - **InitRsp.6** CD-key entries always write `2`, even empty (the base game's entry is `{1: 1843, 2: ""}`).
 - **InitRsp.2** account strings: `1` profile id (UUID; same as the user id the launcher logs), `2`, `3`, `5` three different names
   (which is display name vs. username is a guess), `4` email, `6` two-letter country.
@@ -187,11 +190,23 @@ and length of the credential, JSON body keys, and the response status, error mes
 ## Where friends come from
 **Not from the launcher.** Siege never asked upc for a friend list; it gets friends from Ubisoft itself using the ticket from InitRsp, and only asks upc for the friends' **avatars** (`10 → 7`).
 
+## Avatars
+- **Request** `10 {1 {1: req_id, 2: profile id (UUID string), 3: size}}`. Siege sent 13 of these on start-up, all size `2`.
+- **Size enum:** `2` = 128×128 (65,536 bytes, confirmed). `1` = 64×64 and `3` = 256×256 are inferred from the UPC SDK's
+  `64x64` / `128x128` / `256x256` avatar sizes and have not been seen on the wire.
+- **Source:** `https://ubisoft-avatars.akamaized.net/<profile id>/default_256_256.png` (also `default_146_146.png`)
+  answers `200 image/png` with no authentication. The PNG may be RGBA or grey+alpha. Scaled down to 128×128, it matches
+  the launcher's bytes.
+- upc-lite (`avatars.rs`) fetches the 256×256 PNG, scales it to the requested side, and sends BGRA. It caches each
+  `(profile, size)` for the session, including "no avatar" after a 404 or undecodable image; timeouts and 5xx are retried
+  on the next request. A failure is answered with empty pixels (`result 1`). Profile ids that aren't
+  `[A-Za-z0-9-]` are never fetched. `UPC_LITE_AVATAR_URL` overrides the CDN base URL (`off` disables avatars).
+
 ## Needs dmx?
 - Ticket (`InitRsp.8`): UbiServices session from the Steam ticket — **no dmx**.
 - Account info (`InitRsp.2`): UbiServices profile — **no dmx**.
 - Owned products (`InitRsp.5`, `ProductRsp`) and CD keys (`InitRsp.6`): come from the launcher's **ownership** service (dmx) in the real client. **Open question:** does Siege work if these list only 1843 (or a cached list), with no CD keys?
-- Avatars: public Ubisoft avatar CDN by profile id (to confirm), so **no dmx**.
+- Avatars: public Ubisoft avatar CDN by profile id (confirmed, see [Avatars](#avatars)), so **no dmx**.
 - Store catalogue: could be an empty list if Siege accepts it (Steam copies buy through Steam anyway) — **open question**.
 
 ## Open questions (for phase 2)
@@ -200,7 +215,7 @@ and length of the credential, JSON body keys, and the response status, error mes
 3. What request `8.3 {2: 6}` is.
 4. What `InitRsp.9` is.
 5. Whether `TicketPush` (ticket refresh) is sent during long sessions — capture was ~1 minute.
-6. Avatar pixel format (RGBA vs BGRA) and size field layout in `7`.
+6. ~~Avatar pixel format and size layout~~ — answered: BGRA, no size fields (see [Avatars](#avatars)). Sizes `1`/`3` unseen.
 7. Whether any of the unused pipes must exist for Siege or `UbisoftGameLauncher` to proceed.
 
 ## Sniffer blind spots

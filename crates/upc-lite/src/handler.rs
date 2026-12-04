@@ -29,7 +29,7 @@ pub trait AvatarProvider: Send + Sync {
     async fn get_avatar(&self, profile_id: &str, size: u32) -> Option<AvatarData>;
 }
 
-/// No avatars (until the CDN provider lands).
+/// No avatars (tests, or when the CDN is disabled).
 pub struct StubAvatarProvider;
 
 #[async_trait]
