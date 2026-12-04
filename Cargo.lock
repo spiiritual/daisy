@@ -103,6 +103,7 @@ name = "upcswap"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

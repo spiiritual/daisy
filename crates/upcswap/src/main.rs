@@ -1,16 +1,16 @@
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
-use upcswap::{install, restore, status, State};
+use std::process::ExitCode;
+use upcswap::{install, process_running, restore, status, State};
 
 const DEFAULT_DIR: &str = r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher";
 const USAGE: &str = "usage: upcswap status|install <lite.exe>|restore [--dir <launcher dir>]";
 
+/// Running check that refuses (reports "running") when it can't tell, so a swap never proceeds blind.
 fn upc_running() -> bool {
-    Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq upc.exe", "/NH"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("upc.exe"))
-        .unwrap_or(false)
+    process_running("upc.exe").unwrap_or_else(|e| {
+        eprintln!("warning: could not check whether upc.exe is running ({e}); refusing to proceed");
+        true
+    })
 }
 
 fn main() -> ExitCode {

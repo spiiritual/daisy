@@ -77,6 +77,8 @@ fn restore_after_updater_overwrite() {
     restore(d, false).unwrap();
     assert_eq!(read(d, "upc.exe"), b"REAL2");
     assert!(!d.join("upc.real.exe").exists());
+    // The older real launcher is set aside, never deleted.
+    assert_eq!(read(d, "upc.real.old.exe"), b"REAL");
 }
 
 #[test]
@@ -85,4 +87,36 @@ fn restore_when_real_is_noop_error() {
     let d = f.dir.path();
     assert!(matches!(restore(d, false), Err(SwapError::NothingToRestore)));
     assert_eq!(read(d, "upc.exe"), b"REAL");
+}
+
+#[test]
+fn restore_refuses_when_upc_unreadable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = fixture();
+    let d = f.dir.path();
+    install(d, &f.lite, false).unwrap();
+    // Hold upc.exe open with no sharing, so reading it fails (AV scanner / indexer style).
+    let _lock = fs::OpenOptions::new().read(true).share_mode(0).open(d.join("upc.exe")).unwrap();
+    assert!(matches!(restore(d, false), Err(SwapError::Io(_))));
+    assert!(install(d, &f.lite, false).is_err());
+    assert_eq!(read(d, "upc.real.exe"), b"REAL");
+}
+
+#[test]
+fn future_marker_version_counts_as_lite() {
+    let f = fixture();
+    let d = f.dir.path();
+    install(d, &f.lite, false).unwrap();
+    fs::write(d.join("upc.exe"), b"xxUPC-LITE-MARKER-v2").unwrap();
+    assert_eq!(status(d), State::Lite);
+    restore(d, false).unwrap();
+    assert_eq!(read(d, "upc.exe"), b"REAL");
+}
+
+#[test]
+fn detects_running_process_by_name() {
+    let me = std::env::current_exe().unwrap();
+    let name = me.file_name().unwrap().to_str().unwrap().to_ascii_uppercase();
+    assert!(upcswap::process_running(&name).unwrap());
+    assert!(!upcswap::process_running("no-such-process-upclite.exe").unwrap());
 }
