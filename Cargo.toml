@@ -1,3 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+
+# Third-party crates (everything that isn't a workspace member): no debug info, so the ~300 deps don't
+# write gigabytes of .pdb/.rlib debug data or make the linker chew through it, and opt-level 1 so gpui
+# renders smoothly in dev builds. Workspace crates keep the default full debug info and opt-level 0.
+[profile.dev.package."*"]
+debug = false
+opt-level = 1

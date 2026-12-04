@@ -1,15 +1,15 @@
 [package]
-name = "upc-lite"
+name = "daisy-daemon"
 version = "0.1.0"
 edition = "2021"
-description = "Windowless stand-in for Ubisoft Connect's upc.exe, for Rainbow Six Siege launched from Steam"
+description = "Daisy daemon: headless stand-in for Ubisoft Connect's upc.exe (Siege pipes + Daisy control pipe)"
 
 [lib]
-name = "upc_lite"
+name = "daisy_daemon"
 path = "src/lib.rs"
 
 [[bin]]
-name = "upc-lite"
+name = "daisy-daemon"
 path = "src/main.rs"
 
 [dependencies]
@@ -25,11 +25,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+daisy-ipc = { path = "../daisy-ipc" }
 upcswap = { path = "../upcswap" }
 
 [dependencies.windows-sys]
 version = "0.59"
-features = ["Win32_Foundation", "Win32_Security", "Win32_System_RemoteDesktop", "Win32_System_Threading"]
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+]
 
 [dev-dependencies]
 tempfile = "3"

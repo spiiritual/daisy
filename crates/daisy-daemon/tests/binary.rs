@@ -2,18 +2,18 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
-use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
-use upc_lite::cli::Cli;
-use upc_lite::handler::{handle_ipc, AppState, StubAvatarProvider};
-use upc_lite::lifecycle::{wait_for_exit, ExitReason};
+use daisy_daemon::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
+use daisy_daemon::cli::Cli;
+use daisy_daemon::handler::{handle_ipc, AppState, StubAvatarProvider};
+use daisy_daemon::lifecycle::{wait_for_exit, ExitReason};
 
 #[test]
 fn binary_passes_upcswap_install() {
-    let exe = env!("CARGO_BIN_EXE_upc-lite");
+    let exe = env!("CARGO_BIN_EXE_daisy-daemon");
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("upc.exe"), b"the real Ubisoft launcher").unwrap();
 
-    upcswap::install(dir.path(), exe.as_ref(), false).expect("upcswap accepts the upc-lite binary");
+    upcswap::install(dir.path(), exe.as_ref(), false).expect("upcswap accepts the daisy-daemon binary");
     assert_eq!(upcswap::status(dir.path()), upcswap::State::Lite);
     assert_eq!(fs::read(dir.path().join("upc.exe")).unwrap(), fs::read(exe).unwrap());
 
@@ -83,26 +83,26 @@ async fn lifecycle_exits_after_grace_once_game_leaves() {
     assert!(t.elapsed() >= ms(150), "waited roughly the grace period");
 }
 
-/// If the launcher pipes are already taken (real upc.exe running), upc-lite logs and exits 1 — no panic.
+/// If the launcher pipes are already taken (real upc.exe running), daisy-daemon logs and exits 1 — no panic.
 #[tokio::test(flavor = "multi_thread")]
 async fn binary_exits_cleanly_when_pipes_taken() {
     use tokio::net::windows::named_pipe::ServerOptions;
-    let sid = upc_lite::pipes::current_session_id().unwrap();
-    let names = upc_lite::pipes::PipeNames::for_session(sid);
+    let sid = daisy_daemon::pipes::current_session_id().unwrap();
+    let names = daisy_daemon::pipes::PipeNames::for_session(sid);
     // Hold the game_start pipe ourselves; if the real launcher already holds it, that works too.
     let _held = ServerOptions::new().first_pipe_instance(true).create(&names.game_start).ok();
 
     let logs = tempfile::tempdir().unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_upc-lite"))
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_daisy-daemon"))
         .args(["-upc_uplay_id", "1843", "-uplay_steam_mode", "-upc_game_starter"])
-        .env("UPC_LITE_LOG_DIR", logs.path())
+        .env("DAISY_LOG_DIR", logs.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
     let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.expect("exits promptly").unwrap();
     assert_eq!(status.code(), Some(1), "clean failure exit, not a panic (101)");
-    let log = fs::read_to_string(logs.path().join("upc-lite.log")).unwrap();
+    let log = fs::read_to_string(logs.path().join("daisy-daemon.log")).unwrap();
     assert!(log.contains("pipe server failed"), "{log}");
     assert!(log.contains("UPC-LITE-MARKER-v1"));
 }
@@ -111,12 +111,12 @@ async fn binary_exits_cleanly_when_pipes_taken() {
 fn default_grace_covers_observed_stage_gap() {
     // Recon (siege-1 launch): no launcher pipe was connected from 18:59:42 to 19:00:06 (24 s), and
     // uplay_ipc was closed for 27 s between stages. The grace period must comfortably exceed that.
-    assert!(upc_lite::lifecycle::DEFAULT_GRACE >= Duration::from_secs(60));
+    assert!(daisy_daemon::lifecycle::DEFAULT_GRACE >= Duration::from_secs(60));
 }
 
 #[tokio::test]
 async fn lifecycle_counts_api_process_as_game_present() {
-    use upc_lite::handler::handle_api_process;
+    use daisy_daemon::handler::handle_api_process;
     let ms = Duration::from_millis;
     let st = state();
 
@@ -139,7 +139,7 @@ async fn lifecycle_counts_api_process_as_game_present() {
 
 #[tokio::test]
 async fn lifecycle_startup_timeout_respects_api_process_only_game() {
-    use upc_lite::handler::handle_api_process;
+    use daisy_daemon::handler::handle_api_process;
     let ms = Duration::from_millis;
     let st = state();
     let (_api_client, api_server) = tokio::io::duplex(1024);

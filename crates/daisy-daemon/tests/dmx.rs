@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
-use upc_lite::auth::{AccountSession, SteamTickets};
-use upc_lite::dmx::*;
-use upc_lite::framing::{read_frame, write_frame};
+use daisy_daemon::auth::{AccountSession, SteamTickets};
+use daisy_daemon::dmx::*;
+use daisy_daemon::framing::{read_frame, write_frame};
 
 const LAUNCHER_TICKET: &str = "LAUNCHER_TICKET_SECRET";
 const SESSION_ID: &str = "11111111-2222-3333-4444-555555555555";

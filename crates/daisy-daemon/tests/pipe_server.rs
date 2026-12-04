@@ -7,12 +7,12 @@ use prost::Message;
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::watch;
 use tokio::time::timeout;
-use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets, UBI_APP_ID_SIEGE};
-use upc_lite::dmx::{DmxError, GameTicket, GameTicketProvider};
-use upc_lite::framing::{read_frame, write_frame};
-use upc_lite::handler::{AppState, StubAvatarProvider};
-use upc_lite::pipes::{self, PipeNames};
-use upc_lite::proto::*;
+use daisy_daemon::auth::{AccountSession, AuthError, AuthProvider, SteamTickets, UBI_APP_ID_SIEGE};
+use daisy_daemon::dmx::{DmxError, GameTicket, GameTicketProvider};
+use daisy_daemon::framing::{read_frame, write_frame};
+use daisy_daemon::handler::{AppState, StubAvatarProvider};
+use daisy_daemon::pipes::{self, PipeNames};
+use daisy_daemon::proto::*;
 
 struct FakeAuth {
     calls: Mutex<Vec<SteamTickets>>,
@@ -68,7 +68,7 @@ static N: AtomicU32 = AtomicU32::new(0);
 
 fn unique_prefix() -> String {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
-    format!("upclite_test_{}_{}_{}_", std::process::id(), N.fetch_add(1, Ordering::SeqCst), nanos)
+    format!("daisy_test_{}_{}_{}_", std::process::id(), N.fetch_add(1, Ordering::SeqCst), nanos)
 }
 
 struct Server {
@@ -284,7 +284,11 @@ fn pipe_names_derive_from_session() {
     assert_eq!(n.game_start, format!(r"\\.\pipe\terminal_{sid}_game_start_ipc_pipe_"));
     assert_eq!(n.api_process, format!(r"\\.\pipe\terminal_{sid}_uplay_api_process_ipc_pipe_"));
     assert_eq!(n.ipc, format!(r"\\.\pipe\terminal_{sid}_uplay_ipc_pipe_"));
+    assert_eq!(n.control, format!(r"\\.\pipe\terminal_{sid}_daisy_control"));
+    assert_eq!(n.control, daisy_ipc::control_pipe_name(sid));
+    assert_eq!(n.overlay, format!(r"\\.\pipe\terminal_{sid}_uplay_overlay_ipc_pipe_"));
     assert!(n.stubs.iter().any(|p| p.ends_with("upc_api_process_ipc_pipe_standard")));
+    assert!(!n.stubs.contains(&n.overlay), "the overlay pipe is served, not stubbed");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -382,5 +386,93 @@ async fn init_without_a_launcher_dir_sends_no_savegame_directory() {
     let mut ipc = connect(&s.names.ipc).await;
     send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
     assert!(recv::<IpcRsp>(&mut ipc).await.init.unwrap().savegames.is_none());
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overlay_pipe_serves_concurrent_connections() {
+    use daisy_daemon::overlay_proto::{Downstream, Req, StartReq, Upstream, CURSOR_ARROW};
+    let s = start(Duration::ZERO);
+    let mut a = connect(&s.names.overlay).await;
+    let mut b = connect(&s.names.overlay).await;
+    for (c, pid) in [(&mut a, 1u32), (&mut b, 2)] {
+        send(c, &Upstream { req: Some(Req { start: Some(StartReq { width: 8, height: 8, pid }), ..Default::default() }) }).await;
+    }
+    let mut names = Vec::new();
+    for c in [&mut a, &mut b] {
+        let start = recv::<Downstream>(c).await.rsp.unwrap().start.unwrap().success.expect("StartSuccessRsp");
+        assert_eq!(recv::<Downstream>(c).await, Downstream::cursor_change(CURSOR_ARROW));
+        names.push(start.shared_memory_name);
+    }
+    assert_ne!(names[0], names[1], "each connection has its own surface");
+    assert_eq!(s.state.overlays().started(), 2);
+    s.stop.send(true).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_pipes_still_served_when_the_overlay_pipe_name_is_taken() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let names = PipeNames::with_prefix(&unique_prefix());
+    let _squatter = ServerOptions::new().first_pipe_instance(true).create(&names.overlay).unwrap();
+    let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: Duration::ZERO });
+    let state = Arc::new(AppState::new(auth, Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID));
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+
+    do_game_start(&names).await;
+    do_stage(&names, 7084).await;
+    assert!(!task.is_finished(), "serve_all keeps running without the overlay pipe");
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(5), task).await.expect("stops on shutdown").unwrap().expect("a clean Ok, not an error");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_pipes_still_served_when_the_control_pipe_name_is_taken() {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let names = PipeNames::with_prefix(&unique_prefix());
+    // Someone else already owns the control pipe name.
+    let _squatter = ServerOptions::new().first_pipe_instance(true).create(&names.control).unwrap();
+
+    let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: Duration::ZERO });
+    let state = Arc::new(AppState::new(auth, Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID));
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+
+    do_game_start(&names).await;
+    do_stage(&names, 7084).await;
+    assert!(!task.is_finished(), "serve_all keeps running without the control pipe");
+    assert_eq!(state.control_clients(), 0, "nothing of ours answered on the squatted name");
+
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(5), task).await.expect("stops on shutdown").unwrap().expect("a clean Ok, not an error");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn control_pipe_serves_snapshot_and_overlay_pushes() {
+    use daisy_ipc::{DaemonEvent, UiCommand};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let s = start(Duration::ZERO);
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 31337, api_version: 1 }), ..Default::default() }).await;
+    do_game_start(&s.names).await;
+    assert!(recv::<IpcRsp>(&mut ipc).await.init.is_some());
+
+    let (r, mut w) = tokio::io::split(connect(&s.names.control).await);
+    let mut lines = BufReader::new(r).lines();
+    let line = timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+    match daisy_ipc::from_line::<DaemonEvent>(&line).unwrap() {
+        DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open } => {
+            assert_eq!(session.unwrap().profile_id, "prof-1");
+            assert_eq!((active_game_pids, product_id, overlay_open), (vec![31337], 1843, false));
+        }
+        e => panic!("expected a snapshot, got {e:?}"),
+    }
+
+    w.write_all(daisy_ipc::to_line(&UiCommand::SetOverlayOpen { open: true }).unwrap().as_bytes()).await.unwrap();
+    assert_eq!(recv::<IpcRsp>(&mut ipc).await, IpcRsp::overlay_state(true));
+    // daisy-app goes away with the overlay open: the game is told it is hidden.
+    drop(lines);
+    drop(w);
+    assert_eq!(recv::<IpcRsp>(&mut ipc).await, IpcRsp::overlay_state(false));
     s.stop.send(true).unwrap();
 }

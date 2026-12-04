@@ -1,4 +1,7 @@
-//! upc-lite.exe — sits at the real `upc.exe` path (via `upcswap install`) and serves Siege's pipes.
+//! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves Siege's pipes and the Daisy
+//! control pipe.
+//!
+//! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{self, File, OpenOptions};
@@ -10,19 +13,20 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
-use upc_lite::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
-use upc_lite::dmx::DmxClient;
-use upc_lite::cli::Cli;
-use upc_lite::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
-use upc_lite::handler::{AppState, AvatarProvider, StubAvatarProvider};
-use upc_lite::lifecycle::{wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
-use upc_lite::pipes::{self, PipeNames};
-use upc_lite::proto::SIEGE_PRODUCT_ID;
+use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
+use daisy_daemon::dmx::DmxClient;
+use daisy_daemon::cli::Cli;
+use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
+use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
+use daisy_daemon::lifecycle::{wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
+use daisy_daemon::pipes::{self, PipeNames};
+use daisy_daemon::proto::SIEGE_PRODUCT_ID;
+use daisy_daemon::{env_var, env_var_os};
 
 const MARKER_LEN: usize = upcswap::LITE_MARKER.len();
 
-/// `upcswap` recognises a upc-lite build by this byte string. A byte-array copy in our own `#[used]`
-/// static survives LTO and stripping in every profile.
+/// `upcswap` recognises a daisy-daemon (formerly upc-lite) build by this byte string. A byte-array copy in our
+/// own `#[used]` static survives LTO and stripping in every profile.
 #[used]
 static LITE_MARKER: [u8; MARKER_LEN] = {
     let mut a = [0u8; MARKER_LEN];
@@ -37,24 +41,24 @@ static LITE_MARKER: [u8; MARKER_LEN] = {
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 fn log_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("UPC_LITE_LOG_DIR") {
+    if let Some(d) = env_var_os("LOG_DIR") {
         return Some(PathBuf::from(d));
     }
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("upc-lite"))
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("daisy"))
 }
 
 fn open_log() -> Option<File> {
     let dir = log_dir()?;
     fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("upc-lite.log");
+    let path = dir.join("daisy-daemon.log");
     if fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
-        let _ = fs::rename(&path, dir.join("upc-lite.old.log"));
+        let _ = fs::rename(&path, dir.join("daisy-daemon.old.log"));
     }
     OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
 fn init_logging() {
-    let level = std::env::var("UPC_LITE_LOG").unwrap_or_else(|_| "info".into());
+    let level = env_var("LOG").unwrap_or_else(|| "info".into());
     // HTTP internals stay quiet even at trace, so request headers (tickets) never reach the log.
     let filter = EnvFilter::try_new(format!("{level},hyper=info,hyper_util=info,reqwest=info,rustls=info,h2=info"))
         .unwrap_or_else(|_| EnvFilter::new("info"));
@@ -63,11 +67,11 @@ fn init_logging() {
     tracing_subscriber::registry().with(filter).with(file_layer).with(stderr_layer).init();
 }
 
-/// Hold a per-session named mutex for the life of the process; `false` if another upc-lite has it.
+/// Hold a per-session named mutex for the life of the process; `false` if another daisy-daemon has it.
 fn claim_single_instance(sid: u32) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name: Vec<u16> = format!("Local\\upc-lite-session-{sid}").encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = format!("Local\\daisy-daemon-session-{sid}").encode_utf16().chain([0]).collect();
     // SAFETY: valid NUL-terminated name, default security; the handle is deliberately never closed.
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if h.is_null() {
@@ -79,14 +83,14 @@ fn claim_single_instance(sid: u32) -> bool {
 }
 
 async fn run(cli: Cli, sid: u32) -> ExitCode {
-    let base = std::env::var("UPC_LITE_UBI_URL").unwrap_or_else(|_| UBISERVICES_URL.into());
+    let base = env_var("UBI_URL").unwrap_or_else(|| UBISERVICES_URL.into());
     let product_id = cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID);
-    let app_id = std::env::var("UPC_LITE_UBI_APP_ID").unwrap_or_else(|_| UBI_APP_ID_CONNECT.into());
+    let app_id = env_var("UBI_APP_ID").unwrap_or_else(|| UBI_APP_ID_CONNECT.into());
     tracing::info!(product_id, %app_id, "UbiServices application id");
     let auth = Arc::new(UbiServicesAuth::new(base, app_id));
-    let avatars: Arc<dyn AvatarProvider> = match std::env::var("UPC_LITE_AVATAR_URL").ok().as_deref() {
+    let avatars: Arc<dyn AvatarProvider> = match env_var("AVATAR_URL").as_deref() {
         Some("off") => {
-            tracing::warn!("avatars disabled (UPC_LITE_AVATAR_URL=off)");
+            tracing::warn!("avatars disabled (DAISY_AVATAR_URL / UPC_LITE_AVATAR_URL = off)");
             Arc::new(StubAvatarProvider)
         }
         Some(url) => Arc::new(CdnAvatarProvider::new(url)),
@@ -94,18 +98,18 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     };
     let mut state = AppState::new(auth, avatars, product_id);
     // Saves go under the launcher's own directory (`InitRsp.17`), like the real upc.exe's.
-    let launcher_dir = std::env::var_os("UPC_LITE_LAUNCHER_DIR")
+    let launcher_dir = env_var_os("LAUNCHER_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from));
     match launcher_dir {
         Some(dir) => state = state.with_launcher_dir(dir),
-        None => tracing::warn!("cannot locate upc-lite's directory; the game gets no savegame directory"),
+        None => tracing::warn!("cannot locate daisy-daemon's directory; the game gets no savegame directory"),
     }
-    match std::env::var("UPC_LITE_DMX_ADDR").ok().as_deref() {
-        Some("off") => tracing::warn!("demux disabled (UPC_LITE_DMX_ADDR=off): the game gets the launcher ticket"),
+    match env_var("DMX_ADDR").as_deref() {
+        Some("off") => tracing::warn!("demux disabled (DAISY_DMX_ADDR / UPC_LITE_DMX_ADDR = off): the game gets the launcher ticket"),
         Some(addr) => match addr.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
             Some((host, port)) => state = state.with_game_tickets(Arc::new(DmxClient::tls(host, port))),
-            None => tracing::error!(%addr, "UPC_LITE_DMX_ADDR must be host:port or off; demux disabled"),
+            None => tracing::error!(%addr, "DAISY_DMX_ADDR / UPC_LITE_DMX_ADDR must be host:port or off; demux disabled"),
         },
         None => state = state.with_game_tickets(Arc::new(DmxClient::production())),
     }
@@ -150,7 +154,7 @@ fn main() -> ExitCode {
         steam_mode = cli.steam_mode,
         game_starter = cli.game_starter,
         bind_stub_pipes = cli.bind_stub_pipes,
-        "upc-lite starting"
+        "daisy-daemon starting"
     );
     if !cli.ignored.is_empty() {
         tracing::info!(ignored = ?cli.ignored, "ignoring unknown launcher arguments");
@@ -164,7 +168,7 @@ fn main() -> ExitCode {
         }
     };
     if !claim_single_instance(sid) {
-        tracing::info!(sid, "upc-lite is already running in this session; exiting");
+        tracing::info!(sid, "daisy-daemon is already running in this session; exiting");
         return ExitCode::SUCCESS;
     }
 

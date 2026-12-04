@@ -5,11 +5,11 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
-use upc_lite::avatars::CdnAvatarProvider;
-use upc_lite::framing::{read_frame, write_frame};
-use upc_lite::handler::{handle_ipc, AppState, AvatarProvider};
-use upc_lite::proto::{AvatarReq, AvatarReqBody, IpcReq, IpcRsp};
+use daisy_daemon::auth::{AccountSession, AuthError, AuthProvider, SteamTickets};
+use daisy_daemon::avatars::CdnAvatarProvider;
+use daisy_daemon::framing::{read_frame, write_frame};
+use daisy_daemon::handler::{handle_ipc, AppState, AvatarProvider};
+use daisy_daemon::proto::{AvatarReq, AvatarReqBody, IpcReq, IpcRsp};
 
 /// Synthetic, not a real profile.
 const PROFILE: &str = "00000000-1111-4222-8333-444444444444";

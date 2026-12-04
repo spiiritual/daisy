@@ -1,0 +1,39 @@
+[package]
+name = "daisy-app"
+version = "0.1.0"
+edition = "2021"
+description = "Daisy app: GPUI in-game overlay (and later the launcher) talking to daisy-daemon over the control pipe"
+
+[lib]
+name = "daisy_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "daisy-app"
+path = "src/main.rs"
+
+[dependencies]
+daisy-ipc = { path = "../daisy-ipc" }
+# Pinned to zed-industries/zed main as of 2026-12-04.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4" }
+# The platform backends now live in separate crates; `gpui_platform::application()` picks the one for this OS
+# (gpui_windows here) and turns on gpui's `windows-manifest` (per-monitor DPI awareness).
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4" }
+raw-window-handle = "0.6"
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }

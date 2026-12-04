@@ -1,13 +1,13 @@
-//! Reversible swap between the real Ubisoft Connect `upc.exe` and upc-lite.
+//! Reversible swap between the real Ubisoft Connect `upc.exe` and daisy-daemon.
 //!
-//! While upc-lite is installed the real launcher is kept, untouched, as `upc.real.exe`.
+//! While daisy-daemon is installed the real launcher is kept, untouched, as `upc.real.exe`.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Every upc-lite build embeds this byte string; it is how a lite `upc.exe` is recognised.
+/// Every daisy-daemon build embeds this byte string; it is how a lite `upc.exe` is recognised.
 pub const LITE_MARKER: &[u8] = b"UPC-LITE-MARKER-v1";
 /// Recognition matches any marker version, so an older upcswap never mistakes a newer lite build for Ubisoft's.
 const MARKER_PREFIX: &[u8] = b"UPC-LITE-MARKER-";
@@ -38,7 +38,7 @@ impl fmt::Display for SwapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SwapError::LauncherRunning => write!(f, "Ubisoft Connect (upc.exe) is running; close it first"),
-            SwapError::NotLiteBinary => write!(f, "that file is not an upc-lite build"),
+            SwapError::NotLiteBinary => write!(f, "that file is not a daisy-daemon build"),
             SwapError::NothingToRestore => write!(f, "the real launcher is already in place"),
             SwapError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 write!(f, "permission denied; run as administrator ({e})")
@@ -75,10 +75,10 @@ fn inspect(dir: &Path) -> io::Result<State> {
         (true, true) => State::Lite,
         (false, false) => State::Real,
         (true, false) => State::Inconsistent(
-            "upc-lite is installed but the real launcher backup (upc.real.exe) is missing".into(),
+            "daisy-daemon is installed but the real launcher backup (upc.real.exe) is missing".into(),
         ),
         (false, true) => State::Inconsistent(
-            "upc.exe is a real launcher but an old upc.real.exe also exists (did Ubisoft update over upc-lite?)".into(),
+            "upc.exe is a real launcher but an old upc.real.exe also exists (did Ubisoft update over daisy-daemon?)".into(),
         ),
     })
 }

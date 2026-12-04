@@ -9,7 +9,7 @@ pub struct Cli {
     pub steam_mode: bool,
     /// `-upc_game_starter`
     pub game_starter: bool,
-    /// `--bind-stub-pipes`: also accept-and-log on the launcher pipes upc-lite doesn't implement.
+    /// `--bind-stub-pipes`: also accept-and-log on the launcher pipes daisy-daemon doesn't implement.
     pub bind_stub_pipes: bool,
     pub ignored: Vec<String>,
 }

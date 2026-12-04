@@ -1,0 +1,21 @@
+# Local build-speed settings for the Daisy workspace (Windows MSVC).
+
+[build]
+# sccache caches compiled third-party crates across `cargo clean`s, worktrees and branches.
+# Install: `winget install --id Mozilla.sccache --exact`  (or `cargo binstall sccache`).
+# Without sccache on PATH every cargo command fails with "could not execute process `sccache`";
+# comment this line out (or set RUSTC_WRAPPER="" in the environment) to build without it.
+#
+# Incremental compilation is deliberately left ON. Cargo only compiles workspace members
+# (daisy-*, upcswap, pipe-fixture) incrementally; sccache skips those, but they are fast to rebuild
+# and incremental keeps the edit-rebuild loop quick. All ~300 dependencies are compiled
+# non-incrementally, so sccache caches every one of them. (Note: `[env] CARGO_INCREMENTAL` would not
+# work for this anyway: `[env]` only reaches processes cargo spawns, not cargo itself.)
+rustc-wrapper = "sccache"
+
+[target.x86_64-pc-windows-msvc]
+# rust-lld ships inside the rustup toolchain (lib/rustlib/x86_64-pc-windows-msvc/bin) and rustc puts that
+# directory on the linker's PATH, so no separate LLVM install is needed. The name selects the lld-link
+# flavor; rustc still supplies the MSVC/Windows SDK library paths, and lld-link links the .res files
+# embed-resource produces (gpui's DPI-awareness manifest) the same way link.exe does.
+linker = "rust-lld.exe"

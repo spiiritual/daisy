@@ -4,9 +4,9 @@ use std::task::{Context, Poll};
 
 use prost::Message;
 use tokio::io::{AsyncRead, ReadBuf};
-use upc_lite::framing::{read_frame, write_frame};
-use upc_lite::proto::*;
-use upc_lite::MAX_FRAME_LEN;
+use daisy_daemon::framing::{read_frame, write_frame};
+use daisy_daemon::proto::*;
+use daisy_daemon::MAX_FRAME_LEN;
 
 /// Hands out at most one byte per read, to exercise reassembly of split frames.
 struct OneByte(Vec<u8>, usize);

@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use upcswap::{install, process_running, restore, status, State};
 
 const DEFAULT_DIR: &str = r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher";
-const USAGE: &str = "usage: upcswap status|install <lite.exe>|restore [--dir <launcher dir>]";
+const USAGE: &str = "usage: upcswap status|install <daisy-daemon.exe>|restore [--dir <launcher dir>]";
 
 /// Running check that refuses (reports "running") when it can't tell, so a swap never proceeds blind.
 fn upc_running() -> bool {
@@ -29,14 +29,14 @@ fn main() -> ExitCode {
         ["status"] => {
             match status(&dir) {
                 State::Real => println!("real Ubisoft Connect is installed"),
-                State::Lite => println!("upc-lite is installed (real launcher kept as upc.real.exe)"),
+                State::Lite => println!("daisy-daemon is installed (real launcher kept as upc.real.exe)"),
                 State::Missing => println!("no upc.exe found in {}", dir.display()),
                 State::Inconsistent(why) => println!("inconsistent: {why}"),
             }
             Ok(())
         }
         ["install", lite] => {
-            install(&dir, &PathBuf::from(lite), upc_running()).map(|_| println!("upc-lite installed"))
+            install(&dir, &PathBuf::from(lite), upc_running()).map(|_| println!("daisy-daemon installed"))
         }
         ["restore"] => restore(&dir, upc_running()).map(|_| println!("real Ubisoft Connect restored")),
         _ => {

@@ -23,18 +23,21 @@ pub fn current_session_id() -> io::Result<u32> {
     Ok(sid)
 }
 
-/// Full `\\.\pipe\…` paths for every pipe upc-lite may serve.
+/// Full `\\.\pipe\…` paths for every pipe daisy-daemon may serve.
 #[derive(Clone, Debug)]
 pub struct PipeNames {
     pub game_start: String,
     pub api_process: String,
     pub ipc: String,
+    /// `uplay_overlay_ipc_pipe_`: Ubisoft's in-game `overlay64.dll` (`mg.protocol.overlay`; see `crate::overlay`).
+    pub overlay: String,
+    /// The Daisy control pipe (`daisy-app` ↔ daemon, newline-delimited JSON; see `daisy_ipc`).
+    pub control: String,
     /// Pipes the real launcher creates that we only accept-and-log on (`--bind-stub-pipes`).
     pub stubs: Vec<String>,
 }
 
 const STUB_PIPES: &[&str] = &[
-    "uplay_overlay_ipc_pipe_",
     "uplay_service_ipc_pipe_",
     "upc_api_process_ipc_pipe_standard",
     "uplay_aux_ipc_pipe_",
@@ -45,7 +48,7 @@ const STUB_PIPES: &[&str] = &[
 
 impl PipeNames {
     pub fn for_session(sid: u32) -> Self {
-        Self::with_prefix(&format!("terminal_{sid}_"))
+        Self { control: daisy_ipc::control_pipe_name(sid), ..Self::with_prefix(&format!("terminal_{sid}_")) }
     }
 
     /// Pipes named `<prefix><name>`; tests use a unique prefix so they never touch the real names.
@@ -55,6 +58,8 @@ impl PipeNames {
             game_start: p("game_start_ipc_pipe_"),
             api_process: p("uplay_api_process_ipc_pipe_"),
             ipc: p("uplay_ipc_pipe_"),
+            overlay: p("uplay_overlay_ipc_pipe_"),
+            control: p("daisy_control"),
             stubs: STUB_PIPES.iter().map(|n| p(n)).collect(),
         }
     }
@@ -65,6 +70,8 @@ enum Kind {
     GameStart,
     ApiProcess,
     Ipc,
+    Overlay,
+    Control,
     Stub,
 }
 
@@ -74,6 +81,8 @@ async fn serve_connection(kind: Kind, path: Arc<str>, pipe: NamedPipeServer, sta
         Kind::GameStart => handler::handle_game_start(pipe, state).await,
         Kind::ApiProcess => handler::handle_api_process(pipe, state).await,
         Kind::Ipc => handler::handle_ipc(pipe, state).await,
+        Kind::Overlay => crate::overlay::handle_overlay(pipe, state).await,
+        Kind::Control => handler::handle_control(pipe, state).await,
         Kind::Stub => handler::handle_stub(path.to_string(), pipe).await,
     };
     match r {
@@ -128,14 +137,36 @@ async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedP
 
 const CREATE_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
-/// Serve the three Ubisoft pipes (plus stubs if asked) until `shutdown` becomes `true`.
-/// Fails at once if any pipe already exists (e.g. the real launcher is running).
+/// Serve the three Ubisoft game pipes (plus stubs if asked), the overlay pipe and the Daisy control pipe until
+/// `shutdown` becomes `true`. Fails at once if any game pipe already exists (e.g. the real launcher is running).
+///
+/// The overlay and control pipes are best effort: the game must never depend on them, so if one can't be created (say
+/// another process holds the name) or its accept loop dies, that is logged and the game pipes carry on without it.
+/// The overlay pipe is created first, before any game pipe can accept: `overlay64.dll` connects once, early, and
+/// never retries.
 pub async fn serve_all(
     names: PipeNames,
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
     bind_stub_pipes: bool,
 ) -> io::Result<()> {
+    // Optional pipes: their loops ending is logged, never fatal.
+    let mut optional = JoinSet::new();
+    for (kind, path, without) in [
+        (Kind::Overlay, names.overlay, "running without the in-game overlay"),
+        (Kind::Control, names.control, "running without daisy-app"),
+    ] {
+        match ServerOptions::new().first_pipe_instance(true).create(&path) {
+            Ok(server) => {
+                tracing::info!(pipe = %path, "listening");
+                let path: Arc<str> = Arc::from(path);
+                let lp = accept_loop(kind, path.clone(), server, state.clone(), Arc::new(create_instance));
+                optional.spawn(async move { (path, lp.await) });
+            }
+            Err(e) => tracing::warn!(pipe = %path, error = %e, "cannot create the pipe; {without}"),
+        }
+    }
+
     let mut pipes = vec![(Kind::GameStart, names.game_start), (Kind::ApiProcess, names.api_process), (Kind::Ipc, names.ipc)];
     if bind_stub_pipes {
         pipes.extend(names.stubs.into_iter().map(|p| (Kind::Stub, p)));
@@ -143,6 +174,7 @@ pub async fn serve_all(
 
     let mut loops = JoinSet::new();
     for (kind, path) in pipes {
+        // On failure the JoinSets are dropped, which aborts every loop already started.
         let server = ServerOptions::new().first_pipe_instance(true).create(&path).map_err(|e| {
             io::Error::new(e.kind(), format!("cannot create {path}: {e} (is another launcher running?)"))
         })?;
@@ -158,15 +190,25 @@ pub async fn serve_all(
             changed = shutdown.changed() => if changed.is_err() { break },
             Some(done) = loops.join_next() => {
                 loops.abort_all();
+                optional.abort_all();
                 return match done {
                     Ok(Err(e)) => Err(e),
                     Ok(Ok(())) => Ok(()),
                     Err(e) => Err(io::Error::other(e)),
                 };
             }
+            Some(done) = optional.join_next() => {
+                let (pipe, error) = match done {
+                    Ok((pipe, Err(e))) => (Some(pipe), e.to_string()),
+                    Ok((pipe, Ok(()))) => (Some(pipe), "stopped".into()),
+                    Err(e) => (None, e.to_string()),
+                };
+                tracing::warn!(?pipe, %error, "optional pipe stopped; the game pipes carry on without it");
+            }
         }
     }
     loops.abort_all();
+    optional.abort_all();
     Ok(())
 }
 
@@ -207,7 +249,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn transient_create_failure_does_not_stop_the_pipe() {
-        let path: Arc<str> = Arc::from(format!(r"\\.\pipe\upclite_unit_{}_api", std::process::id()).as_str());
+        let path: Arc<str> = Arc::from(format!(r"\\.\pipe\daisy_unit_{}_api", std::process::id()).as_str());
         let first = ServerOptions::new().first_pipe_instance(true).create(&*path).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let c2 = calls.clone();

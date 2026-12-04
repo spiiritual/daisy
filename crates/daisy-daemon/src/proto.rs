@@ -1,4 +1,4 @@
-//! Protobuf messages on the three pipes upc-lite serves, as decoded from capture `siege-1`
+//! Protobuf messages on the three pipes daisy-daemon serves, as decoded from capture `siege-1`
 //! (see `docs/protocol.md`). Field names are ours; field numbers and wire types are the capture's.
 //!
 //! Fields the real launcher always writes (including zeros) are `required`, so prost encodes them
@@ -308,6 +308,9 @@ pub struct IpcReq {
     pub init: Option<InitReq>,
     #[prost(message, optional, tag = "8")]
     pub overlay: Option<OverlayReq>,
+    /// `9 {1 {1: req_id, 2: section}}`: the game asks for the overlay (Siege's "Open Overlay" button).
+    #[prost(message, optional, tag = "9")]
+    pub overlay_show: Option<OverlayShowWrap>,
     #[prost(message, optional, tag = "10")]
     pub avatar: Option<AvatarReq>,
     #[prost(message, optional, tag = "20")]
@@ -363,6 +366,26 @@ pub struct OverlayReqBody {
     pub kind: u32,
 }
 
+/// `9 {1 {1: req_id, 2: section}}` (`captures/overlay.jsonl`: `4a080a060880803c1001`).
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayShowWrap {
+    #[prost(message, optional, tag = "1")]
+    pub req: Option<OverlayShowReq>,
+}
+
+/// `IpcReq.9.1`. Section `1` is the overlay's home page (the only value seen).
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayShowReq {
+    #[prost(uint32, tag = "1")]
+    pub req_id: u32,
+    #[prost(uint32, tag = "2")]
+    pub section: u32,
+}
+
+/// The overlay's state in `OverlayStateChangedPush.1`.
+pub const OVERLAY_STATE_SHOWING: u32 = 2;
+pub const OVERLAY_STATE_HIDDEN: u32 = 3;
+
 /// `10 {1 {1: req_id, 2: profile id, 3: size enum}}`
 #[derive(Clone, PartialEq, Message)]
 pub struct AvatarReq {
@@ -386,6 +409,9 @@ pub struct IpcRsp {
     pub init: Option<InitRsp>,
     #[prost(message, optional, tag = "5")]
     pub overlay: Option<OverlayRsp>,
+    /// `6`: overlay show replies (`6.1`) and overlay state pushes (`6.7`).
+    #[prost(message, optional, tag = "6")]
+    pub overlay_v2: Option<OverlayRspMsg>,
     #[prost(message, optional, tag = "7")]
     pub avatar: Option<AvatarRsp>,
     #[prost(message, optional, tag = "14")]
@@ -657,6 +683,32 @@ pub struct OverlayRspBody {
     pub result: u32,
 }
 
+/// `IpcRsp.6`: either the reply to `OverlayShowReq` (`6.1`) or an unprompted state push (`6.7`).
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayRspMsg {
+    #[prost(message, optional, tag = "1")]
+    pub show: Option<OverlayShowRsp>,
+    #[prost(message, optional, tag = "7")]
+    pub state_changed: Option<OverlayStateChangedPush>,
+}
+
+/// `6 {1 {1: req_id, 2: result}}`, result `1` = ok (`32080a060880803c1001`).
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayShowRsp {
+    #[prost(uint32, required, tag = "1")]
+    pub req_id: u32,
+    #[prost(uint32, required, tag = "2")]
+    pub result: u32,
+}
+
+/// `6 {7 {1: state}}`: [`OVERLAY_STATE_SHOWING`] (`32043a020802`) or [`OVERLAY_STATE_HIDDEN`] (`32043a020803`),
+/// sent to every open `uplay_ipc` connection.
+#[derive(Clone, PartialEq, Message)]
+pub struct OverlayStateChangedPush {
+    #[prost(uint32, required, tag = "1")]
+    pub state: u32,
+}
+
 /// `14 {1 {1: req_id, 2: result, 3: [store products]}}`, or the unprompted `14 {2: {}}` push.
 #[derive(Clone, PartialEq, Message)]
 pub struct StoreRsp {
@@ -672,7 +724,7 @@ pub struct StoreList {
     pub req_id: u32,
     #[prost(uint32, required, tag = "2")]
     pub result: u32,
-    /// Catalogue entries; upc-lite always sends none, so their layout is left opaque.
+    /// Catalogue entries; daisy-daemon always sends none, so their layout is left opaque.
     #[prost(bytes = "vec", repeated, tag = "3")]
     pub products: Vec<Vec<u8>>,
 }
@@ -715,6 +767,23 @@ impl IpcRsp {
 
     pub fn overlay(req_id: u32) -> Self {
         Self { overlay: Some(OverlayRsp { body: Some(OverlayRspBody { req_id, result: 1 }) }), ..Default::default() }
+    }
+
+    /// `6 {1 {1: req_id, 2: 1}}`: the overlay request was accepted.
+    pub fn overlay_show(req_id: u32) -> Self {
+        Self {
+            overlay_v2: Some(OverlayRspMsg { show: Some(OverlayShowRsp { req_id, result: 1 }), state_changed: None }),
+            ..Default::default()
+        }
+    }
+
+    /// `6 {7 {1: 2|3}}`: the overlay is now showing (`true`) or hidden (`false`).
+    pub fn overlay_state(open: bool) -> Self {
+        let state = if open { OVERLAY_STATE_SHOWING } else { OVERLAY_STATE_HIDDEN };
+        Self {
+            overlay_v2: Some(OverlayRspMsg { show: None, state_changed: Some(OverlayStateChangedPush { state }) }),
+            ..Default::default()
+        }
     }
 
     /// An empty store catalogue.
@@ -800,5 +869,58 @@ pub fn inspect_unknown_req(raw: &[u8]) -> Option<(u32, Option<u32>)> {
             }
             Some((n, req_id))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    // Byte strings captured on `uplay_ipc_pipe_` (`captures/overlay.jsonl`).
+    const SHOW_REQ: &str = "4a080a060880803c1001";
+    const SHOW_RSP: &str = "32080a060880803c1001";
+    const STATE_SHOWING: &str = "32043a020802";
+    const STATE_HIDDEN: &str = "32043a020803";
+
+    #[test]
+    fn overlay_show_req_matches_capture() {
+        let req = IpcReq::decode(unhex(SHOW_REQ).as_slice()).unwrap();
+        let show = req.overlay_show.as_ref().and_then(|w| w.req.clone()).expect("IpcReq.9.1");
+        assert_eq!((show.req_id, show.section), (983040, 1));
+        assert!(req.init.is_none() && req.overlay.is_none(), "only tag 9 is set");
+        let built = IpcReq {
+            overlay_show: Some(OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983040, section: 1 }) }),
+            ..Default::default()
+        };
+        assert_eq!(built.encode_to_vec(), unhex(SHOW_REQ));
+    }
+
+    #[test]
+    fn overlay_show_rsp_matches_capture() {
+        assert_eq!(IpcRsp::overlay_show(983040).encode_to_vec(), unhex(SHOW_RSP));
+        let rsp = IpcRsp::decode(unhex(SHOW_RSP).as_slice()).unwrap();
+        assert_eq!(rsp, IpcRsp::overlay_show(983040));
+    }
+
+    #[test]
+    fn overlay_state_pushes_match_capture() {
+        assert_eq!(IpcRsp::overlay_state(true).encode_to_vec(), unhex(STATE_SHOWING));
+        assert_eq!(IpcRsp::overlay_state(false).encode_to_vec(), unhex(STATE_HIDDEN));
+        let push = |hex| IpcRsp::decode(unhex(hex).as_slice()).unwrap().overlay_v2.unwrap().state_changed.unwrap().state;
+        assert_eq!(push(STATE_SHOWING), OVERLAY_STATE_SHOWING);
+        assert_eq!(push(STATE_HIDDEN), OVERLAY_STATE_HIDDEN);
+    }
+
+    #[test]
+    fn legacy_overlay_tags_8_and_5_unchanged() {
+        // `8 {3 {1: 786432, 2: 6}}` → `5 {3 {1: 786432, 2: 1}}`, as before tag 9/6 existed.
+        let req = IpcReq { overlay: Some(OverlayReq { body: Some(OverlayReqBody { req_id: 786432, kind: 6 }) }), ..Default::default() };
+        assert_eq!(req.encode_to_vec(), unhex("42081a06088080301006"));
+        assert_eq!(IpcRsp::overlay(786432).encode_to_vec(), unhex("2a081a06088080301001"));
+        assert!(IpcReq::decode(req.encode_to_vec().as_slice()).unwrap().overlay_show.is_none());
     }
 }

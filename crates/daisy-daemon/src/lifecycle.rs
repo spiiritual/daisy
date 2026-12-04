@@ -1,4 +1,4 @@
-//! When upc-lite should quit on its own.
+//! When daisy-daemon should quit on its own.
 
 use std::time::Duration;
 
@@ -19,7 +19,7 @@ pub enum ExitReason {
     NoGameConnected,
 }
 
-/// Resolve when upc-lite should exit; polls `state` every `poll`.
+/// Resolve when daisy-daemon should exit; polls `state` every `poll`.
 pub async fn wait_for_exit(state: &AppState, grace: Duration, startup_timeout: Duration, poll: Duration) -> ExitReason {
     let started = tokio::time::Instant::now();
     loop {

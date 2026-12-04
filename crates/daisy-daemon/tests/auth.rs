@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use upc_lite::auth::{AccountSession, AuthError, AuthProvider, SteamTickets, UbiServicesAuth};
+use daisy_daemon::auth::{AccountSession, AuthError, AuthProvider, SteamTickets, UbiServicesAuth};
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -136,7 +136,7 @@ async fn login_steam_parses_session_and_headers() {
     // Exactly what the real launcher sent (captured with tools/sniffer/sniff_http.py).
     assert_eq!(login.headers["authorization"], "steam t=CAIQSECRETB64+/==");
     assert_eq!(login.headers["ubi-requestedplatformtype"], "uplay");
-    assert_eq!(login.headers["user-agent"], upc_lite::auth::USER_AGENT);
+    assert_eq!(login.headers["user-agent"], daisy_daemon::auth::USER_AGENT);
     assert_eq!(login.headers["cache-control"], "private, no-cache, no-transform");
     assert_eq!(login.headers["pragma"], "no-cache, no-transform");
     assert!(login.headers["content-type"].starts_with("application/json"));
@@ -196,13 +196,13 @@ fn redacts_tokens_in_debug() {
 #[test]
 fn signs_in_as_ubisoft_connect() {
     // The real launcher signs in under its own app id even when starting Siege; Siege's id got 403.
-    assert_eq!(upc_lite::auth::UBI_APP_ID_CONNECT, "f68a4bb5-608a-4ff2-8123-be8ef797e0a6");
-    assert!(upc_lite::auth::USER_AGENT.starts_with("Massgate_"));
+    assert_eq!(daisy_daemon::auth::UBI_APP_ID_CONNECT, "f68a4bb5-608a-4ff2-8123-be8ef797e0a6");
+    assert!(daisy_daemon::auth::USER_AGENT.starts_with("Massgate_"));
 }
 
 #[test]
 fn steam_tickets_from_game_start_block() {
-    use upc_lite::proto::SteamBlock;
+    use daisy_daemon::proto::SteamBlock;
     // `22.2` is sent as base64 of the whole serialized sub-message, not of its `5` bytes.
     let raw_22_2 = vec![0x08, 0x02, 0x10, 0x01, 0x18, 0x00, 0x20, 0x54, 0x2a, 0x02, 0xde, 0xad];
     let block = SteamBlock {
@@ -210,7 +210,7 @@ fn steam_tickets_from_game_start_block() {
         auth_blob: Some(raw_22_2),
         app_id: Some(359550),
         session_ticket_hex: Some("abcd".into()),
-        ticket_b64: Some(upc_lite::proto::SteamTicketB64 { id: Some(1), ticket: Some("B64TICKET".into()) }),
+        ticket_b64: Some(daisy_daemon::proto::SteamTicketB64 { id: Some(1), ticket: Some("B64TICKET".into()) }),
         ..Default::default()
     };
     let t = SteamTickets::from(&block);
