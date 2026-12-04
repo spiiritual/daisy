@@ -1,49 +1,81 @@
-# upc-lite — prototype design (2026-12-03)
+# Daisy — Design
 
-## Intent
-Replace Ubisoft Connect's `upc.exe` with a small, windowless program for **Rainbow Six Siege launched from Steam**.
-Why: the real launcher is slow to start and heavy (~520 MB across `upc.exe` + 8 `UplayWebCore` browser processes).
-Slimming the real launcher has already been tried and doesn't work.
+## Vision
+Eliminate Ubisoft Connect completely. **Steam is the only launcher UI; Daisy is the invisible bridge underneath.**
 
-## Success (prototype)
-Steam → Play → Siege reaches the main menu **online**, with:
-- the replacement using a small fraction of the real launcher's memory and starting noticeably faster.
-- Friends list in-game working (stretch goal for the prototype; required before it's "done").
+- **For Steam-bought Ubisoft games** (e.g. Rainbow Six Siege): click Play in Steam → game launches in under a second with zero Ubisoft Connect installed, zero background bloat, and automatic Steam-linked account switching.
+- **For non-Steam Ubisoft games** (e.g. UNO): browse, install, uninstall, reinstall, and play them directly inside Steam—powered by a headless `daisy-daemon` backend and an optional Millennium Steam plugin that bundles Daisy.
+- **Multi-account first:** store multiple Ubisoft accounts cleanly; switch accounts per game or follow the active Steam account with no logout/2FA dance.
+- **No standalone launcher window:** `daisy-app` (GPUI) is strictly the **in-game overlay** (friends, invites, `Shift+F2`), never a desktop game launcher.
 
-## Goals / non-goals / anti-goals
-- **Goals:** sign in with the Steam account, hand Siege what it asks for over the pipes, friends.
-- **Non-goals (prototype):** overlay, store, cloud saves, achievements sync, installs/updates, UI, other games, standalone (non-Steam) launching.
+## Core Architecture
+
+```text
+[ Steam UI (React / CEF) ]  <── Optional Millennium plugin (Library, Install/Uninstall,
+         │                       Progress, Account switcher — bundles Daisy)
+         ▼
+[ Plugin Backend ]          <── Thin Lua/Python RPC glue inside Millennium
+         │
+         ▼
+[ daisy-daemon (Rust) ]     <── Headless, zero-GPU core (also usable standalone via CLI)
+   ├── Pipe server          (upc_r2_loader64.dll / uplay_r264.dll named pipes & protobufs)
+   ├── Auth & accounts      (Steam ticket auth + direct UbiServices email/2FA + multi-account store)
+   ├── Demux (dmx) client   (ownership tokens, game tickets, friends/presence, invites, downloads)
+   ├── Game manager         (dmx manifest/chunk downloader, delta updater, uninstaller)
+   ├── Steam sync           (shortcuts.vdf + grid/hero/logo artwork)
+   └── Control pipe         (daisy-ipc: \\.\pipe\terminal_<sid>_daisy_control)
+         │
+         ▼
+[ daisy-app (GPUI) ]        <── In-game overlay ONLY (spawned/shown only while playing:
+                                 transparent topmost Win32 window over game HWND,
+                                 Shift+F2, friends list, UNO friend-picker & invite toasts)
+```
+
+When you aren't installing or playing a Ubisoft game, **nothing runs in the background.**
+
+## How the Overlay Works (`daisy-app` + `daisy-ipc`)
+We keep the exact same out-of-process GPUI overlay architecture already proven on Siege (`zeron/invite-friend-interactions-test`):
+- `daisy-app` runs as a separate **GPUI** process rendering a transparent, borderless, topmost Win32 window aligned to the game's HWND (`WS_EX_TOPMOST | WS_EX_TOOLWINDOW`), talking to `daisy-daemon` over `daisy-ipc`.
+- **Zero DLL injection / zero graphics hooks** into game processes.
+- **Fail-safe cursor handoff:** If `daisy-app` crashes or disconnects while open, `daisy-daemon` automatically broadcasts `OverlayStateChangedPush(Hidden)` so the player's cursor is never trapped.
+- **Works identically for Siege and UNO:**
+  - Siege: `Shift+F2` or in-game "Open Overlay" → `OverlayShowReq` → `daisy-app` shows over the game.
+  - UNO (`upc_r2_loader64.dll`): `UPC_OverlayFriendSelectionShow` / `UPC_OverlayFriendInvitationShow` → `daisy-daemon` notifies `daisy-app` over `daisy-ipc` to show the friend picker, then returns the selection to UNO over the named pipe. Incoming `dmx` invites surface as GPUI overlay toasts (Accept / Decline) and send `UPC_Event_MultiplayerInviteAccepted` back to UNO.
+- **Independent of Steam/Millennium:** Because the overlay lives in `daisy-app` rather than inside Steam's CEF overlay, it works the same whether launched via Millennium or standalone CLI, and Steam updates can't break in-game invites.
+
+## Goals / Non-goals / Anti-goals
+- **Goals:**
+  - Headless, low-memory Rust core (`daisy-daemon`) with near-instant game startup.
+  - Zero Ubisoft Connect installation required (registry stub + `upc.exe` shim for Steam games; `dmx` downloader for non-Steam games).
+  - Multi-account support (per-account tokens in Windows Credential Manager, per-`user_id` save/cache isolation).
+  - Native-feeling Steam integration via a Millennium plugin bundling Daisy, plus standalone CLI support.
+  - Fast, out-of-process GPUI in-game overlay (`daisy-app`) for friends, invites, and overlay-driven games like UNO.
+- **Non-goals:**
+  - A standalone desktop launcher window in `daisy-app` (no library grid, store, news feed, or Play button outside Steam).
+  - Reimplementing Ubisoft's store, achievements browser, or Chromium webviews.
 - **Anti-goals (failure even if it "works"):**
-  - Anything loaded into or attached to Siege's processes (anti-cheat: BattlEye, EAC, Sentinel). Approach B was rejected for this reason.
-  - Modifying Siege's game files.
-  - A swap that can't be undone in one step. The real launcher must always be restorable.
-  - Testing on the main account before the swap has proven safe on a throwaway account.
+  - **Anything loaded into or injected into game processes** (no replacing `uplay_r264.dll`/`upc_r2_loader64.dll`, no custom DX/Vulkan overlay hook — anti-cheat safety for BattlEye/EAC/Sentinel).
+  - Modifying game files.
+  - Irreversible system changes (any swap/registry stub must be cleanly restorable).
+  - Testing unverified protocol changes on a main account before proving them safe on a throwaway account.
 
-## Approaches considered
-- **A — replace only `upc.exe` (chosen, as prototype).** Ubisoft's own `UbisoftGameLauncher.exe` and `uplay_r264.dll` stay untouched; ours answers on the same named pipes. Nothing new enters the game process.
-- B — replace `uplay_r264.dll`. Rejected: loads inside Siege, in front of BattlEye.
-- C — also replace `UbisoftGameLauncher.exe`. Rejected: tiny, exits early, no gain for extra work.
+## What Carries Over
+- **From `main`:** `pipes.rs`, `framing.rs`, `proto.rs`, `handler.rs`, `auth.rs`, `dmx.rs`, `avatars.rs`, `lifecycle.rs`, `upcswap`, and `tools/sniffer`.
+- **From `zeron/invite-friend-interactions-test` (`cd675fa`):** The `daisy-daemon` / `daisy-ipc` / `daisy-app` split, the GPUI transparent topmost overlay, `OverlayShowReq` / `OverlayStateChangedPush` handling, and fail-safe cursor handoff. Only the "future main launcher window" scope from that plan is dropped.
 
-## What we know (from recon, `C:\Users\andrew\upc-lite-recon\session.log`)
-- Chain: `RainbowSix.exe` → `UbisoftGameLauncher.exe` (base64 exe path/args) → `upc.exe -upc_uplay_id 1843 -uplay_steam_mode -upc_game_starter`.
-- `upc.exe` creates 10 pipes named `\\.\pipe\terminal_1_<name>`; `game_start_ipc_pipe_` serves `UbisoftGameLauncher`, game processes connect with "API version 2.9.0" (likely `upc_api_process_ipc_pipe_standard` / `uplay_api_process_ipc_pipe_` — to confirm).
-- Messages are protobuf (`mg::protocol::uplaydll` names visible in `uplay_r264.dll`).
-- The game library looks up the pipe server's process and reads its file path, so the replacement must live at the real `upc.exe` path.
-- Sign-in: Steam web-auth ticket → `public-ubiservices.ubi.com` ("Login Type: ticket, platform: Steam"). The real launcher uses its bundled `steam_api64.dll` for the Steam ticket.
-- After start-up, Siege talks to Ubisoft's servers itself.
-
-## Plan of work
-1. **Pipe sniffer.** Record the messages on the pipes during a real launch by hooking pipe reads/writes **in `upc.exe` only** (never Siege). Decode them against the message names from `uplay_r264.dll`. Run it on a throwaway account.
-2. **Swap tool.** One command to switch: rename `upc.exe` ↔ `upc.real.exe` and drop ours in; one command to restore.
-3. **Prototype server.** Create the pipes Siege uses, run the start-up handshake for `UbisoftGameLauncher`, and answer the game's requests.
-4. **Steam sign-in.** Steam ticket via `steam_api64.dll` → UbiServices session → user ID, name and ticket for the game.
-5. **Friends.** Use whatever source step 1 shows the game relies on (UbiServices REST vs. the `dmx` connection).
-
-## Calls made (correct any)
-- **Language: Rust.** Small single exe, low memory, good named-pipe, async and protobuf support.
-- **Project location:** `C:\Users\andrew\upc-lite\`.
-- **The `dmx.upc.ubisoft.com` connection is deferred:** the prototype tries UbiServices-only first. Only if the sniffer shows Siege needs something only `dmx` provides (e.g. an ownership token) do we take that on.
-- **Unanswered requests:** any request Siege sends that we don't handle gets a logged, harmless default reply rather than a crash, so the logs tell us what to implement next.
-
-## Left to the builder
-Exact pipe framing, message field layouts, and which of the 10 pipes are actually needed — all come out of step 1.
+## Milestones
+1. **Merge & Consolidate Core (`daisy-daemon` + `daisy-ipc` + `daisy-app`):**
+   - Bring the `daisy-*` split and GPUI overlay from `zeron/invite-friend-interactions-test` cleanly into `main`.
+   - Finish Siege online + in-game friends + GPUI overlay verification.
+   - Support Zero-Connect mode for Steam games (minimal registry stub + `upc.exe` shim, no Ubisoft Connect install required).
+   - Remove Siege-specific hardcoding (`product_id`, app IDs, launch paths).
+2. **Multi-Account Auth & Non-Steam Launching (UNO):**
+   - Direct Ubisoft login (email/password/2FA + `rememberMe` refresh) with multi-account storage.
+   - Launch installed non-Steam games (`daisy run <product_id> [--account <id>]`) + `shortcuts.vdf` / grid art sync.
+   - Wire UNO's friend-picker & invite flows (`UPC_OverlayFriendSelectionShow` / `MultiplayerInvite*`) through `daisy-ipc` into `daisy-app`.
+3. **Headless Game Manager (`dmx` downloader):**
+   - Query owned Ubisoft library across accounts.
+   - Download, delta-update, verify, and uninstall games via `dmx` manifests/CDN.
+4. **Millennium Steam Plugin:**
+   - Bundle `daisy-daemon` + `daisy-app` inside a Millennium plugin.
+   - Surface uninstalled/installed Ubisoft games inside Steam's UI with Install / Uninstall / Account-picker / Progress controls.
