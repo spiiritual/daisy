@@ -1,0 +1,4 @@
+target/
+captures/
+.superpowers/
+__pycache__/
