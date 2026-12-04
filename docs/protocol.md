@@ -74,6 +74,26 @@ captured bytes exactly for every reply below.
   (which is display name vs. username is a guess), `4` email, `6` two-letter country.
 - Request ids are `n << 16` for the first request of a kind and then count up (`65536, 65537, …`).
 
+## UbiServices Steam sign-in (for upc-lite)
+Sources: the real launcher's own log (`Ubisoft Game Launcher\logs\launcher_log.txt`) and the recon session log. No HTTPS traffic
+was captured (the sniffer only sees pipes), so items marked *unconfirmed* are best guesses until the first live run.
+
+- **Endpoint (confirmed):** `POST https://public-ubiservices.ubi.com/v3/profiles/sessions`. The launcher logs
+  `Login Type: ticket, platform: Steam`; when the Steam account isn't linked this call returns **401** and the launcher logs
+  `AccountsNotLinked` / "Steam account not linked".
+- **`Ubi-AppId` (confirmed):** Ubisoft Connect PC is `f68a4bb5-608a-4ff2-8123-be8ef797e0a6` (it posts metrics to
+  `/v2/applications/<that id>/…`).
+- **`Authorization` (unconfirmed):** upc-lite sends `steam t=<ticket>` with `Ubi-RequestedPlatformType: uplay` and body `{}`,
+  trying `22.9` (hex session ticket), then `22.7.2` (base64), then `22.2.5` (hex) while the answer is 401; any other error
+  stops. The log line `UbiServices Steam login succeeded ticket=…` names the one that worked.
+- **Response fields used:** `ticket` (→ `InitRsp.8`), `profileId`, `userId`, `nameOnPlatform`, `sessionId`, `expiration`,
+  `clientIpCountry`.
+- **Follow-up (unconfirmed):** `GET /v3/users/{userId}` with `Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`
+  for `username`, `email`, `country`. Best effort: if it fails, username falls back to `nameOnPlatform`, email to empty,
+  country to `clientIpCountry`.
+- Other UbiServices calls the real launcher makes (not needed by Siege as far as we know): `/v1/profiles/<id>/global/ubiconnect/playsession/api/sessions`,
+  `/v3/profiles/me/events`, `/v1/profiles/<id>/playerAchievements/registrations/steam`.
+
 ## Where friends come from
 **Not from the launcher.** Siege never asked upc for a friend list; it gets friends from Ubisoft itself using the ticket from InitRsp, and only asks upc for the friends' **avatars** (`10 → 7`).
 
@@ -85,7 +105,7 @@ captured bytes exactly for every reply below.
 - Store catalogue: could be an empty list if Siege accepts it (Steam copies buy through Steam anyway) — **open question**.
 
 ## Open questions (for phase 2)
-1. Exact UbiServices call to turn the Steam ticket(s) from the handshake into a session (which of `22.2`/`22.7`/`22.9` it wants).
+1. Exact UbiServices call to turn the Steam ticket(s) from the handshake into a session — endpoint and app id now confirmed; which of `22.2`/`22.7`/`22.9` and the `Authorization` scheme still to confirm live (see above).
 2. Does Siege accept a minimal owned-products list / no CD keys / empty store?
 3. What request `8.3 {2: 6}` is.
 4. What `InitRsp.9` is.
