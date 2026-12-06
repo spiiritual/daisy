@@ -49,8 +49,11 @@ pub enum Command {
     /// is never taken on the command line).
     Login { cli: bool, email: Option<String> },
     Accounts(AccountsCommand),
-    /// `games`: list the installed Ubisoft games.
-    Games,
+    /// `games [--json]`: list the installed Ubisoft games.
+    Games { json: bool },
+    /// `library [--account <id_or_name>] [--json]`: the games the stored accounts own (playable base games only),
+    /// merged with the installed ones.
+    Library { account: Option<String>, json: bool },
     Run(RunArgs),
     /// `help`, `-h`, `--help`.
     Help,
@@ -58,7 +61,8 @@ pub enum Command {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountsCommand {
-    List,
+    /// `accounts [list] [--json]`
+    List { json: bool },
     Default(String),
     Remove(String),
 }
@@ -95,13 +99,23 @@ As upc.exe (launched by the Ubisoft launcher chain):
 Direct use:
   daisy-daemon login                            sign in on Ubisoft's login page (one-time window) and store the account
   daisy-daemon login --cli [--email <email>]    sign in at the prompt instead (password and 2FA code are asked for)
-  daisy-daemon accounts [list]                  list stored accounts (* = default)
+  daisy-daemon accounts [list] [--json]         list stored accounts (* = default)
   daisy-daemon accounts default <id_or_name>    make an account the default
   daisy-daemon accounts remove <id_or_name>     forget an account and its saved sign-in
-  daisy-daemon games                            list installed Ubisoft games
+  daisy-daemon games [--json]                   list installed Ubisoft games
+  daisy-daemon library [--account <id_or_name>] [--json]
+                                                list the games the stored accounts own (signs in; asks demux),
+                                                merged with the installed ones
   daisy-daemon run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]
                                                 start an installed game signed in with a stored account
 ";
+
+/// Remove every `flag` from `args`; whether there was one.
+fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != flag);
+    args.len() != before
+}
 
 fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, UsageError> {
     args.next().filter(|v| !v.is_empty()).ok_or_else(|| UsageError(format!("{flag} needs a value")))
@@ -132,21 +146,44 @@ impl Command {
                 Ok(Command::Login { cli, email })
             }
             "accounts" => {
+                let mut args: Vec<String> = rest.collect();
+                let json = take_flag(&mut args, "--json");
+                let mut rest = args.into_iter();
                 let cmd = match rest.next().as_deref() {
-                    None | Some("list") => AccountsCommand::List,
+                    None | Some("list") => AccountsCommand::List { json },
                     Some("default") => AccountsCommand::Default(value("accounts default", &mut rest)?),
                     Some("remove") => AccountsCommand::Remove(value("accounts remove", &mut rest)?),
                     Some(other) => return Err(UsageError(format!("accounts: unknown action {other:?}"))),
                 };
+                if json && !matches!(cmd, AccountsCommand::List { .. }) {
+                    return Err(UsageError("--json only applies to `accounts list`".into()));
+                }
                 match rest.next() {
                     Some(extra) => Err(UsageError(format!("accounts: unexpected argument {extra:?}"))),
                     None => Ok(Command::Accounts(cmd)),
                 }
             }
-            "games" => match rest.next() {
-                Some(extra) => Err(UsageError(format!("games: unexpected argument {extra:?}"))),
-                None => Ok(Command::Games),
-            },
+            "games" => {
+                let mut json = false;
+                for a in rest {
+                    match a.as_str() {
+                        "--json" => json = true,
+                        other => return Err(UsageError(format!("games: unexpected argument {other:?}"))),
+                    }
+                }
+                Ok(Command::Games { json })
+            }
+            "library" => {
+                let (mut account, mut json) = (None, false);
+                while let Some(a) = rest.next() {
+                    match a.as_str() {
+                        "--json" => json = true,
+                        "--account" => account = Some(value("--account", &mut rest)?),
+                        other => return Err(UsageError(format!("library: unexpected argument {other:?}"))),
+                    }
+                }
+                Ok(Command::Library { account, json })
+            }
             "run" => {
                 let mut run = RunArgs::default();
                 let mut product = None;
@@ -203,13 +240,25 @@ mod tests {
         );
         assert!(parse(&["login", "--email", "a@b.c"]).is_err(), "the web login asks for the email itself");
         assert!(parse(&["login", "--password", "hunter2"]).is_err());
-        assert_eq!(parse(&["accounts"]).unwrap(), Command::Accounts(AccountsCommand::List));
-        assert_eq!(parse(&["accounts", "list"]).unwrap(), Command::Accounts(AccountsCommand::List));
+        assert_eq!(parse(&["accounts"]).unwrap(), Command::Accounts(AccountsCommand::List { json: false }));
+        assert_eq!(parse(&["accounts", "list"]).unwrap(), Command::Accounts(AccountsCommand::List { json: false }));
+        assert_eq!(parse(&["accounts", "--json"]).unwrap(), Command::Accounts(AccountsCommand::List { json: true }));
+        assert_eq!(parse(&["accounts", "list", "--json"]).unwrap(), Command::Accounts(AccountsCommand::List { json: true }));
+        assert!(parse(&["accounts", "remove", "Bob", "--json"]).is_err());
         assert_eq!(parse(&["accounts", "default", "Bob"]).unwrap(), Command::Accounts(AccountsCommand::Default("Bob".into())));
         assert_eq!(parse(&["accounts", "remove", "p-1"]).unwrap(), Command::Accounts(AccountsCommand::Remove("p-1".into())));
         assert!(parse(&["accounts", "remove"]).is_err());
         assert!(parse(&["accounts", "frobnicate"]).is_err());
-        assert_eq!(parse(&["games"]).unwrap(), Command::Games);
+        assert_eq!(parse(&["games"]).unwrap(), Command::Games { json: false });
+        assert_eq!(parse(&["games", "--json"]).unwrap(), Command::Games { json: true });
+        assert!(parse(&["games", "--xml"]).is_err());
+        assert_eq!(parse(&["library"]).unwrap(), Command::Library { account: None, json: false });
+        assert_eq!(
+            parse(&["library", "--json", "--account", "Bob"]).unwrap(),
+            Command::Library { account: Some("Bob".into()), json: true }
+        );
+        assert!(parse(&["library", "--account"]).is_err());
+        assert!(parse(&["library", "3352"]).is_err());
         assert_eq!(parse(&["--help"]).unwrap(), Command::Help);
     }
 

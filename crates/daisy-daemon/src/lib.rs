@@ -14,6 +14,7 @@ pub mod games;
 pub mod handler;
 #[cfg(windows)]
 pub mod launch_gate;
+pub mod library;
 pub mod lifecycle;
 pub mod overlay;
 pub mod overlay_proto;

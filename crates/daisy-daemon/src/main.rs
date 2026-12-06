@@ -1,6 +1,6 @@
 //! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
-//! control pipe. Run directly, it also signs in Ubisoft accounts and starts installed non-Steam games
-//! (`login`, `accounts`, `games`, `run`; see [`daisy_daemon::cli::USAGE`]).
+//! control pipe. Run directly, it also signs in Ubisoft accounts, lists their games and starts installed non-Steam
+//! games (`login`, `accounts`, `games`, `library`, `run`; see [`daisy_daemon::cli::USAGE`]).
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -19,8 +19,9 @@ use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use daisy_daemon::cli::{AccountsCommand, Cli, Command, RunArgs, USAGE};
 use daisy_daemon::commands;
 use daisy_daemon::console::{ensure_console, StdioPrompter};
-use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider};
+use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider};
 use daisy_daemon::games::{self, WindowsInstallRegistry};
+use daisy_daemon::library;
 use daisy_daemon::{weblogin, webview_login};
 use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
 use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
@@ -373,10 +374,36 @@ fn direct(cmd: Command) -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Command::Games => {
+        Command::Games { json } => {
             ensure_console(false);
             let Some(list) = report(games::discover(&WindowsInstallRegistry)) else { return ExitCode::FAILURE };
-            print!("{}", commands::format_games(&list));
+            if json {
+                println!("{}", commands::ascii_json(&commands::games_json(&list)));
+            } else {
+                print!("{}", commands::format_games(&list));
+            }
+            ExitCode::SUCCESS
+        }
+        Command::Library { account, json } => {
+            ensure_console(false);
+            let store = match account_store() {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let auth = ubiservices(0);
+            let dmx = dmx_from_env();
+            let provider = dmx.as_ref().map(|d| d as &dyn OwnedGamesProvider);
+            let r = rt.block_on(commands::library(&store, auth.as_ref(), provider, &WindowsInstallRegistry, account.as_deref()));
+            let Some(lib) = report(r) else { return ExitCode::FAILURE };
+            if json {
+                println!("{}", commands::ascii_json(&lib));
+            } else {
+                print!("{}", library::format_library(&lib.games));
+                for e in &lib.errors {
+                    eprintln!("warning: {} ({}): {}", e.display_name, e.profile_id, e.error);
+                }
+            }
             ExitCode::SUCCESS
         }
         Command::Accounts(action) => {
@@ -386,9 +413,13 @@ fn direct(cmd: Command) -> ExitCode {
                 Err(code) => return code,
             };
             match action {
-                AccountsCommand::List => {
+                AccountsCommand::List { json } => {
                     let Some(list) = report(store.list()) else { return ExitCode::FAILURE };
-                    print!("{}", commands::format_accounts(&list));
+                    if json {
+                        println!("{}", commands::ascii_json(&commands::accounts_json(&list)));
+                    } else {
+                        print!("{}", commands::format_accounts(&list));
+                    }
                     ExitCode::SUCCESS
                 }
                 AccountsCommand::Default(sel) => ok(report(store.set_default(&sel))
@@ -523,10 +554,11 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Serve(_) => write!(f, "serve"),
             Command::Login { cli: false, .. } => write!(f, "login (web)"),
             Command::Login { cli: true, .. } => write!(f, "login --cli"),
-            Command::Accounts(AccountsCommand::List) => write!(f, "accounts list"),
+            Command::Accounts(AccountsCommand::List { .. }) => write!(f, "accounts list"),
             Command::Accounts(AccountsCommand::Default(_)) => write!(f, "accounts default"),
             Command::Accounts(AccountsCommand::Remove(_)) => write!(f, "accounts remove"),
-            Command::Games => write!(f, "games"),
+            Command::Games { .. } => write!(f, "games"),
+            Command::Library { .. } => write!(f, "library"),
             Command::Run(r) => write!(f, "run {}", r.product_id),
             Command::Help => write!(f, "help"),
         }

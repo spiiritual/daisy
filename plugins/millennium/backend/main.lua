@@ -1,7 +1,8 @@
 -- Daisy Millennium plugin: Lua backend.
 --
--- Talks to daisy-daemon through its command line (`games`, `accounts`, `run`) and keeps a little state of its own
--- (last played, playtime, the PID of a running `run`) in backend/data/state.json.
+-- Talks to daisy-daemon through its command line (`library --json`, `accounts --json`, `run`) and keeps a little
+-- state of its own (last played, playtime, the PID of a running `run`) in backend/data/state.json, plus the last
+-- library in backend/data/library.json.
 --
 -- Every exported function returns a JSON string: Millennium's IPC only carries booleans, strings and numbers.
 -- Frontend calls arrive as one table of named arguments (`Millennium.callServerMethod("daisy", "Launch", {product_id=3352})`).
@@ -149,23 +150,65 @@ local function product_arg(args)
     return id
 end
 
---- Everything the frontend needs to build the library: games (installed + catalog placeholders), accounts, daemon.
+--- `daisy-daemon <args>` parsed as JSON, or nil and why not.
+local function daemon_json(args)
+    local out, e = daemon(args)
+    if not out then return nil, e end
+    local payload = cli.json_payload(out)
+    if not payload then return nil, "no JSON from `" .. args .. "`: " .. out:sub(1, 200) end
+    local okd, data = pcall(json.decode, payload)
+    if not okd then return nil, "bad JSON from `" .. args .. "`: " .. tostring(data) end
+    return data, nil
+end
+
+local library_cache = function() return backend_path("data", "library.json") end
+
+--- The Ubisoft library: `daisy-daemon library --json` (what the stored accounts own + what is installed). It signs
+--- every account in and asks demux, so it takes a second or two per account; the last good answer is cached in
+--- backend/data/library.json and used when the daemon can't answer (offline, say). Without `library` (an older
+--- daisy-daemon), installed games from `games --json`.
+local function fetch_library()
+    local lib, e = daemon_json("library --json")
+    if type(lib) == "table" and type(lib.games) == "table" then
+        for _, f in ipairs(lib.errors or {}) do
+            warn(("library: account %s skipped: %s"):format(tostring(f.display_name), tostring(f.error)))
+        end
+        write_json(library_cache(), { games = lib.games, fetched = os.time() })
+        return lib.games, lib.errors or {}, nil
+    end
+    warn("library --json failed: " .. tostring(e))
+    local cached = read_json(library_cache())
+    if cached and type(cached.games) == "table" then
+        log("using the cached library from " .. tostring(cached.fetched))
+        return cached.games, {}, "cached"
+    end
+    local installed = daemon_json("games --json")
+    return cli.installed_as_library(type(installed) == "table" and installed or {}), {}, "installed only"
+end
+
+--- Everything the frontend needs to build the library: games, accounts, daemon.
 function GetLibrary()
     local exe = daemon_path()
-    local installed, accounts = {}, {}
+    local library, errors, source = {}, {}, nil
+    local accounts = {}
     if exe then
-        installed = cli.parse_games(daemon("games") or "")
-        accounts = cli.parse_accounts(daemon("accounts") or "")
+        library, errors, source = fetch_library()
+        local a = daemon_json("accounts --json")
+        if type(a) == "table" then
+            for _, acct in ipairs(a) do
+                accounts[#accounts + 1] = { display_name = acct.display_name, profile_id = acct.profile_id, default = acct.default and true or false }
+            end
+        end
     end
     local catalog = read_json(backend_path("catalog.json")) or {}
-    local games = cli.merge_library(installed, catalog)
+    local games = cli.library_games(library, catalog)
     for _, g in ipairs(games) do
         local ps = product_state(g.product_id)
         g.running = refresh_running(g.product_id, ps)
         g.last_played = ps.last_played or 0
         g.playtime_minutes = ps.playtime_minutes or 0
     end
-    return ok({ daemon = exe or "", games = games, accounts = accounts })
+    return ok({ daemon = exe or "", games = games, accounts = accounts, errors = errors, source = source or "daemon" })
 end
 
 --- Start `daisy-daemon run <product_id>` detached; returns its PID.

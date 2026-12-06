@@ -5,8 +5,12 @@ shortcuts. They get Steam's list row and icon, its details page (hero, logo, PLA
 state, last-played and play-time stats, search, the All / Installed filters, and its exit-game dialog. PLAY runs
 `daisy-daemon run <product id>`.
 
-Prototype scope: UNO (product `3352`, installed → PLAY) and one owned-but-not-installed placeholder (Assassin's
-Creed Unity, `720` → INSTALL, which shows a "not implemented yet" dialog).
+The games are your real Ubisoft library: `daisy-daemon library --json` signs in every stored account, reads what each
+owns from Ubisoft's demux `ownership_service`, keeps the playable base games (no DLC, packages, test servers) and
+merges them with the installed ones. **A game you already own on Steam is not added**, so it isn't listed twice: on
+the test account, Rainbow Six Siege (Steam `359550`) and a Steam-bought Watch_Dogs 2 (`447040`) stay as their real
+Steam entries, and only UNO (`3352`, not on this Steam account) becomes a Daisy entry. Owned games that aren't
+installed get INSTALL, which shows a "not implemented yet" dialog.
 
 ## Install and test
 
@@ -20,23 +24,28 @@ Then in Steam open **Millennium → Plugins**, enable **Daisy**, and let Steam r
 run `install.ps1 -Enable`, then start Steam. Millennium rewrites `config.json` on exit, so the script refuses to
 edit it while Steam runs. To remove the plugin, run `install.ps1 -Uninstall`.
 
+Sign in first if you haven't: `daisy-daemon login` (then `daisy-daemon library` shows what the plugin will list).
+
 What to check:
-1. **Library → All games**: **UNO** (with icon) and **Assassin's Creed Unity** (greyed, not installed). UNO also
-   appears under the *Installed* filter.
+1. **Library → All games**: your Ubisoft games, each once. UNO (with icon) is listed, and *Installed* shows it too.
+   Games you also own on Steam (Siege, for example) appear only as their Steam entries. `window.__DAISY.deduped`
+   lists what was left out for that reason.
 2. Open UNO: native hero, logo and a green **PLAY**. Click it: `daisy-daemon run 3352` starts detached, the button
    turns into **STOP**, and the list shows *UNO – Running*. When the game exits (or you STOP → Confirm), the page
    returns to PLAY and shows **Last played / Play time**.
 3. On UNO's page, click **Store Page**, **Community Hub**, **Discussions**, **Guides** and **Support**. Each opens
    the real UNO page on Steam (app `470220`), not a dead synthetic id. The Activity section shows UNO's real news.
-4. Open Assassin's Creed Unity and click the blue **INSTALL**. A Steam dialog appears: "Installing … is not
-   implemented yet."
-5. Logs: Millennium's plugin log for `daisy` (backend), and the SharedJSContext console (`[daisy]` lines) at
-   `http://127.0.0.1:8080` when CEF debugging is enabled. `window.__DAISY` holds the live instance
-   (`games`, `refresh()`, `keptAway`).
+4. An owned game that isn't installed shows a blue **INSTALL**; clicking it opens a Steam dialog: "Installing … is
+   not implemented yet."
+5. Logs: Millennium's plugin log for `daisy` (backend; accounts that couldn't be read are logged there), and the
+   SharedJSContext console (`[daisy]` lines) at `http://127.0.0.1:8080` when CEF debugging is enabled.
+   `window.__DAISY` holds the live instance (`games`, `deduped`, `refresh()`, `keptAway`).
 
 Tests: `python -m pip install lupa` then `python plugins/millennium/tests/test_backend.py` (the backend runs under
 LuaJIT with Millennium's modules mocked). Set `DAISY_DAEMON=<path to daisy-daemon.exe>` to also run it against the
-real daemon: `games`, `accounts`, and a detached `run 999999`, which exits immediately without starting anything.
+real daemon: `library --json` and `accounts --json` (this signs the stored accounts in), and a detached
+`run 999999`, which exits immediately without starting anything. The daemon side: `cargo test -p daisy-daemon`
+(`tests/library.rs`).
 
 ## Layout
 
@@ -44,8 +53,9 @@ real daemon: `games`, `accounts`, and a detached `run 999999`, which exits immed
 |---|---|
 | `plugin.json` | Millennium manifest (`backendType: "lua"`; Millennium 3.x dropped Python backends) |
 | `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `Install`, `Uninstall`, `Log`; lifecycle `on_load` → `millennium.ready()` |
-| `backend/daisy_cli.lua` | Pure helpers: parse `games` / `accounts` output, build the detached-spawn / tasklist / taskkill commands, merge with the catalog |
-| `backend/catalog.json` | Prototype metadata per product id (name, `owned`, `steam_app_id`, optional `art`) |
+| `backend/daisy_cli.lua` | Pure helpers: pick the JSON out of `--json` output, map `library` games for the frontend (art, catalog overrides), build the detached-spawn / tasklist / taskkill commands |
+| `backend/catalog.json` | Optional per-game overrides (`name`, `steam_app_id`, `developer`, `art`, `hidden`); empty by default, adds no games |
+| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID), `library.json` (last good library, used offline) |
 | `frontend/index.js` | Frontend module body (all library integration) |
 | `build.mjs` | Wraps the frontend into `.millennium/Dist/index.js` in the installed Millennium's loader format (no npm deps) |
 | `.millennium/Dist/index.js` | Built bundle, committed so the folder is drop-in |
@@ -70,6 +80,26 @@ for a 5 s child. `Launch` uses PowerShell `Start-Process … -PassThru`, which g
 inherit handles. It returns the PID in about 0.3 s. The VM is a GUI-subsystem process, so `io.popen` would also flash
 console windows.
 
+**Where the games come from.** `GetLibrary` runs `daisy-daemon library --json` and `accounts --json` (one line of
+JSON each, non-ASCII escaped). `library` signs each stored account in from its remember-me ticket, opens demux
+`ownership_service` and reads the `InitializeRsp` owned-games list (413 entries on the test account), then keeps a
+product only if its configuration YAML has `root.start_game`, it isn't `is_ulc`/`is_dlc`, its product type
+(`OwnedGame.8`) is a game, the account owns it (`OwnedGame.20`), and its name isn't a test server / beta /
+soundtrack. On the test account that leaves Siege (635), UNO (3352) and a Steam copy of Watch_Dogs 2 (3619). A
+Steam copy (`third_party_platform: Steam`, e.g. Siege's 1843) is folded into its owned Ubisoft edition through
+`override_uplayid`, which is also where Siege's `steam_app_id` comes from. Other Steam ids come from a small table in
+daisy-daemon (`library::STEAM_APP_IDS`) or `catalog.json`. Each game carries `product_id`, `name`, `owned`,
+`installed`, `install_dir`, `exe`, `app_id`, `steam_app_id`, `platform`, `accounts` (owning profile ids),
+`publisher`, `brand` and the Ubisoft CDN images (`icon_image`, `thumb_image`, `logo_image`, `background_image`). An
+account that can't be signed in is reported in `errors` (and Millennium's log) while the others still count. The
+last good answer is cached in `backend/data/library.json` for when daisy-daemon can't reach Ubisoft. `library` takes
+1–2 s per account, and Millennium's `utils.exec` blocks the backend meanwhile; it runs once per frontend start.
+
+**Deduplication.** Before adding a game, the frontend looks its `steam_app_id` up in `appStore.m_mapApps`. If Steam
+has that app and `BIsOwned()` (or `BIsOwnedByAnotherUser()`, family sharing) says so, no Daisy entry is made: the
+person sees their real Steam copy only. The check runs again 20 s after start, in case Steam's library was still
+loading. `window.__DAISY.deduped` lists what was skipped.
+
 **Library entries.** The library is MobX-derived from `appStore.m_mapApps` (appid → `CAppOverview`). The plugin
 creates instances of Steam's own overview class (taken from an existing entry) under synthetic app ids
 `0x7A000000 + product id` (UNO → `2046823704`). That range is far above real app ids and below the 2^31 range that
@@ -91,8 +121,9 @@ JS and never reaches the native client. This is required: once the native client
 from `GetLaunchOptionsForApp` when PLAY is clicked), it sends `removed_appid` for it about 11 times per second until
 Steam restarts. The plugin also guards `m_mapApps.delete`/`set` for its own ids.
 
-**Steam counterpart (`steam_app_id`).** A catalog entry can name the same game's real Steam app id (UNO →
-`470220`, AC Unity → `289650`; the old key `steam_art_appid` is still read). The synthetic id stays the identity
+**Steam counterpart (`steam_app_id`).** The same game's real Steam app id (UNO → `470220`), from `library` or a
+`catalog.json` override (the old key `steam_art_appid` is still read there). Games without one use Ubisoft's own
+images from their configuration (capsule ← `thumb_image`, hero ← `background_image`, logo, icon). The synthetic id stays the identity
 for ownership, launch, install and stats; the Steam id is used only for things Steam shows *about* the game:
 - **Artwork.** Every library image URL goes through one builder, `B7.BuildLibraryAssetURL(appid, file, t)`. For
   synthetic ids, the plugin returns catalog URLs (`art.capsule/hero/logo/header`) or that file from the Steam app.
@@ -139,10 +170,16 @@ Workarounds and limitations:
   to STOP once `daisy-daemon` has started (about 0.3 s).
 - **STOP** kills the `run` process tree (`taskkill /T /F`). A game that the Ubisoft game starter reparents may
   survive.
-- **Install / Uninstall** are stubs: daisy-daemon has no download or uninstall yet.
-- **Data source:** `daisy-daemon games` / `accounts` print human-readable text, which `daisy_cli.lua` parses. A
-  `--json` flag and an owned-games list (ownership service) in daisy-daemon would replace both the parsing and
-  `catalog.json`. Art should then come from the Ubisoft product configuration instead of borrowed Steam art.
+- **Install / Uninstall** are stubs: daisy-daemon has no download or uninstall yet. A Steam copy whose Ubisoft
+  edition isn't owned (`platform: "steam"`) and that this Steam account doesn't own either can't be started through
+  Daisy; it shows INSTALL like any uninstalled game.
+- **Library filter:** the owned-games fields `library` relies on (`OwnedGame.7`/`8`/`13`/`20`) were identified by
+  correlating the capture and one live list with the configurations, not from a schema. A game that appears with
+  `start_game` but a different product type or without field 20 would be missing; `daisy-daemon library` (text) and
+  the trace log (`library: skipped`, with the reason) show why. Steam ids for Ubisoft editions come from a short
+  table; anything else without one gets Ubisoft art and Ubisoft links, and isn't deduplicated.
+- **Ubisoft images** (no Steam counterpart): the configuration's images aren't Steam's sizes (the capsule is a
+  landscape thumbnail), so they are cropped in Steam's layouts.
 - **Fragility:** the integration depends on minified Steam internals (`appStore`, `appDetailsStore`,
   `collectionStore` globals, the URL builder's method names, the details object's keys). These have been stable
   for years but can change with any client update. Big Picture mode uses the same stores but is untested.

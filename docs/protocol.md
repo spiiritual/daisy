@@ -525,8 +525,29 @@ demux stream, so the capture can't say which is which. daisy-daemon reads the ap
 first, and only falls back to field 31 (the community ownership schema's `ubiservices_app_id`). It logs both
 candidates (`demux: game's UbiServices app id`, with `source`, `field30`, `field31`) so a live run can confirm. App and
 space ids are public identifiers, not secrets. The list is decoded on its own, after the `InitializeRsp`, so a field we
-mis-typed can only cost the app id, never the game ticket. Only fields 1, 17, 30 and 31 are declared; every captured
-entry uses the same wire types for them.
+mis-typed can only cost the app id, never the game ticket. Fields 1, 7, 8, 13, 17, 20, 30 and 31 are declared; every
+captured entry uses the same wire types for them (varints for 7/8/13/20).
+
+**What the fields mean (inferred, `library`).** A live list for the same account (413 entries, December 2026) was
+matched against the capture by product id and read alongside each configuration YAML:
+
+| Field | Values | Reading |
+|---|---|---|
+| 8 | `0` on all 7 products with a `start_game` section; `1` on DLC/ULC/add-ons (`is_ulc: yes`); `5`, `8`, `10`, `11` on the rest | product type (0 = game) |
+| 20 | `1` on 58 entries, absent on 355; absent on a shut-down free-to-play game that still has `start_game` | owned |
+| 7 | `3` on the Steam copies (Siege 1843, Watch_Dogs 2 3619, Siege test server 10424), `0` elsewhere | third-party activation (3 = Steam) |
+| 13 | `3` on released games, `1` on the test servers (4865, 10424) | state |
+
+Configurations name a game's Steam copy relationship: `root.third_party_platform.name: Steam`,
+`root.start_game.steam.steam_app_id: 359550` and `root.override_uplayid: 635` (the Ubisoft edition). Names and
+images may be localization keys (`name: l1` → `localizations.default.l1`); image values are file names on
+`https://ubistatic3-a.akamaihd.net/orbit/uplay_launcher_3_0/assets/`.
+
+`daisy-daemon library` (`crates/daisy-daemon/src/library.rs`) opens a fresh demux connection per stored account
+(authenticate, open `ownership_service`, `InitializeReq`; `dmx::fetch_owned_games`), keeps products with
+`start_game`, not `is_ulc`/`is_dlc`, field 8 = 0, field 20 = 1 and a name that isn't a test server / beta /
+soundtrack, folds Steam copies into an owned Ubisoft edition, and merges the result with the registry's installs.
+Unlike the game-ticket exchange, a list that doesn't decode is an error there.
 
 `ProductRsp` (UNO sent three `ProductReq`s after `InitReq`) lists only the running product
 (`ProductEntry::base_game(<product id>)`, 3352 for UNO, never Siege's id); its DLC (`OwnedGame.16`) isn't listed.

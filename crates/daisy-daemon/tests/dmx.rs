@@ -109,7 +109,7 @@ fn initialize_reply(rid: Option<u32>, app_id: Option<&str>) -> Vec<u8> {
                 product_id: Some(product),
                 configuration: Some(config.into_bytes()),
                 uuid30: Some(b"11111111-2222-4333-8444-555555555555".to_vec()),
-                uuid31: None,
+                ..Default::default()
             };
             let games = (5000..5300).map(|p| game(p, format!("root:
   name: l1

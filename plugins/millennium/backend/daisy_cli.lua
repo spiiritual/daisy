@@ -1,64 +1,80 @@
--- Pure helpers for talking to daisy-daemon's command line: output parsing, quoting and command building.
--- No Millennium modules here, so this file runs under any Lua 5.1/LuaJIT (see tests/daisy_cli_test.py).
+-- Pure helpers for talking to daisy-daemon's command line: JSON output handling, quoting, command building and the
+-- library mapping. No Millennium modules here, so this file runs under any Lua 5.1/LuaJIT (see tests/test_backend.py).
 
 local M = {}
-
-local function trim(s)
-    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
--- Drop ANSI colour sequences (a debug daisy-daemon logs to stderr with colours).
-local function strip_ansi(s)
-    return (s:gsub("\27%[[%d;]*m", ""))
-end
 
 local function lines(text)
     local out = {}
     for line in (text .. "\n"):gmatch("(.-)\r?\n") do
-        out[#out + 1] = strip_ansi(line)
+        out[#out + 1] = line
     end
     return out
 end
 
---- Parse `daisy-daemon games`:
----   "  3352  UNO              C:\...\games\UNO"
----   "        exe: C:\...\UNO.exe"            (or "exe: <no executable found; use run --exe>")
---- Returns a list of { product_id, name, install_dir, exe }. Log lines and anything else are skipped.
-function M.parse_games(text)
-    local games, current = {}, nil
+--- The JSON document in a `--json` command's stdout: from the first line that starts with `{` or `[` to the end
+--- (daisy-daemon prints one line; anything before it, such as a stray log line, is skipped). nil if there is none.
+function M.json_payload(text)
     for _, line in ipairs(lines(text or "")) do
-        local id, name, dir = line:match("^%s*(%d+)%s+(.-)%s+(%a:[\\/].*)$")
-        if id then
-            current = { product_id = tonumber(id), name = trim(name), install_dir = trim(dir) }
-            games[#games + 1] = current
-        else
-            local exe = line:match("^%s+exe:%s*(.-)%s*$")
-            if exe and current then
-                if exe ~= "" and exe:sub(1, 1) ~= "<" then current.exe = exe end
-                current = nil
-            end
+        local s = line:match("^%s*([%[{].*)$")
+        if s then
+            local start = (text):find(s, 1, true)
+            return (text:sub(start):gsub("%s+$", ""))
         end
     end
-    return games
+    return nil
 end
 
---- Parse `daisy-daemon accounts`: "* <display name>   <username>   <profile uuid>" (`*` marks the default).
---- Only the display name, profile id and default flag are kept.
-function M.parse_accounts(text)
-    local accounts = {}
-    for _, line in ipairs(lines(text or "")) do
-        local mark, rest = line:match("^([%* ]) (.+)$")
-        if mark then
-            local before, profile = rest:match("^(.-)%s+(%x+%-%x+%-%x+%-%x+%-%x+)%s*$")
-            if profile then
-                -- `before` is "<display name padded to 24> <username>"; the display name is the first column.
-                local display = trim(before:sub(1, 24))
-                if display == "" then display = trim(before) end
-                accounts[#accounts + 1] = { display_name = display, profile_id = profile, default = (mark == "*") }
+local ART_FROM_UBISOFT = { capsule = "thumb_image", hero = "background_image", logo = "logo_image", icon = "icon_image" }
+
+--- The frontend's games from `daisy-daemon library --json` (`library.games`), with `catalog.json` overrides applied.
+---
+--- Each game keeps daisy-daemon's fields (product_id, name, owned, installed, install_dir, exe, app_id, steam_app_id,
+--- platform, accounts, publisher, brand, *_image) and gains `developer` (the publisher) and `art`: Ubisoft's own images,
+--- but only for games without a Steam counterpart (Steam's art for `steam_app_id` fits Steam's layouts better).
+---
+--- `catalog.products["<product id>"]` may override `name`, `steam_app_id`, `developer`, `art` (merged key by key),
+--- or `hidden = true` to leave the game out. The catalog adds no games of its own.
+function M.library_games(library_games, catalog)
+    local products = (catalog and catalog.products) or {}
+    local out = {}
+    for _, g in ipairs(library_games or {}) do
+        local id = tonumber(g.product_id)
+        local o = products[tostring(id)] or {}
+        if id and not o.hidden then
+            local game = {}
+            for k, v in pairs(g) do game[k] = v end
+            game.product_id = id
+            game.installed = g.installed and true or false
+            game.owned = g.owned ~= false
+            if o.name then game.name = o.name end
+            local steam = o.steam_app_id or o.steam_art_appid -- (the old key name)
+            if steam ~= nil then game.steam_app_id = tonumber(steam) end
+            game.developer = o.developer or g.publisher
+            local art = {}
+            if not game.steam_app_id then
+                for key, field in pairs(ART_FROM_UBISOFT) do
+                    if type(g[field]) == "string" and g[field] ~= "" then art[key] = g[field] end
+                end
             end
+            for k, v in pairs(o.art or {}) do art[k] = v end
+            if next(art) then game.art = art end
+            out[#out + 1] = game
         end
     end
-    return accounts
+    return out
+end
+
+--- Installed games (`daisy-daemon games --json`) in the shape of `library --json` games, for an older or failing
+--- `library`: no ownership, no Ubisoft metadata.
+function M.installed_as_library(installed)
+    local out = {}
+    for _, g in ipairs(installed or {}) do
+        out[#out + 1] = {
+            product_id = g.product_id, name = g.name, installed = true, owned = false,
+            install_dir = g.install_dir, exe = g.exe, platform = "ubisoft", accounts = {},
+        }
+    end
+    return out
 end
 
 --- `s` as a PowerShell single-quoted string literal.
@@ -127,48 +143,6 @@ end
 --- Directory part of a Windows path ("" when there is none).
 function M.dirname(path)
     return (tostring(path):match("^(.*)[\\/][^\\/]*$")) or ""
-end
-
---- Merge installed games with the catalog. Installed games come first (sorted by id); catalog entries marked
---- `owned` and not installed follow as install placeholders. Catalog names and art override install-dir names.
-function M.merge_library(installed, catalog)
-    local products = (catalog and catalog.products) or {}
-    local seen, out = {}, {}
-    local function meta(id) return products[tostring(id)] or {} end
-    table.sort(installed, function(a, b) return a.product_id < b.product_id end)
-    for _, g in ipairs(installed) do
-        local m = meta(g.product_id)
-        out[#out + 1] = {
-            product_id = g.product_id,
-            name = m.name or g.name,
-            installed = true,
-            install_dir = g.install_dir,
-            exe = g.exe,
-            art = m.art,
-            steam_app_id = m.steam_app_id or m.steam_art_appid,
-            developer = m.developer,
-        }
-        seen[g.product_id] = true
-    end
-    local ids = {}
-    for k, m in pairs(products) do
-        local id = tonumber(k)
-        if id and m.owned and not seen[id] then ids[#ids + 1] = id end
-    end
-    table.sort(ids)
-    for _, id in ipairs(ids) do
-        local m = meta(id)
-        out[#out + 1] = {
-            product_id = id,
-            name = m.name or ("Ubisoft product " .. id),
-            installed = false,
-            art = m.art,
-            steam_app_id = m.steam_app_id or m.steam_art_appid,
-            developer = m.developer,
-            placeholder = m.placeholder and true or false,
-        }
-    end
-    return out
 end
 
 return M

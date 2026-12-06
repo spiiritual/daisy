@@ -1,17 +1,4 @@
 {
-  "_comment": "Prototype product metadata, keyed by Ubisoft product id. `owned: true` entries that daisy-daemon does not report as installed appear in Steam as uninstalled (Install button). `steam_app_id` is the same game on Steam: its library artwork (capsule, hero, logo, icon), store/community/support links and public page data (news, activity, developer/publisher, description) are used for the Daisy entry; `art` can give explicit URLs instead: {capsule, hero, logo, header, icon}. Replace with Daisy's ownership list + Ubisoft product-config art once daisy-daemon exposes them.",
-  "products": {
-    "3352": {
-      "name": "UNO",
-      "developer": "Ubisoft",
-      "steam_app_id": 470220
-    },
-    "720": {
-      "name": "Assassin's Creed Unity",
-      "developer": "Ubisoft",
-      "steam_app_id": 289650,
-      "owned": true,
-      "placeholder": true
-    }
-  }
+  "_comment": "Optional per-game overrides, keyed by Ubisoft product id. The library itself comes from `daisy-daemon library --json` (what your Ubisoft accounts own + what is installed), which already gives each game its name, images and, where known, `steam_app_id`. An entry here may set `name`, `steam_app_id` (the same game on Steam: its artwork, store/community links and public page data are used), `developer`, `art` ({capsule, hero, logo, header, icon} URLs) or `hidden: true` to leave a game out. Example: {\"3352\": {\"steam_app_id\": 470220}}. It adds no games of its own.",
+  "products": {}
 }

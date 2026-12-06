@@ -2,8 +2,9 @@
 
     python -m pip install lupa
     python plugins/millennium/tests/test_backend.py            # unit tests (no daisy-daemon needed)
-    DAISY_DAEMON=path\\to\\daisy-daemon.exe python ...           # also runs `games`/`accounts` and a detached `run`
-                                                                 # of a product that isn't installed (exits at once)
+    DAISY_DAEMON=path\\to\\daisy-daemon.exe python ...           # also runs `library --json`/`accounts --json` (signs the
+                                                                 # stored accounts in) and a detached `run` of a product
+                                                                 # that isn't installed (exits at once)
 
 Millennium's modules (millennium, utils, fs, json, logger) are mocked; `utils.exec` runs `cmd.exe /c <cmd>` and
 reads stdout to EOF, which is how Millennium's own implementation behaves (so a non-detached spawn would hang here).
@@ -46,17 +47,33 @@ def py_to_lua(lua, v):
     return v
 
 
-GAMES_OUT = (
-    "\x1b[2m2026-12-06T03:44:53.741271Z\x1b[0m \x1b[32m INFO\x1b[0m daisy-daemon command version=\"0.1.0\" command=games\n"
-    "  3352  UNO              C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games\\UNO\r\n"
-    "        exe: C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games\\UNO\\Executables\\Exe\\UNO.exe\r\n"
-    "  1843  Tom Clancy's Rainbow Six Siege D:\\Games\\Siege\n"
-    "        exe: <no executable found; use run --exe>\n"
-)
-ACCOUNTS_OUT = (
-    "* Some Player              someuser                 1946d051-30a5-4323-821f-72c3e3b3e528\n"
-    "  Other                    other_name               00000000-1111-2222-3333-444444444444\n"
-)
+CDN = "https://ubistatic3-a.akamaihd.net/orbit/uplay_launcher_3_0/assets/"
+
+# `daisy-daemon library --json`, as the real daemon printed it for the test account (ids shortened), non-ASCII escaped.
+LIBRARY = {
+    "games": [
+        {"product_id": 635, "name": "Tom Clancy's Rainbow Six\u00ae Siege", "owned": True, "installed": False,
+         "app_id": "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40", "steam_app_id": 359550, "platform": "ubisoft",
+         "accounts": ["p1"], "publisher": "Ubisoft Montreal", "thumb_image": CDN + "a1f13207.png"},
+        {"product_id": 3352, "name": "UNO", "owned": True, "installed": True,
+         "install_dir": "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games\\UNO",
+         "exe": "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher\\games\\UNO\\Executables\\Exe\\uno.exe",
+         "app_id": "9c1dda73-c659-48be-8aa4-86e7f6392540", "steam_app_id": 470220, "platform": "ubisoft",
+         "accounts": ["p1"], "publisher": "Ubisoft", "icon_image": CDN + "5829.ico", "thumb_image": CDN + "7cbe.jpg"},
+        {"product_id": 4000, "name": "No Steam Twin", "owned": True, "installed": False, "platform": "ubisoft",
+         "accounts": ["p1", "p2"], "publisher": "Ubisoft", "thumb_image": CDN + "thumb.jpg",
+         "background_image": CDN + "bg.jpg", "logo_image": CDN + "logo.png", "icon_image": CDN + "icon.ico"},
+    ],
+    "errors": [{"profile_id": "p3", "display_name": "Expired", "error": "the saved sign-in was refused"}],
+}
+LIBRARY_OUT = json.dumps(LIBRARY, ensure_ascii=True) + "\r\n"
+ACCOUNTS_OUT = json.dumps([
+    {"profile_id": "1946d051-30a5-4323-821f-72c3e3b3e528", "user_id": "u1", "username": "someuser", "display_name": "Some Player", "default": True},
+    {"profile_id": "00000000-1111-2222-3333-444444444444", "user_id": "u2", "username": "other", "display_name": "Other", "default": False},
+]) + "\n"
+GAMES_OUT = json.dumps([
+    {"product_id": 3352, "name": "UNO", "install_dir": "C:\\g\\UNO", "exe": "C:\\g\\UNO\\UNO.exe"},
+]) + "\n"
 
 
 class CliHelpers(unittest.TestCase):
@@ -64,27 +81,13 @@ class CliHelpers(unittest.TestCase):
         self.lua = new_lua()
         self.cli = self.lua.eval('require("daisy_cli")')
 
-    def test_parse_games(self):
-        games = lua_to_py(self.cli.parse_games(GAMES_OUT))
-        self.assertEqual(
-            games,
-            [
-                {
-                    "product_id": 3352,
-                    "name": "UNO",
-                    "install_dir": r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\UNO",
-                    "exe": r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\UNO\Executables\Exe\UNO.exe",
-                },
-                {"product_id": 1843, "name": "Tom Clancy's Rainbow Six Siege", "install_dir": r"D:\Games\Siege"},
-            ],
-        )
-        self.assertEqual(lua_to_py(self.cli.parse_games("No installed Ubisoft games found.\n")), {})
-
-    def test_parse_accounts(self):
-        accounts = lua_to_py(self.cli.parse_accounts(ACCOUNTS_OUT))
-        self.assertEqual(accounts[0], {"display_name": "Some Player", "profile_id": "1946d051-30a5-4323-821f-72c3e3b3e528", "default": True})
-        self.assertEqual(accounts[1]["display_name"], "Other")
-        self.assertFalse(accounts[1]["default"])
+    def test_json_payload(self):
+        self.assertEqual(self.cli.json_payload(LIBRARY_OUT), LIBRARY_OUT.strip())
+        # A stray line before the document (a debug build's log, a warning) is skipped.
+        noisy = "2026-12-06T03:44:53Z INFO daisy-daemon command=library\n" + ACCOUNTS_OUT
+        self.assertEqual(json.loads(self.cli.json_payload(noisy))[0]["display_name"], "Some Player")
+        self.assertIsNone(self.cli.json_payload("error: no accounts\n"))
+        self.assertIsNone(self.cli.json_payload(""))
 
     def test_spawn_command_quoting(self):
         exe = r"C:\Program Files (x86)\it's\daisy-daemon.exe"
@@ -102,18 +105,35 @@ class CliHelpers(unittest.TestCase):
         self.assertFalse(self.cli.tasklist_has(out, 4242, "notepad.exe"), "recycled PID")
         self.assertFalse(self.cli.tasklist_has("INFO: No tasks are running which match the specified criteria.", 4242))
 
-    def test_merge_library(self):
-        installed = self.cli.parse_games(GAMES_OUT)
+    def test_library_games(self):
+        games = lua_to_py(self.cli.library_games(py_to_lua(self.lua, LIBRARY["games"]), py_to_lua(self.lua, {"products": {}})))
+        self.assertEqual([(g["product_id"], g["installed"], g["owned"]) for g in games], [(635, False, True), (3352, True, True), (4000, False, True)])
+        uno = games[1]
+        self.assertEqual((uno["steam_app_id"], uno["developer"], uno["app_id"]), (470220, "Ubisoft", "9c1dda73-c659-48be-8aa4-86e7f6392540"))
+        self.assertNotIn("art", uno, "Steam art is used when there is a Steam counterpart")
+        self.assertTrue(uno["exe"].endswith("uno.exe"))
+        # No Steam counterpart: Ubisoft's own images.
+        self.assertEqual(games[2]["art"], {"capsule": CDN + "thumb.jpg", "hero": CDN + "bg.jpg", "logo": CDN + "logo.png", "icon": CDN + "icon.ico"})
+        self.assertEqual(games[2]["accounts"], ["p1", "p2"])
+
+    def test_catalog_overrides(self):
         catalog = py_to_lua(self.lua, {"products": {
-            "3352": {"name": "UNO", "steam_app_id": 470220},
-            "720": {"name": "AC Unity", "owned": True, "placeholder": True, "steam_art_appid": 289650},  # legacy key
-            "999": {"name": "Not owned"},
+            "635": {"hidden": True},
+            "3352": {"name": "UNO™", "art": {"hero": "https://example.com/hero.jpg"}},
+            "4000": {"steam_art_appid": 289650, "developer": "Ubisoft Quebec"},  # the old key name
+            "9999": {"name": "Not in the library", "owned": True},
         }})
-        lib = lua_to_py(self.cli.merge_library(installed, catalog))
-        self.assertEqual([(g["product_id"], g["installed"]) for g in lib], [(1843, True), (3352, True), (720, False)])
-        self.assertEqual(lib[1]["steam_app_id"], 470220)
-        self.assertEqual(lib[2]["steam_app_id"], 289650, "steam_art_appid is still read")
-        self.assertTrue(lib[2]["placeholder"])
+        games = lua_to_py(self.cli.library_games(py_to_lua(self.lua, LIBRARY["games"]), catalog))
+        self.assertEqual([g["product_id"] for g in games], [3352, 4000], "hidden dropped; the catalog adds no games")
+        self.assertEqual((games[0]["name"], games[0]["art"]), ("UNO™", {"hero": "https://example.com/hero.jpg"}))
+        self.assertEqual((games[1]["steam_app_id"], games[1]["developer"]), (289650, "Ubisoft Quebec"))
+        self.assertNotIn("art", games[1], "a Steam counterpart from the catalog switches to Steam art")
+
+    def test_installed_as_library(self):
+        games = lua_to_py(self.cli.installed_as_library(py_to_lua(self.lua, json.loads(GAMES_OUT))))
+        self.assertEqual(games[0]["product_id"], 3352)
+        self.assertTrue(games[0]["installed"])
+        self.assertFalse(games[0]["owned"])
 
 
 class MillenniumMocks:
@@ -186,20 +206,36 @@ class MainLua(unittest.TestCase):
         fake.write_bytes(b"")
         calls = []
 
+        outputs = {"library --json": LIBRARY_OUT, "accounts --json": ACCOUNTS_OUT, "games --json": GAMES_OUT}
+
         def exec_fn(cmd):
             calls.append(cmd)
-            if cmd.endswith(' games"'):
-                return GAMES_OUT
-            if cmd.endswith(' accounts"'):
-                return ACCOUNTS_OUT
-            return ""
+            return next((out for args, out in outputs.items() if cmd.endswith(f' {args}"')), "")
 
-        _, g, _, _ = self.load(exec_fn, {"daemon_path": str(fake)})
+        _, g, mocks, bdir = self.load(exec_fn, {"daemon_path": str(fake)})
         lib = json.loads(g.GetLibrary())
         self.assertTrue(lib["ok"])
-        self.assertEqual([x["product_id"] for x in lib["games"]], [1843, 3352, 720])
-        self.assertEqual(lib["accounts"][0]["display_name"], "Some Player")
-        self.assertTrue(any(c.startswith('""') and c.endswith(' games"') for c in calls), calls)
+        self.assertEqual(lib["source"], "daemon")
+        self.assertEqual([x["product_id"] for x in lib["games"]], [635, 3352, 4000])
+        self.assertEqual(lib["games"][0]["name"], "Tom Clancy's Rainbow Six® Siege", "\\u escapes decoded")
+        self.assertEqual((lib["games"][1]["running"], lib["games"][1]["last_played"]), (False, 0))
+        self.assertEqual(lib["accounts"][0], {"display_name": "Some Player", "profile_id": "1946d051-30a5-4323-821f-72c3e3b3e528", "default": True})
+        self.assertNotIn("username", lib["accounts"][0], "only what the frontend needs")
+        self.assertEqual(lib["errors"][0]["display_name"], "Expired")
+        self.assertTrue(any("Expired" in m for _, m in mocks.logs), mocks.logs)
+        self.assertTrue(any(c.startswith('""') and c.endswith(' library --json"') for c in calls), calls)
+        self.assertTrue((bdir / "data" / "library.json").exists(), "last good library cached")
+
+        # The daemon stops answering `library`: the cached library is used.
+        outputs["library --json"] = "error: cannot locate %LOCALAPPDATA%\n"
+        lib = json.loads(g.GetLibrary())
+        self.assertEqual((lib["source"], [x["product_id"] for x in lib["games"]]), ("cached", [635, 3352, 4000]))
+
+        # No cache either (an older daisy-daemon without `library`): installed games only.
+        (bdir / "data" / "library.json").unlink()
+        lib = json.loads(g.GetLibrary())
+        self.assertEqual(lib["source"], "installed only")
+        self.assertEqual([(x["product_id"], x["installed"], x["owned"]) for x in lib["games"]], [(3352, True, False)])
 
     def test_launch_without_daemon(self):
         lua, g, _, _ = self.load(lambda cmd: "", {"daemon_path": r"C:\nope\daisy-daemon.exe"})
@@ -219,8 +255,11 @@ class MainLua(unittest.TestCase):
     def test_real_daemon_detached_spawn(self):
         lua, g, mocks, _ = self.load(real_exec, {"daemon_path": os.environ["DAISY_DAEMON"]})
         lib = json.loads(g.GetLibrary())
-        print("\n  GetLibrary:", json.dumps({**lib, "accounts": f"<{len(lib['accounts'])} account(s)>"}))
+        shown = {**lib, "accounts": f"<{len(lib['accounts'])} account(s)>",
+                 "games": [{k: v for k, v in x.items() if k in ("product_id", "name", "installed", "owned", "steam_app_id", "platform")} for x in lib["games"]]}
+        print("\n  GetLibrary:", json.dumps(shown))
         self.assertTrue(lib["ok"])
+        self.assertEqual(lib["source"], "daemon")
         # A product that isn't installed: `run` fails fast, so nothing starts, but the spawn path is exercised.
         t0 = time.monotonic()
         r = json.loads(g.Launch(lua.table_from({"product_id": 999999})))

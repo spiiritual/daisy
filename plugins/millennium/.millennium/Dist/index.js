@@ -18,7 +18,10 @@ const MILLENNIUM_IS_CLIENT_MODULE=!0,pluginName="daisy";(window.PLUGIN_LIST||={}
 //     routed here and never reaches the native client (which would otherwise start "removing" the unknown app).
 //   * Artwork: the URL builder every library image goes through (B7.BuildLibraryAssetURL) maps synthetic ids to
 //     catalog art (or to a Steam app's art via `steam_app_id`); icons come from the community icon hash.
-//   * Steam counterpart: with a catalog `steam_app_id`, the page's links (B7.BuildStoreAppURL / BuildSteamURL /
+//   * Library: the backend's GetLibrary is `daisy-daemon library --json`: the games the Ubisoft accounts own plus the
+//     installed ones. A game whose `steam_app_id` Steam already has as owned (Siege, a Steam-bought Watch_Dogs 2) is
+//     not added, so it isn't listed twice.
+//   * Steam counterpart: with a `steam_app_id`, the page's links (B7.BuildStoreAppURL / BuildSteamURL /
 //     ResolveURL / ExecuteSteamURL) and its public data (activity/news, partner events, associations, descriptions)
 //     use the real Steam id; ownership, launch, details and stats stay on the synthetic id. Without one, links fall
 //     back to Ubisoft pages.
@@ -143,6 +146,9 @@ function createDaisy() {
   const unknownCalls = new Set();
   let allowDelete = false;
   let pollTimer = null;
+  let lastLibrary = []; // GetLibrary's games, re-applied when Steam's own library may have changed
+  let recheckTimer = null;
+  const deduped = []; // "<name> (<product id> → Steam <app id>)" for games Steam already has
   let icons = {};
   try {
     icons = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}') || {};
@@ -691,19 +697,50 @@ function createDaisy() {
       console.warn(TAG, 'GetLibrary failed', lib.error);
       return;
     }
-    log('daisy-daemon:', lib.daemon || '(not found)', '| accounts:', asList(lib.accounts).length);
+    log('daisy-daemon:', lib.daemon || '(not found)', '| accounts:', asList(lib.accounts).length, '| source:', lib.source || '?');
+    for (const e of asList(lib.errors)) console.warn(TAG, 'account skipped:', e.display_name, e.error);
+    lastLibrary = asList(lib.games);
+    applyLibrary(lastLibrary);
+    // Steam may still be filling its library when we start: check the duplicates again once it has settled.
+    clearTimeout(recheckTimer);
+    recheckTimer = setTimeout(() => applyLibrary(lastLibrary), 20000);
+  }
+
+  /** Whether Steam's own library has `steamAppId` as a game the user has (owned, or shared with them). */
+  function ownedInSteam(steamAppId) {
+    const o = window.appStore?.m_mapApps?.get(Number(steamAppId));
+    if (!o) return false;
+    try {
+      return !!((typeof o.BIsOwned === 'function' && o.BIsOwned()) || (typeof o.BIsOwnedByAnotherUser === 'function' && o.BIsOwnedByAnotherUser()));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * Show `list` (GetLibrary's games) in Steam's library, minus the games Steam already has: a Ubisoft game whose
+   * `steam_app_id` the user owns in Steam (Siege, a Steam-bought Watch_Dogs 2) would otherwise appear twice.
+   */
+  function applyLibrary(list) {
     const seen = new Set();
-    for (const raw of asList(lib.games)) {
+    const skipped = [];
+    for (const raw of list) {
       const id = Number(raw.product_id);
       if (!(id > 0) || id >= ID_SPAN) continue;
+      if (raw.steam_app_id && ownedInSteam(raw.steam_app_id)) {
+        skipped.push(`${raw.name} (${id} → Steam ${raw.steam_app_id})`);
+        continue;
+      }
       const appid = appIdFor(id);
       seen.add(appid);
       const prev = games.get(appid) || {};
-      upsert({ ...prev, ...raw, product_id: id, name: String(raw.name || `Ubisoft ${id}`), running: !!raw.running, launching: false });
+      upsert({ ...prev, ...raw, product_id: id, name: String(raw.name || `Ubisoft ${id}`), running: !!(prev.running || raw.running), launching: false });
     }
     for (const appid of [...games.keys()]) if (!seen.has(appid)) removeApp(appid);
+    deduped.splice(0, deduped.length, ...skipped);
     if ([...games.values()].some((g) => g.running)) startPolling();
-    log('library:', [...games.values()].map((g) => `${g.name} (${g.product_id}${g.installed ? '' : ', not installed'})`).join(', '));
+    log('library:', [...games.values()].map((g) => `${g.name} (${g.product_id}${g.installed ? '' : ', not installed'})`).join(', ') || '(empty)');
+    if (skipped.length) log('already in Steam, not added:', skipped.join(', '));
   }
 
   async function start() {
@@ -718,13 +755,15 @@ function createDaisy() {
   }
 
   function dispose() {
+    clearTimeout(recheckTimer);
     stopPolling();
     for (const appid of [...games.keys()]) removeApp(appid);
     while (undo.length) undo.pop()();
   }
 
   // `keptAway`: SteamClient calls for synthetic ids that were answered here instead of by the native client.
-  return { start, dispose, refresh, games, appIdFor, productIdFor, poll, keptAway: unknownCalls };
+  // `deduped`: library games left out because Steam already has them (see applyLibrary).
+  return { start, dispose, refresh, games, appIdFor, productIdFor, poll, keptAway: unknownCalls, deduped, ownedInSteam };
 }
 
 exports.default = async function () {

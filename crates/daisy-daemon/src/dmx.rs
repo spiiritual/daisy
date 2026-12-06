@@ -430,6 +430,21 @@ pub struct OwnedGames {
 pub struct OwnedGame {
     #[prost(uint32, optional, tag = "1")]
     pub product_id: Option<u32>,
+    /// `3` for the products a third party activates: Steam copies (Siege's 1843, Watch_Dogs 2's 3619), whose
+    /// configuration names `third_party_platform: Steam`; `0` otherwise. Inferred from the capture and a live list.
+    #[prost(uint32, optional, tag = "7")]
+    pub target_partner: Option<u32>,
+    /// The product type: `0` for every product with a `start_game` section (a game), `1` for DLC / ULC / add-ons,
+    /// `5`, `8`, `10`, `11` for packages and other entitlements. Inferred, like the fields below.
+    #[prost(uint32, optional, tag = "8")]
+    pub product_type: Option<u32>,
+    /// `3` for released products, `1` for test servers; absent on most non-game entries.
+    #[prost(uint32, optional, tag = "13")]
+    pub state: Option<u32>,
+    /// `1` when the account owns the product. Absent on entitlements it doesn't (in the live list: a shut-down
+    /// free-to-play game that still has a `start_game` section).
+    #[prost(uint32, optional, tag = "20")]
+    pub owned: Option<u32>,
     /// The product's configuration, a multi-line YAML document (1963 bytes for UNO).
     #[prost(bytes = "vec", optional, tag = "17")]
     pub configuration: Option<Vec<u8>>,
@@ -445,6 +460,8 @@ impl fmt::Debug for OwnedGame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnedGame")
             .field("product_id", &self.product_id)
+            .field("product_type", &self.product_type)
+            .field("owned", &self.owned)
             .field("configuration_len", &self.configuration.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
@@ -686,6 +703,12 @@ pub trait GameTicketProvider: Send + Sync {
     async fn game_ticket(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError>;
 }
 
+/// Where an account's owned products come from: the demux server in production, a fake in tests.
+#[async_trait]
+pub trait OwnedGamesProvider: Send + Sync {
+    async fn owned_games(&self, session: &AccountSession) -> Result<OwnedGames, DmxError>;
+}
+
 /// `2 {1 {1: conn, 2: <u32-BE framed m>}}`: `m` as service data on demux connection `conn`.
 pub fn service_push<M: Message>(conn: u32, m: &M) -> Upstream {
     let inner = m.encode_to_vec();
@@ -912,6 +935,27 @@ where
     }
 }
 
+/// Run the demux exchange up to `InitializeRsp` on an already-connected (TLS) stream and return the account's owned
+/// products: authenticate (request 0), open `ownership_service` (1), `InitializeReq` (ownership 1), exactly as the
+/// game-ticket exchange starts. Unlike there, a list that doesn't decode is an error: it is the whole answer.
+pub async fn fetch_owned_games<S>(stream: &mut S, session: &AccountSession, progress: &Progress) -> Result<OwnedGames, DmxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut s = Session::new(stream);
+    s.handshake(session, progress).await?;
+    let conn = s.open(1, OWNERSHIP_SERVICE, step::OPEN, progress).await?;
+    let init = s.initialize(conn, 1, progress).await?;
+    if init.result != Some(1) {
+        return Err(DmxError::Protocol(format!("InitializeRsp result = {:?}", init.result)));
+    }
+    let raw = init.owned_games.unwrap_or_default();
+    let games = OwnedGames::decode(raw.as_slice())
+        .map_err(|e| DmxError::Protocol(format!("owned games list ({} bytes) does not decode: {e}", raw.len())))?;
+    tracing::info!(owned = games.games.len(), bytes = raw.len(), "demux: owned games");
+    Ok(games)
+}
+
 /// Run the Denuvo activation on an already-connected (TLS) stream: an ownership token for `product_id`, then the game
 /// token for Denuvo's `request_token` from `denuvo_service`.
 ///
@@ -1033,6 +1077,24 @@ impl DmxClient {
         let run = async {
             let mut stream = self.connect(&progress).await?;
             let r = fetch_denuvo_token(&mut stream, session, product_id, request_token, &progress).await;
+            stream.shutdown().await.ok();
+            r
+        };
+        match tokio::time::timeout(self.timeout, run).await {
+            Ok(r) => r,
+            Err(_) => Err(DmxError::TimedOut(progress.last())),
+        }
+    }
+}
+
+#[async_trait]
+impl OwnedGamesProvider for DmxClient {
+    /// [`fetch_owned_games`] on a fresh connection, within the timeout.
+    async fn owned_games(&self, session: &AccountSession) -> Result<OwnedGames, DmxError> {
+        let progress = Progress::new();
+        let run = async {
+            let mut stream = self.connect(&progress).await?;
+            let r = fetch_owned_games(&mut stream, session, &progress).await;
             stream.shutdown().await.ok();
             r
         };

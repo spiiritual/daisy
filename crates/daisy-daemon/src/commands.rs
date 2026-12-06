@@ -1,6 +1,6 @@
-//! The direct-use subcommands (`login`, `accounts`, `games`, `run`), minus the terminal and process plumbing that
-//! `main.rs` does, so each is tested against fakes: a mocked [`DirectAuth`], an in-memory secret store, a fixed
-//! install list.
+//! The direct-use subcommands (`login`, `accounts`, `games`, `library`, `run`), minus the terminal and process
+//! plumbing that `main.rs` does, so each is tested against fakes: a mocked [`DirectAuth`], an in-memory secret store,
+//! a fixed install list, a fake owned-games provider.
 
 use std::fmt;
 use std::io;
@@ -228,6 +228,104 @@ pub fn format_games(list: &[InstalledGame]) -> String {
         .collect()
 }
 
+/// `value` as one line of JSON with every non-ASCII character escaped (`®` → `®`), so the output survives any
+/// code page a reader decodes stdout with.
+pub fn ascii_json<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for u in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// `games --json`: one object per installed game.
+pub fn games_json(list: &[InstalledGame]) -> serde_json::Value {
+    serde_json::Value::Array(
+        list.iter()
+            .map(|g| {
+                serde_json::json!({
+                    "product_id": g.product_id,
+                    "name": g.name(),
+                    "install_dir": g.install_dir.display().to_string(),
+                    "exe": g.executable.as_ref().map(|p| p.display().to_string()),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `accounts --json`: the stored accounts (no secrets: the remember-me tickets stay in the credential store).
+pub fn accounts_json(accounts: &[StoredAccount]) -> serde_json::Value {
+    serde_json::to_value(accounts).unwrap_or_default()
+}
+
+/// An account whose owned games couldn't be read for `library`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LibraryFailure {
+    pub profile_id: String,
+    pub display_name: String,
+    pub error: String,
+}
+
+/// What `library` found.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LibraryReport {
+    pub games: Vec<crate::library::LibraryGame>,
+    /// Accounts that were skipped (expired sign-in, demux down); their games are missing from `games`.
+    pub errors: Vec<LibraryFailure>,
+}
+
+/// `library`: sign in each stored account (or just `--account`), read what it owns from demux, keep the playable
+/// games ([`crate::library`]) and merge them with the installed ones. An account that fails is reported in `errors`
+/// and the others still count; installed games are always listed. Accounts are read one after another, so a rotated
+/// remember-me ticket is saved before the next sign-in.
+pub async fn library<S: SecretStore>(
+    store: &AccountStore<S>,
+    auth: &dyn DirectAuth,
+    owned_games: Option<&dyn crate::dmx::OwnedGamesProvider>,
+    registry: &dyn InstallRegistry,
+    account: Option<&str>,
+) -> Result<LibraryReport, CommandError> {
+    let installed = games::discover(registry)?;
+    let accounts = match account {
+        Some(sel) => vec![store.resolve(Some(sel))?],
+        None => store.list()?,
+    };
+    let mut owned = Vec::new();
+    let mut errors = Vec::new();
+    for acct in accounts {
+        let fail = |error: String| LibraryFailure { profile_id: acct.profile_id.clone(), display_name: acct.display_name.clone(), error };
+        let Some(provider) = owned_games else {
+            errors.push(fail("demux is disabled (DAISY_DMX_ADDR=off)".into()));
+            continue;
+        };
+        let session = match sign_in(store, auth, &acct).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(account = %acct.profile_id, error = %e, "library: cannot sign in; skipping the account");
+                errors.push(fail(e.to_string()));
+                continue;
+            }
+        };
+        match provider.owned_games(&session).await {
+            Ok(list) => owned.push((acct, list)),
+            Err(e) => {
+                tracing::warn!(account = %acct.profile_id, error = %e, "library: cannot read owned games; skipping the account");
+                errors.push(fail(e.to_string()));
+            }
+        }
+    }
+    Ok(LibraryReport { games: crate::library::build(&owned, &installed), errors })
+}
+
 /// Everything `run` needs once the network part is done.
 #[derive(Debug)]
 pub struct PreparedRun {
@@ -261,6 +359,32 @@ pub fn resolve_run_executable(args: &RunArgs, game: Option<&InstalledGame>) -> R
     Ok(exe)
 }
 
+/// Sign `account` in from its stored remember-me ticket, keeping a rotated ticket. A refused ticket is
+/// [`CommandError::SignInExpired`] (the account needs `login` again).
+pub async fn sign_in<S: SecretStore>(
+    store: &AccountStore<S>,
+    auth: &dyn DirectAuth,
+    account: &StoredAccount,
+) -> Result<AccountSession, CommandError> {
+    let remember_me = store.remember_me(account)?;
+    let login = match auth.refresh_remember_me(&remember_me).await {
+        Ok(l) => l,
+        Err(cause @ AuthError::HttpStatus(400 | 401 | 403, _)) => {
+            return Err(CommandError::SignInExpired { account: account.display_name.clone(), cause })
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(t) = login.remember_me_ticket.as_deref().filter(|t| *t != remember_me) {
+        if let Err(e) = store.update_remember_me(account, t) {
+            tracing::warn!(error = %e, "could not save the rotated remember-me ticket; the old one stays");
+        }
+    }
+    if login.session.profile_id != account.profile_id {
+        tracing::warn!(stored = %account.profile_id, got = %login.session.profile_id, "refresh signed in a different profile than stored");
+    }
+    Ok(login.session)
+}
+
 /// `run`, up to the point of starting anything: find the game, refresh the chosen account's session from its
 /// remember-me ticket (keeping a rotated ticket), and fetch the game's demux ticket if a provider is given.
 pub async fn prepare_run<S: SecretStore>(
@@ -274,24 +398,7 @@ pub async fn prepare_run<S: SecretStore>(
     let game = games::find(registry, args.product_id)?;
     let executable = resolve_run_executable(args, game.as_ref())?;
     let account = store.resolve(args.account.as_deref())?;
-    let remember_me = store.remember_me(&account)?;
-
-    let login = match auth.refresh_remember_me(&remember_me).await {
-        Ok(l) => l,
-        Err(cause @ AuthError::HttpStatus(400 | 401 | 403, _)) => {
-            return Err(CommandError::SignInExpired { account: account.display_name.clone(), cause })
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if let Some(t) = login.remember_me_ticket.as_deref().filter(|t| *t != remember_me) {
-        if let Err(e) = store.update_remember_me(&account, t) {
-            tracing::warn!(error = %e, "could not save the rotated remember-me ticket; the old one stays");
-        }
-    }
-    let mut session = login.session;
-    if session.profile_id != account.profile_id {
-        tracing::warn!(stored = %account.profile_id, got = %session.profile_id, "refresh signed in a different profile than stored");
-    }
+    let mut session = sign_in(store, auth, &account).await?;
 
     if let Some(p) = game_tickets {
         // No Steam proof on a direct launch: demux skips that step.
