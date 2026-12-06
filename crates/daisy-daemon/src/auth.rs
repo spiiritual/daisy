@@ -1,4 +1,5 @@
-//! UbiServices sign-in from the Steam ticket `UbisoftGameLauncher.exe` hands over in `game_start`.
+//! UbiServices sign-in: from the Steam ticket `UbisoftGameLauncher.exe` hands over in `game_start`
+//! ([`AuthProvider`]), or directly with a Ubisoft account for non-Steam games ([`DirectAuth`]).
 //!
 //! Captured from the real `upc.exe` with `tools/sniffer/sniff_http.py` (see `docs/protocol.md`):
 //! `POST /v3/profiles/sessions` on `public-ubiservices.ubi.com` under Ubisoft Connect's own application id
@@ -83,6 +84,8 @@ pub struct AccountSession {
     pub expiration: Option<String>,
     /// The game's own ticket from demux (`InitRsp.8`), once fetched; `ticket` is the launcher's.
     pub game_ticket: Option<String>,
+    /// The game's UbiServices app id from demux's owned-games list (`InitRsp.22`), once fetched.
+    pub game_app_id: Option<String>,
 }
 
 impl fmt::Debug for AccountSession {
@@ -98,6 +101,7 @@ impl fmt::Debug for AccountSession {
             .field("session_id", &redact(&self.session_id))
             .field("expiration", &self.expiration)
             .field("game_ticket", &self.game_ticket.as_deref().map(redact))
+            .field("game_app_id", &self.game_app_id)
             .finish()
     }
 }
@@ -135,6 +139,74 @@ pub trait AuthProvider: Send + Sync {
     async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError>;
 }
 
+/// Direct Ubisoft account sign-in (email/password, 2FA, remember-me refresh), for games not launched through Steam.
+///
+/// Same endpoint as the Steam sign-in (`POST /v3/profiles/sessions`, body `{"rememberMe":true}`), different
+/// `Authorization` scheme:
+///
+/// - password: `Basic base64(<email>:<password>)`;
+/// - 2FA answer: `ubi_2fa_v1 t=<twoFactorAuthenticationTicket>` plus `Ubi-2FaCode: <code>`;
+/// - refresh: `rm_v1 t=<rememberMeTicket>`;
+/// - a ticket from Ubisoft's web login: `ubi_v1 t=<ticket>` (the only one of these captured from the real launcher).
+///
+/// A password sign-in on an account with 2FA answers 200 with no `ticket` and a `twoFactorAuthenticationTicket`
+/// instead ([`LoginStep::TwoFactorRequired`]). Only `ubi_v1` is captured from the real launcher (`upc.exe` after
+/// `UplayWebCore`'s web login form); the others are the schemes UbiServices clients use in the wild.
+#[async_trait]
+pub trait DirectAuth: Send + Sync {
+    async fn login_password(&self, email: &str, password: &str) -> Result<LoginStep, AuthError>;
+    async fn submit_two_factor(&self, challenge: &TwoFactorChallenge, code: &str) -> Result<DirectLogin, AuthError>;
+    async fn refresh_remember_me(&self, remember_me_ticket: &str) -> Result<DirectLogin, AuthError>;
+    /// Turn a UbiServices ticket signed in elsewhere (Ubisoft's web login page) into a session under our application
+    /// id: `Authorization: ubi_v1 t=<ticket>`, body `{"rememberMe":<remember_me>}`. This is exactly what the real
+    /// `upc.exe` sends after `UplayWebCore`'s login form (captured, see `docs/protocol.md`; it sends `false`).
+    async fn exchange_ubi_ticket(&self, ticket: &str, remember_me: bool) -> Result<DirectLogin, AuthError>;
+}
+
+/// A finished direct sign-in: the session plus the long-lived ticket that refreshes it without the password.
+#[derive(Clone)]
+pub struct DirectLogin {
+    pub session: AccountSession,
+    /// `rememberMeTicket`; `None` if UbiServices didn't send one (the account then can't be refreshed later).
+    pub remember_me_ticket: Option<String>,
+}
+
+impl fmt::Debug for DirectLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirectLogin")
+            .field("session", &self.session)
+            .field("remember_me_ticket", &self.remember_me_ticket.as_deref().map(redact))
+            .finish()
+    }
+}
+
+/// Opaque proof that the password was right; answer it with the user's 2FA code.
+#[derive(Clone)]
+pub struct TwoFactorChallenge {
+    ticket: String,
+}
+
+impl TwoFactorChallenge {
+    /// For fakes in tests: a challenge carrying `ticket`.
+    pub fn new(ticket: impl Into<String>) -> Self {
+        Self { ticket: ticket.into() }
+    }
+}
+
+impl fmt::Debug for TwoFactorChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoFactorChallenge").field("ticket", &redact(&self.ticket)).finish()
+    }
+}
+
+#[derive(Debug)]
+// Returned once per sign-in and matched at once: boxing the session would buy nothing.
+#[allow(clippy::large_enum_variant)]
+pub enum LoginStep {
+    Done(DirectLogin),
+    TwoFactorRequired(TwoFactorChallenge),
+}
+
 pub struct UbiServicesAuth {
     client: reqwest::Client,
     base_url: String,
@@ -151,6 +223,30 @@ struct SessionResponse {
     name_on_platform: String,
     #[serde(default)]
     session_id: String,
+    #[serde(default)]
+    expiration: Option<String>,
+    #[serde(default)]
+    client_ip_country: Option<String>,
+}
+
+/// A direct sign-in answer: either a session or a 2FA challenge, so every field is optional.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectSessionResponse {
+    #[serde(default)]
+    ticket: Option<String>,
+    #[serde(default)]
+    two_factor_authentication_ticket: Option<String>,
+    #[serde(default)]
+    remember_me_ticket: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
+    #[serde(default)]
+    name_on_platform: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     expiration: Option<String>,
     #[serde(default)]
@@ -196,7 +292,15 @@ impl UbiServicesAuth {
     }
 
     async fn create_session(&self, ticket: &str) -> Result<SessionResponse, AuthError> {
-        let rsp = self
+        let body = self.post_session(format!("steam t={ticket}"), None, true).await?;
+        serde_json::from_str(&body).map_err(|e| AuthError::Http(format!("bad session response: {e}")))
+    }
+
+    /// `POST /v3/profiles/sessions` with the launcher's headers, the given `Authorization`, (for a 2FA answer)
+    /// `Ubi-2FaCode`, and body `{"rememberMe":<remember_me>}`; the raw success body. Neither header value ever
+    /// reaches an error or a log.
+    async fn post_session(&self, authorization: String, two_factor_code: Option<&str>, remember_me: bool) -> Result<String, AuthError> {
+        let mut req = self
             .client
             .post(format!("{}/v3/profiles/sessions", self.base_url))
             .header("User-Agent", USER_AGENT)
@@ -205,16 +309,18 @@ impl UbiServicesAuth {
             .header("Content-Type", "application/json")
             .header("Cache-Control", "private, no-cache, no-transform")
             .header("Pragma", "no-cache, no-transform")
-            .header("Authorization", format!("steam t={ticket}"))
-            .body(r#"{"rememberMe":true}"#)
-            .send()
-            .await?;
+            .header("Authorization", authorization);
+        if let Some(code) = two_factor_code {
+            req = req.header("Ubi-2FaCode", code);
+        }
+        let body = if remember_me { r#"{"rememberMe":true}"# } else { r#"{"rememberMe":false}"# };
+        let rsp = req.body(body).send().await?;
         let status = rsp.status();
         let body = rsp.text().await?;
         if !status.is_success() {
             return Err(AuthError::HttpStatus(status.as_u16(), short_message(&body)));
         }
-        serde_json::from_str(&body).map_err(|e| AuthError::Http(format!("bad session response: {e}")))
+        Ok(body)
     }
 
     /// Email, username and country; best effort — login still succeeds without them.
@@ -234,15 +340,9 @@ impl UbiServicesAuth {
         }
         Ok(rsp.json().await?)
     }
-}
 
-#[async_trait]
-impl AuthProvider for UbiServicesAuth {
-    async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
-        let ticket = steam.ticket.as_deref().ok_or(AuthError::MissingTicket)?;
-        let s = self.create_session(ticket).await?;
-        tracing::info!("UbiServices Steam login succeeded");
-
+    /// The [`AccountSession`] for a created session, with the user details filled in when they can be fetched.
+    async fn account_session(&self, s: SessionResponse) -> AccountSession {
         let user = match self.user_details(&s).await {
             Ok(u) => u,
             Err(e) => {
@@ -252,7 +352,7 @@ impl AuthProvider for UbiServicesAuth {
         };
         let display_name =
             if s.name_on_platform.is_empty() { user.name_on_platform.clone().unwrap_or_default() } else { s.name_on_platform.clone() };
-        Ok(AccountSession {
+        AccountSession {
             username: user.username.filter(|u| !u.is_empty()).unwrap_or_else(|| display_name.clone()),
             email: user.email.unwrap_or_default(),
             country: user.country.filter(|c| !c.is_empty()).or(s.client_ip_country).unwrap_or_default(),
@@ -263,6 +363,102 @@ impl AuthProvider for UbiServicesAuth {
             session_id: s.session_id,
             expiration: s.expiration,
             game_ticket: None,
-        })
+            game_app_id: None,
+        }
+    }
+
+    /// Post a direct (non-Steam) session request and turn the answer into the next [`LoginStep`].
+    async fn direct_session(&self, authorization: String, two_factor_code: Option<&str>) -> Result<LoginStep, AuthError> {
+        self.direct_session_with(authorization, two_factor_code, true).await
+    }
+
+    async fn direct_session_with(
+        &self,
+        authorization: String,
+        two_factor_code: Option<&str>,
+        remember_me: bool,
+    ) -> Result<LoginStep, AuthError> {
+        let body = self.post_session(authorization, two_factor_code, remember_me).await?;
+        let r: DirectSessionResponse =
+            serde_json::from_str(&body).map_err(|e| AuthError::Http(format!("bad session response: {e}")))?;
+        let remember_me_ticket = r.remember_me_ticket.filter(|t| !t.is_empty());
+        match r.ticket.filter(|t| !t.is_empty()) {
+            Some(ticket) => {
+                let (Some(profile_id), Some(user_id)) =
+                    (r.profile_id.filter(|p| !p.is_empty()), r.user_id.filter(|u| !u.is_empty()))
+                else {
+                    return Err(AuthError::Http("bad session response: no profileId/userId".into()));
+                };
+                let s = SessionResponse {
+                    ticket,
+                    profile_id,
+                    user_id,
+                    name_on_platform: r.name_on_platform.unwrap_or_default(),
+                    session_id: r.session_id.unwrap_or_default(),
+                    expiration: r.expiration,
+                    client_ip_country: r.client_ip_country,
+                };
+                Ok(LoginStep::Done(DirectLogin { session: self.account_session(s).await, remember_me_ticket }))
+            }
+            None => match r.two_factor_authentication_ticket.filter(|t| !t.is_empty()) {
+                Some(t) => Ok(LoginStep::TwoFactorRequired(TwoFactorChallenge { ticket: t })),
+                None => Err(AuthError::Http("bad session response: neither a ticket nor a 2FA challenge".into())),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl AuthProvider for UbiServicesAuth {
+    async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
+        let ticket = steam.ticket.as_deref().ok_or(AuthError::MissingTicket)?;
+        let s = self.create_session(ticket).await?;
+        tracing::info!("UbiServices Steam login succeeded");
+        Ok(self.account_session(s).await)
+    }
+}
+
+#[async_trait]
+impl DirectAuth for UbiServicesAuth {
+    async fn login_password(&self, email: &str, password: &str) -> Result<LoginStep, AuthError> {
+        let basic = base64::engine::general_purpose::STANDARD.encode(format!("{email}:{password}"));
+        let step = self.direct_session(format!("Basic {basic}"), None).await?;
+        match &step {
+            LoginStep::Done(_) => tracing::info!("UbiServices password login succeeded"),
+            LoginStep::TwoFactorRequired(_) => tracing::info!("UbiServices password login needs a 2FA code"),
+        }
+        Ok(step)
+    }
+
+    async fn submit_two_factor(&self, challenge: &TwoFactorChallenge, code: &str) -> Result<DirectLogin, AuthError> {
+        let code = code.trim();
+        match self.direct_session(format!("ubi_2fa_v1 t={}", challenge.ticket), Some(code)).await? {
+            LoginStep::Done(login) => {
+                tracing::info!("UbiServices 2FA login succeeded");
+                Ok(login)
+            }
+            LoginStep::TwoFactorRequired(_) => Err(AuthError::Http("2FA code not accepted: asked for another one".into())),
+        }
+    }
+
+    async fn refresh_remember_me(&self, remember_me_ticket: &str) -> Result<DirectLogin, AuthError> {
+        match self.direct_session(format!("rm_v1 t={remember_me_ticket}"), None).await? {
+            LoginStep::Done(login) => {
+                tracing::info!("UbiServices session refreshed from the remember-me ticket");
+                Ok(login)
+            }
+            // Ubisoft wants a fresh interactive sign-in; there's nothing to answer the challenge with here.
+            LoginStep::TwoFactorRequired(_) => Err(AuthError::Http("remember-me refresh asked for 2FA; sign in again".into())),
+        }
+    }
+
+    async fn exchange_ubi_ticket(&self, ticket: &str, remember_me: bool) -> Result<DirectLogin, AuthError> {
+        match self.direct_session_with(format!("ubi_v1 t={ticket}"), None, remember_me).await? {
+            LoginStep::Done(login) => {
+                tracing::info!(remember_me, got_remember_me_ticket = login.remember_me_ticket.is_some(), "UbiServices ticket exchange succeeded");
+                Ok(login)
+            }
+            LoginStep::TwoFactorRequired(_) => Err(AuthError::Http("ticket exchange asked for 2FA; sign in again".into())),
+        }
     }
 }

@@ -19,6 +19,34 @@ pub enum ExitReason {
     NoGameConnected,
 }
 
+/// `run`'s rule once the process it started has exited. A game's own exe often just hands off to the launcher chain
+/// (`UNO.exe` → `UbisoftGameLauncher.exe` → `game_start` → the real game), so:
+///
+/// - until a `game_start` request arrives, it's treated as a self-relaunch: exit if no game connects, or the game
+///   leaves, within `quick`;
+/// - once one has (`AppState::game_start_seen`), the game is starting the launcher way: wait as long as launcher mode
+///   does (`handoff_grace` / `handoff_startup`, normally [`DEFAULT_GRACE`] / [`DEFAULT_STARTUP_TIMEOUT`]).
+pub async fn wait_after_child_exit(
+    state: &AppState,
+    quick: Duration,
+    handoff_grace: Duration,
+    handoff_startup: Duration,
+    poll: Duration,
+) -> ExitReason {
+    let started = tokio::time::Instant::now();
+    loop {
+        let (grace, startup) = if state.game_start_seen() { (handoff_grace, handoff_startup) } else { (quick, quick) };
+        if let Some(since) = state.game_idle_since() {
+            if since.elapsed() >= grace {
+                return ExitReason::GameExited;
+            }
+        } else if !state.game_served() && started.elapsed() >= startup {
+            return ExitReason::NoGameConnected;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 /// Resolve when daisy-daemon should exit; polls `state` every `poll`.
 pub async fn wait_for_exit(state: &AppState, grace: Duration, startup_timeout: Duration, poll: Duration) -> ExitReason {
     let started = tokio::time::Instant::now();

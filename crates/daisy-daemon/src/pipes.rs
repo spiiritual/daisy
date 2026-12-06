@@ -31,6 +31,9 @@ pub struct PipeNames {
     pub ipc: String,
     /// `uplay_overlay_ipc_pipe_`: Ubisoft's in-game `overlay64.dll` (`mg.protocol.overlay`; see `crate::overlay`).
     pub overlay: String,
+    /// `uplay_aux_ipc_pipe_`: Ubisoft's `uplay_aux_r1(64).dll` in Denuvo games (`mg.protocol.uplayauxdll`; see
+    /// `crate::uplay_aux`). UNO connects at start-up and blocks until it is answered.
+    pub aux: String,
     /// The Daisy control pipe (`daisy-app` ↔ daemon, newline-delimited JSON; see `daisy_ipc`).
     pub control: String,
     /// Pipes the real launcher creates that we only accept-and-log on (`--bind-stub-pipes`).
@@ -40,7 +43,6 @@ pub struct PipeNames {
 const STUB_PIPES: &[&str] = &[
     "uplay_service_ipc_pipe_",
     "upc_api_process_ipc_pipe_standard",
-    "uplay_aux_ipc_pipe_",
     "orbit_ipc_pipe_",
     "uplay_protocol_ipc_pipe_",
     "uplay_crash_reporter_ipc_pipe_",
@@ -59,6 +61,7 @@ impl PipeNames {
             api_process: p("uplay_api_process_ipc_pipe_"),
             ipc: p("uplay_ipc_pipe_"),
             overlay: p("uplay_overlay_ipc_pipe_"),
+            aux: p("uplay_aux_ipc_pipe_"),
             control: p("daisy_control"),
             stubs: STUB_PIPES.iter().map(|n| p(n)).collect(),
         }
@@ -71,6 +74,7 @@ enum Kind {
     ApiProcess,
     Ipc,
     Overlay,
+    Aux,
     Control,
     Stub,
 }
@@ -82,6 +86,7 @@ async fn serve_connection(kind: Kind, path: Arc<str>, pipe: NamedPipeServer, sta
         Kind::ApiProcess => handler::handle_api_process(pipe, state).await,
         Kind::Ipc => handler::handle_ipc(pipe, state).await,
         Kind::Overlay => crate::overlay::handle_overlay(pipe, state).await,
+        Kind::Aux => crate::uplay_aux::handle_uplay_aux(pipe, state).await,
         Kind::Control => handler::handle_control(pipe, state).await,
         Kind::Stub => handler::handle_stub(path.to_string(), pipe).await,
     };
@@ -137,7 +142,7 @@ async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedP
 
 const CREATE_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
-/// Serve the three Ubisoft game pipes (plus stubs if asked), the overlay pipe and the Daisy control pipe until
+/// Serve the four Ubisoft game pipes (plus stubs if asked), the overlay pipe and the Daisy control pipe until
 /// `shutdown` becomes `true`. Fails at once if any game pipe already exists (e.g. the real launcher is running).
 ///
 /// The overlay and control pipes are best effort: the game must never depend on them, so if one can't be created (say
@@ -167,7 +172,12 @@ pub async fn serve_all(
         }
     }
 
-    let mut pipes = vec![(Kind::GameStart, names.game_start), (Kind::ApiProcess, names.api_process), (Kind::Ipc, names.ipc)];
+    let mut pipes = vec![
+        (Kind::GameStart, names.game_start),
+        (Kind::ApiProcess, names.api_process),
+        (Kind::Ipc, names.ipc),
+        (Kind::Aux, names.aux),
+    ];
     if bind_stub_pipes {
         pipes.extend(names.stubs.into_iter().map(|p| (Kind::Stub, p)));
     }

@@ -17,6 +17,7 @@ use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::overlay::OverlayRegistry;
 use crate::proto::*;
+use crate::uplay_aux::{AuxState, DenuvoProvider};
 
 /// How long an `InitReq` waits for the `game_start` login before answering without a session.
 pub const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -57,6 +58,13 @@ pub struct AppState {
     session: watch::Sender<Option<AccountSession>>,
     /// Set when a login attempt has finished, successfully or not, so waiters stop waiting early.
     login_done: watch::Sender<bool>,
+    /// The session came from [`AppState::set_session`] (a direct launch), not from a `game_start` Steam login.
+    preauthenticated: AtomicBool,
+    /// A `game_start` request has arrived: the Ubisoft launcher chain is starting the game.
+    game_start_seen: AtomicBool,
+    /// The `game_start` grant (`StartGrantedRsp`) has been written: `UbisoftGameLauncher.exe` may now start the game.
+    /// `run` signals the launcher's `-gamelauncher_wait_handle` on this (it blocks on it before `CreateProcess`).
+    start_granted: watch::Sender<bool>,
     ipc_active: AtomicUsize,
     ipc_served: AtomicBool,
     /// Open game connections on `uplay_api_process` or `uplay_ipc` (Siege's middle start-up stage
@@ -75,6 +83,8 @@ pub struct AppState {
     control_clients: Mutex<usize>,
     /// Open `uplay_overlay_ipc_pipe_` connections (`overlay64.dll` in the game).
     overlays: OverlayRegistry,
+    /// Denuvo activation for `uplay_aux_ipc_pipe_` (`uplay_aux_r1(64).dll` in the game).
+    aux: AuxState,
 }
 
 /// One open `uplay_ipc` connection, as the rest of the daemon sees it.
@@ -113,6 +123,9 @@ impl AppState {
             launcher_dir: None,
             session: watch::channel(None).0,
             login_done: watch::channel(false).0,
+            preauthenticated: AtomicBool::new(false),
+            game_start_seen: AtomicBool::new(false),
+            start_granted: watch::channel(false).0,
             ipc_active: AtomicUsize::new(0),
             ipc_served: AtomicBool::new(false),
             game_active: AtomicUsize::new(0),
@@ -124,11 +137,28 @@ impl AppState {
             events: broadcast::channel(EVENT_BUFFER).0,
             control_clients: Mutex::new(0),
             overlays: OverlayRegistry::default(),
+            aux: AuxState::default(),
         }
     }
 
     pub fn product_id(&self) -> u32 {
         self.product_id
+    }
+
+    /// Denuvo activation state (`uplay_aux_ipc_pipe_`).
+    pub fn aux(&self) -> &AuxState {
+        &self.aux
+    }
+
+    /// Answer `uplay_aux` token / burn-ticket requests with `p` (default: [`crate::uplay_aux::NoDenuvo`]).
+    pub fn with_denuvo(mut self, p: Arc<dyn DenuvoProvider>) -> Self {
+        self.aux = AuxState::new(p);
+        self
+    }
+
+    /// Counts as an open game connection until dropped (for the idle-exit timer).
+    pub(crate) fn game_connection(self: &Arc<Self>) -> impl Drop {
+        GameConnGuard::new(self.clone(), false)
     }
 
     /// The in-game overlay connections (`uplay_overlay_ipc_pipe_`).
@@ -285,6 +315,47 @@ impl AppState {
         self.session.borrow().clone()
     }
 
+    /// Start already signed in (a direct `run` launch: no `game_start` handshake will come). See [`Self::set_session`].
+    pub fn with_session(self, session: AccountSession) -> Self {
+        self.set_session(session);
+        self
+    }
+
+    /// Install a session signed in elsewhere (direct account refresh) and mark login as done, so `InitReq` answers
+    /// at once. UI clients get [`DaemonEvent::SessionUpdated`] and a fresh [`DaemonEvent::Snapshot`].
+    pub fn set_session(&self, session: AccountSession) {
+        tracing::info!(profile_id = %session.profile_id, name = %session.display_name, product_id = self.product_id, "using a pre-authenticated session");
+        let summary = summary(&session);
+        self.preauthenticated.store(true, Ordering::SeqCst);
+        self.session.send_replace(Some(session));
+        self.login_done.send_replace(true);
+        self.emit(DaemonEvent::SessionUpdated { session: summary });
+        self.emit(self.snapshot());
+    }
+
+    /// Whether the session was handed in pre-authenticated ([`Self::set_session`]) rather than from `game_start`.
+    pub fn preauthenticated(&self) -> bool {
+        self.preauthenticated.load(Ordering::SeqCst)
+    }
+
+    /// Whether `UbisoftGameLauncher.exe` has sent a `game_start` request (it is starting the game for us).
+    pub fn game_start_seen(&self) -> bool {
+        self.game_start_seen.load(Ordering::SeqCst)
+    }
+
+    /// Whether a `game_start` grant has gone out (see [`Self::wait_start_granted`]).
+    pub fn start_granted(&self) -> bool {
+        *self.start_granted.borrow()
+    }
+
+    /// Resolves once a `game_start` request has been answered with the grant. `UbisoftGameLauncher.exe` blocks on
+    /// its `-gamelauncher_wait_handle` before it creates the game process, so `run` signals that handle here.
+    pub async fn wait_start_granted(&self) {
+        let mut rx = self.start_granted.subscribe();
+        // The sender lives in `self`, so the channel can't close while we wait.
+        let _ = rx.wait_for(|granted| *granted).await;
+    }
+
     /// Number of `uplay_ipc` connections currently open.
     pub fn ipc_active(&self) -> usize {
         self.ipc_active.load(Ordering::SeqCst)
@@ -317,7 +388,8 @@ impl AppState {
                 if let Some(p) = &self.game_tickets {
                     match p.game_ticket(&s, &tickets, self.product_id).await {
                         Ok(t) => {
-                            tracing::info!(game_ticket_len = t.len(), "got the game ticket from demux");
+                            tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
+                            s.game_app_id = t.app_id().map(String::from);
                             s.game_ticket = Some(t.into_string());
                         }
                         Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
@@ -332,7 +404,7 @@ impl AppState {
         self.login_done.send_replace(true);
     }
 
-    async fn wait_for_session(&self) -> Option<AccountSession> {
+    pub(crate) async fn wait_for_session(&self) -> Option<AccountSession> {
         let mut session = self.session.subscribe();
         let mut done = self.login_done.subscribe();
         let wait = async {
@@ -378,7 +450,7 @@ fn describe_unknown(pipe: &str, raw: &[u8]) -> UnknownInfo {
     UnknownInfo { field, req_id, len: raw.len(), hex }
 }
 
-fn log_unknown(pipe: &str, raw: &[u8]) {
+pub(crate) fn log_unknown(pipe: &str, raw: &[u8]) {
     let i = describe_unknown(pipe, raw);
     tracing::warn!(pipe, field = ?i.field, req_id = ?i.req_id, len = i.len, hex = ?i.hex, "unhandled request");
 }
@@ -399,6 +471,7 @@ where
     while let Some(frame) = read_frame(&mut r).await? {
         // The handshake reply is constant, so it goes out whatever the request held: a field we
         // can't parse must never block the launch.
+        state.game_start_seen.store(true, Ordering::SeqCst);
         match GameStartIn::decode(frame.as_slice()).ok().and_then(|m| m.info().cloned()) {
             Some(info) => {
                 tracing::info!(
@@ -409,9 +482,17 @@ where
                     "game_start request"
                 );
                 match info.steam.as_ref() {
+                    Some(_) if state.preauthenticated() => {
+                        tracing::info!("game_start carries a Steam ticket, but a pre-authenticated session is in use; keeping it");
+                    }
                     Some(steam) => {
                         let (st, tickets) = (state.clone(), SteamTickets::from(steam));
                         tokio::spawn(async move { st.login(tickets).await });
+                    }
+                    // A direct `run` launch: the game's own exe hands off to UbisoftGameLauncher.exe, which asks
+                    // without Steam. The session is already there; the handshake below lets the launch go on.
+                    None if state.preauthenticated() => {
+                        tracing::info!("game_start without Steam: using the pre-authenticated session")
                     }
                     None => tracing::error!("game_start request has no Steam block; cannot sign in"),
                 }
@@ -420,6 +501,10 @@ where
         }
         for out in GameStartOut::handshake() {
             write_frame(&mut w, &out.encode_to_vec()).await?;
+        }
+        // Only now may the game starter create the game process (it waits on `-gamelauncher_wait_handle`).
+        if !state.start_granted.send_replace(true) {
+            tracing::info!("game_start granted");
         }
     }
     w.shutdown().await.ok();
@@ -539,6 +624,8 @@ where
                 alt_name: s.display_name.clone(),
                 country: s.country.clone(),
             };
+            let app_id = s.game_app_id.clone().or_else(|| game_app_id(state.product_id).map(String::from));
+            tracing::info!(app_id = ?app_id, from_demux = s.game_app_id.is_some(), "InitRsp application id");
             let (ticket, source) = match s.game_ticket {
                 Some(t) => (t, "demux game ticket"),
                 None => (s.ticket, "launcher ticket"),
@@ -546,7 +633,7 @@ where
             tracing::info!(ticket_len = ticket.len(), source, "InitRsp ticket");
             let savegames = state.prepare_savegames(&account.profile_id).await;
             let rsp = InitRsp::new(account, state.product_id, vec![state.product_id], ticket)
-                .with_app_id(game_app_id(state.product_id))
+                .with_app_id(app_id.as_deref())
                 .with_savegames(savegames);
             reply(&w, &IpcRsp::init(rsp)).await?;
             state.mark_ipc_ready(conn.id);

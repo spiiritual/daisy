@@ -1,4 +1,5 @@
-//! Minimal demux (`dmx.upc.ubisoft.com:443`) client: just enough to get the game ticket for `InitRsp.8`.
+//! Minimal demux (`dmx.upc.ubisoft.com:443`) client: just enough to get the game ticket for `InitRsp.8` and Denuvo's
+//! game token for `uplay_aux_ipc_pipe_`.
 //!
 //! Captured from the real `upc.exe` (see `docs/protocol.md`). Every message is a u32-BE length-prefixed protobuf
 //! over TLS, in both directions:
@@ -15,7 +16,16 @@
 //!    3: <SteamID>}}, 30: <UbiServices ticket>, 31: <session id>}` → `1 {1: 2, 18 {1: 1}}`;
 //! 3. the game ticket `1 {1: 3, 14 {1: product, 2: 0, 3: product}, 30: <UbiServices ticket>, 31: <session id>}` →
 //!    `1 {1: 3, 13 {1: 1, 2: <game ticket>}}`.
+//!
+//! Denuvo activation (`uplay_aux_ipc_pipe_`'s `GetCachedOrFreshTokenReq`, captured cold-cache for UNO in
+//! `captures/uno-denuvo-cold.jsonl`) also opens `denuvo_service`:
+//!
+//! 1. on `ownership_service`, `GetOwnershipToken` `1 {1: id, 28 {1: product}, 30: <UbiServices ticket>, 31: <session id>}`
+//!    → `1 {1: id, 27 {1: 1, 2: <ownership token, a JWE>, 3: <expiry, unix seconds>}}`;
+//! 2. on `denuvo_service`, `1 {1: 1, 2 {1: <ownership token>, 2: <Denuvo request token>}}` →
+//!    `1 {1: 1, 3 {1: <game token>}}`.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +38,7 @@ use tokio::net::TcpStream;
 use crate::auth::{AccountSession, SteamTickets};
 use crate::framing::{read_frame, write_frame};
 use crate::proto::redact;
+use crate::uplay_aux::{ActivationError, BurnTicket, DenuvoProvider, ErrorType, GameToken, OperationResult, TokenRequest};
 use crate::MAX_FRAME_LEN;
 
 pub const DMX_HOST: &str = "dmx.upc.ubisoft.com";
@@ -36,6 +47,7 @@ pub const DMX_PORT: u16 = 443;
 pub const CLIENT_VERSION: u32 = 13423;
 pub const CLIENT_ID: &str = "uplay_pc";
 pub const OWNERSHIP_SERVICE: &str = "ownership_service";
+pub const DENUVO_SERVICE: &str = "denuvo_service";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ───────────────────────────── outer demux messages ─────────────────────────────
@@ -186,6 +198,9 @@ pub struct OwnershipReq {
     pub game_ticket: Option<GameTicketReq>,
     #[prost(message, optional, tag = "19")]
     pub steam_ownership: Option<SteamOwnershipReq>,
+    /// `28 {1: product}`: `GetOwnershipToken` (Denuvo activation).
+    #[prost(message, optional, tag = "28")]
+    pub ownership_token: Option<OwnershipTokenReq>,
     /// `30`: the UbiServices (launcher) ticket.
     #[prost(string, optional, tag = "30")]
     pub ubi_ticket: Option<String>,
@@ -201,6 +216,7 @@ impl fmt::Debug for OwnershipReq {
             .field("initialize", &self.initialize)
             .field("game_ticket", &self.game_ticket)
             .field("steam_ownership", &self.steam_ownership)
+            .field("ownership_token", &self.ownership_token)
             .finish_non_exhaustive()
     }
 }
@@ -273,14 +289,230 @@ pub struct GameTicketReq {
 pub struct OwnershipRsp {
     #[prost(uint32, optional, tag = "1")]
     pub request_id: Option<u32>,
-    /// `2 {1: result, 2: <owned games, not decoded>}`.
+    /// `2 {1: result, 2: <owned games>, …}`.
     #[prost(message, optional, tag = "2")]
-    pub initialize: Option<ResultRsp>,
+    pub initialize: Option<InitializeRsp>,
     #[prost(message, optional, tag = "13")]
     pub game_ticket: Option<GameTicketRsp>,
     /// `18 {1: result}`.
     #[prost(message, optional, tag = "18")]
     pub steam_ownership: Option<ResultRsp>,
+    #[prost(message, optional, tag = "27")]
+    pub ownership_token: Option<OwnershipTokenRsp>,
+}
+
+/// `28 {1: product}`.
+#[derive(Clone, PartialEq, Message)]
+pub struct OwnershipTokenReq {
+    #[prost(uint32, optional, tag = "1")]
+    pub product_id: Option<u32>,
+}
+
+/// `27 {1: result (1 = ok), 2: ownership token (a JWE, ≈960 chars), 3: expiry (unix seconds; 15 min after issue)}`.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct OwnershipTokenRsp {
+    #[prost(uint32, optional, tag = "1")]
+    pub result: Option<u32>,
+    #[prost(string, optional, tag = "2")]
+    pub token: Option<String>,
+    #[prost(uint64, optional, tag = "3")]
+    pub expiration: Option<u64>,
+}
+
+impl fmt::Debug for OwnershipTokenRsp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnershipTokenRsp")
+            .field("result", &self.result)
+            .field("token_len", &self.token.as_ref().map(String::len))
+            .field("expiration", &self.expiration)
+            .finish()
+    }
+}
+
+// ───────────────────────────── denuvo_service messages ─────────────────────────────
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DenuvoUpstream {
+    #[prost(message, optional, tag = "1")]
+    pub request: Option<DenuvoReq>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DenuvoDownstream {
+    #[prost(message, optional, tag = "1")]
+    pub response: Option<DenuvoRsp>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct DenuvoReq {
+    #[prost(uint32, optional, tag = "1")]
+    pub request_id: Option<u32>,
+    #[prost(message, optional, tag = "2")]
+    pub game_token: Option<DenuvoGameTokenReq>,
+}
+
+/// `2 {1: <ownership token>, 2: <Denuvo request token>}`.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct DenuvoGameTokenReq {
+    #[prost(string, optional, tag = "1")]
+    pub ownership_token: Option<String>,
+    /// `uplay_aux`'s `GetCachedOrFreshTokenReq.requestToken`, passed through unchanged (1704 printable bytes for UNO).
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub request_token: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for DenuvoGameTokenReq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DenuvoGameTokenReq")
+            .field("ownership_token_len", &self.ownership_token.as_ref().map(String::len))
+            .field("request_token_len", &self.request_token.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// Only field 3 has been seen; the failure layout is unknown.
+#[derive(Clone, PartialEq, Message)]
+pub struct DenuvoRsp {
+    #[prost(uint32, optional, tag = "1")]
+    pub request_id: Option<u32>,
+    #[prost(message, optional, tag = "3")]
+    pub game_token: Option<DenuvoGameTokenRsp>,
+}
+
+/// `3 {1: <game token>}` (2356 printable bytes for UNO).
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct DenuvoGameTokenRsp {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    pub game_token: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for DenuvoGameTokenRsp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DenuvoGameTokenRsp").field("game_token_len", &self.game_token.as_ref().map(Vec::len)).finish()
+    }
+}
+
+/// `InitializeRsp` `{1: result, 2: OwnedGames, 3 {…}, 5: 0, 6: 0}`. The owned games (≈140 KB) stay raw here, so a
+/// field we mis-typed in them can never make the whole answer undecodable (and the exchange wait for it forever):
+/// [`OwnedGames::decode_lenient`] reads them separately.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct InitializeRsp {
+    #[prost(uint32, optional, tag = "1")]
+    pub result: Option<u32>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub owned_games: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for InitializeRsp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitializeRsp")
+            .field("result", &self.result)
+            .field("owned_games_len", &self.owned_games.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+/// `InitializeRsp.2`: `{1: OwnedGame}` repeated (413 entries for the captured account).
+#[derive(Clone, PartialEq, Message)]
+pub struct OwnedGames {
+    #[prost(message, repeated, tag = "1")]
+    pub games: Vec<OwnedGame>,
+}
+
+/// One owned product. Only the fields daisy-daemon reads; their wire types are those of every entry in the capture
+/// (`captures/uno-denuvo.jsonl` L41). Strings are `bytes` so invalid UTF-8 can't fail the decode.
+#[derive(Clone, PartialEq, Message)]
+#[prost(skip_debug)]
+pub struct OwnedGame {
+    #[prost(uint32, optional, tag = "1")]
+    pub product_id: Option<u32>,
+    /// The product's configuration, a multi-line YAML document (1963 bytes for UNO).
+    #[prost(bytes = "vec", optional, tag = "17")]
+    pub configuration: Option<Vec<u8>>,
+    /// A UUID: the UbiServices space or app id (which one is not confirmed; the capture redacts UUIDs).
+    #[prost(bytes = "vec", optional, tag = "30")]
+    pub uuid30: Option<Vec<u8>>,
+    /// A UUID: the UbiServices app id, if the community ownership schema is right (`ubiservices_app_id = 31`).
+    #[prost(bytes = "vec", optional, tag = "31")]
+    pub uuid31: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for OwnedGame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedGame")
+            .field("product_id", &self.product_id)
+            .field("configuration_len", &self.configuration.as_ref().map(Vec::len))
+            .finish_non_exhaustive()
+    }
+}
+
+fn is_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+/// The first `app_id: <uuid>` in a product configuration YAML (quoted or not, at any indentation).
+pub fn yaml_app_id(config: &str) -> Option<String> {
+    config.lines().find_map(|line| {
+        let v = line.trim_start().strip_prefix("app_id:")?;
+        let v = v.split('#').next()?.trim().trim_matches(|c| c == '"' || c == '\'');
+        is_uuid(v).then(|| v.to_ascii_lowercase())
+    })
+}
+
+/// Where a game's UbiServices app id came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppIdSource {
+    /// `app_id:` in the product's configuration YAML (`OwnedGame.17`).
+    Configuration,
+    /// `OwnedGame.31`, inferred to be the app id (not confirmed against a capture).
+    Field31,
+}
+
+impl OwnedGame {
+    /// The game's UbiServices app id: the configuration's `app_id:`, else field 31.
+    pub fn app_id(&self) -> Option<(String, AppIdSource)> {
+        let config = self.configuration.as_deref().map(String::from_utf8_lossy);
+        if let Some(id) = config.as_deref().and_then(yaml_app_id) {
+            return Some((id, AppIdSource::Configuration));
+        }
+        let f31 = self.uuid31.as_deref().map(String::from_utf8_lossy)?;
+        is_uuid(&f31).then(|| (f31.to_ascii_lowercase(), AppIdSource::Field31))
+    }
+}
+
+impl OwnedGames {
+    /// `None` (logged) if the list doesn't decode.
+    pub fn decode_lenient(raw: &[u8]) -> Option<Self> {
+        match Self::decode(raw) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                tracing::warn!(error = %e, len = raw.len(), "demux: cannot read the owned games list");
+                None
+            }
+        }
+    }
+
+    /// The UbiServices app id of `product_id`, if it is owned and has one.
+    pub fn app_id(&self, product_id: u32) -> Option<(String, AppIdSource)> {
+        let game = self.games.iter().find(|g| g.product_id == Some(product_id))?;
+        let found = game.app_id();
+        let uuid = |v: &Option<Vec<u8>>| v.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+        // App and space ids are public identifiers: log both candidates so a live run can confirm field 31.
+        tracing::info!(
+            product_id,
+            app_id = ?found.as_ref().map(|(id, _)| id),
+            source = ?found.as_ref().map(|(_, s)| s),
+            field30 = ?uuid(&game.uuid30),
+            field31 = ?uuid(&game.uuid31),
+            "demux: game's UbiServices app id"
+        );
+        found
+    }
 }
 
 /// `{1: result (1 = ok)}`; other fields are skipped.
@@ -311,31 +543,42 @@ impl fmt::Debug for GameTicketRsp {
 
 // ───────────────────────────── client ─────────────────────────────
 
-/// The game's own UbiServices ticket (`InitRsp.8`). Never printed.
+/// The game's own UbiServices ticket (`InitRsp.8`), never printed, and the game's UbiServices app id (`InitRsp.22`)
+/// when demux's owned-games list gave one.
 #[derive(Clone, PartialEq, Eq)]
-pub struct GameTicket(String);
+pub struct GameTicket {
+    ticket: String,
+    app_id: Option<String>,
+}
 
 impl GameTicket {
     pub fn new(ticket: impl Into<String>) -> Self {
-        Self(ticket.into())
+        Self { ticket: ticket.into(), app_id: None }
+    }
+    pub fn with_app_id(mut self, app_id: Option<String>) -> Self {
+        self.app_id = app_id;
+        self
+    }
+    pub fn app_id(&self) -> Option<&str> {
+        self.app_id.as_deref()
     }
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.ticket
     }
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.ticket.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.ticket.is_empty()
     }
     pub fn into_string(self) -> String {
-        self.0
+        self.ticket
     }
 }
 
 impl fmt::Debug for GameTicket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GameTicket({})", redact(&self.0))
+        write!(f, "GameTicket({}, app_id: {:?})", redact(&self.ticket), self.app_id)
     }
 }
 
@@ -349,10 +592,14 @@ pub enum DmxError {
     TimedOut(&'static str),
     /// Authentication answered without `success: 1`.
     AuthRejected(Option<u32>),
-    /// `ownership_service` could not be opened.
-    OpenRejected(Option<u32>),
+    /// A demux service (`ownership_service`, `denuvo_service`) could not be opened.
+    OpenRejected { service: &'static str, success: Option<u32> },
     /// The ticket request was answered without `result: 1` and a ticket.
     TicketRefused { result: Option<u32> },
+    /// `GetOwnershipToken` was answered without `result: 1` and a token.
+    OwnershipTokenRefused { result: Option<u32> },
+    /// `denuvo_service` answered without a game token.
+    GameTokenRefused,
     /// A frame that doesn't decode as the expected message.
     Protocol(String),
 }
@@ -364,8 +611,12 @@ impl fmt::Display for DmxError {
             DmxError::Closed => write!(f, "demux closed the connection"),
             DmxError::TimedOut(last) => write!(f, "demux timed out; last completed step: {last}"),
             DmxError::AuthRejected(s) => write!(f, "demux rejected authentication (success = {s:?})"),
-            DmxError::OpenRejected(s) => write!(f, "demux refused to open {OWNERSHIP_SERVICE} (success = {s:?})"),
+            DmxError::OpenRejected { service, success } => write!(f, "demux refused to open {service} (success = {success:?})"),
             DmxError::TicketRefused { result } => write!(f, "{OWNERSHIP_SERVICE} refused the game ticket (result = {result:?})"),
+            DmxError::OwnershipTokenRefused { result } => {
+                write!(f, "{OWNERSHIP_SERVICE} refused the ownership token (result = {result:?})")
+            }
+            DmxError::GameTokenRefused => write!(f, "{DENUVO_SERVICE} answered without a game token"),
             DmxError::Protocol(e) => write!(f, "demux protocol error: {e}"),
         }
     }
@@ -395,6 +646,9 @@ pub mod step {
     pub const INIT: &str = "ownership initialized";
     pub const STEAM: &str = "steam ownership answered";
     pub const TICKET: &str = "got game ticket";
+    pub const DENUVO_OPEN: &str = "opened denuvo_service";
+    pub const OWNERSHIP_TOKEN: &str = "got ownership token";
+    pub const GAME_TOKEN: &str = "got denuvo game token";
 }
 
 /// Records the last completed [`step`], so a timeout can say where the exchange stalled.
@@ -432,13 +686,26 @@ pub trait GameTicketProvider: Send + Sync {
     async fn game_ticket(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError>;
 }
 
-struct Session<'a, S> {
-    stream: &'a mut S,
-    /// Service bytes received on the ownership connection that don't yet make a whole frame.
-    inbox: Vec<u8>,
+/// `2 {1 {1: conn, 2: <u32-BE framed m>}}`: `m` as service data on demux connection `conn`.
+pub fn service_push<M: Message>(conn: u32, m: &M) -> Upstream {
+    let inner = m.encode_to_vec();
+    let mut data = Vec::with_capacity(4 + inner.len());
+    data.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+    data.extend_from_slice(&inner);
+    Upstream { request: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None }) }
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
+struct Session<'a, S> {
+    stream: &'a mut S,
+    /// Per opened service connection: received bytes that don't yet make a whole service frame.
+    inboxes: HashMap<u32, Vec<u8>>,
+}
+
+impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
+    fn new(stream: &'a mut S) -> Self {
+        Self { stream, inboxes: HashMap::new() }
+    }
+
     async fn send<M: Message>(&mut self, m: &M) -> Result<(), DmxError> {
         // `write_frame` flushes, so nothing sits in a TLS buffer while we wait for the answer.
         Ok(write_frame(self.stream, &m.encode_to_vec()).await?)
@@ -459,55 +726,122 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<'_, S> {
         }
     }
 
-    async fn service_send(&mut self, conn: u32, req: OwnershipReq) -> Result<(), DmxError> {
-        let inner = OwnershipUpstream { request: Some(req) }.encode_to_vec();
-        let mut data = Vec::with_capacity(4 + inner.len());
-        data.extend_from_slice(&(inner.len() as u32).to_be_bytes());
-        data.extend_from_slice(&inner);
-        let push = Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None };
-        self.send(&Upstream { request: None, push: Some(push) }).await
+    /// Client version push, then authenticate with the UbiServices ticket (request id 0).
+    async fn handshake(&mut self, session: &AccountSession, progress: &Progress) -> Result<(), DmxError> {
+        self.send(&Upstream {
+            request: None,
+            push: Some(Push { data: None, client_version: Some(ClientVersion { version: Some(CLIENT_VERSION) }) }),
+        })
+        .await?;
+        let auth = AuthenticateReq {
+            token: Some(Token { ubi_ticket: Some(session.ticket.clone()) }),
+            client_id: Some(CLIENT_ID.into()),
+            unknown4: Some(0),
+        };
+        self.send(&Upstream { request: Some(Req { request_id: Some(0), authenticate: Some(auth), open_connection: None }), push: None })
+            .await?;
+        let success = self.response(0).await?.authenticate.and_then(|a| a.success);
+        if success != Some(1) {
+            return Err(DmxError::AuthRejected(success));
+        }
+        let ms = progress.done(step::AUTH);
+        tracing::info!(ms, "demux: {}", step::AUTH);
+        Ok(())
     }
 
-    fn take_service_frame(&mut self) -> Result<Option<Vec<u8>>, DmxError> {
-        if self.inbox.len() < 4 {
+    /// Open `service` (demux request `req_id`) and return its connection id.
+    async fn open(&mut self, req_id: u32, service: &'static str, done: &'static str, progress: &Progress) -> Result<u32, DmxError> {
+        let open = OpenConnectionReq { service_name: Some(service.into()) };
+        self.send(&Upstream { request: Some(Req { request_id: Some(req_id), authenticate: None, open_connection: Some(open) }), push: None })
+            .await?;
+        let open = self.response(req_id).await?.open_connection.unwrap_or_default();
+        let conn = match (open.success, open.connection_id) {
+            (Some(1), Some(c)) => c,
+            _ => return Err(DmxError::OpenRejected { service, success: open.success }),
+        };
+        self.inboxes.insert(conn, Vec::new());
+        let ms = progress.done(done);
+        tracing::info!(conn_id = conn, ms, "demux: {done}");
+        Ok(conn)
+    }
+
+    fn take_service_frame(&mut self, conn: u32) -> Result<Option<Vec<u8>>, DmxError> {
+        let Some(inbox) = self.inboxes.get_mut(&conn) else { return Ok(None) };
+        if inbox.len() < 4 {
             return Ok(None);
         }
-        let n = u32::from_be_bytes(self.inbox[..4].try_into().unwrap()) as usize;
+        let n = u32::from_be_bytes(inbox[..4].try_into().unwrap()) as usize;
         if n > MAX_FRAME_LEN {
             return Err(DmxError::Protocol(format!("service frame length {n} exceeds limit")));
         }
-        if self.inbox.len() < 4 + n {
+        if inbox.len() < 4 + n {
             return Ok(None);
         }
-        let frame = self.inbox[4..4 + n].to_vec();
-        self.inbox.drain(..4 + n);
+        let frame = inbox[4..4 + n].to_vec();
+        inbox.drain(..4 + n);
         Ok(Some(frame))
     }
 
-    /// The `ownership_service` response to `req_id` on connection `conn`, skipping everything else.
-    async fn service_response(&mut self, conn: u32, req_id: u32) -> Result<OwnershipRsp, DmxError> {
+    /// The first service frame on `conn` that `pick` accepts, skipping everything else. Data for the other opened
+    /// connections is kept for later.
+    async fn service_recv<T>(&mut self, conn: u32, mut pick: impl FnMut(&[u8]) -> Option<T>) -> Result<T, DmxError> {
         loop {
-            while let Some(frame) = self.take_service_frame()? {
-                match OwnershipDownstream::decode(frame.as_slice()) {
-                    Ok(OwnershipDownstream { response: Some(r) }) if r.request_id.unwrap_or(0) == req_id => return Ok(r),
-                    Ok(_) => tracing::debug!(len = frame.len(), "demux: skipping unrelated ownership message"),
-                    Err(e) => tracing::debug!(error = %e, len = frame.len(), "demux: undecodable ownership message"),
+            while let Some(frame) = self.take_service_frame(conn)? {
+                match pick(&frame) {
+                    Some(t) => return Ok(t),
+                    None => tracing::debug!(conn_id = conn, len = frame.len(), "demux: skipping unrelated service message"),
                 }
             }
             match self.next().await? {
-                Downstream { push: Some(Push { data: Some(d), .. }), .. } if d.connection_id == Some(conn) => {
-                    self.inbox.extend_from_slice(d.data.as_deref().unwrap_or_default());
+                Downstream { push: Some(Push { data: Some(d), .. }), .. } => {
+                    match d.connection_id.and_then(|c| self.inboxes.get_mut(&c)) {
+                        Some(inbox) => inbox.extend_from_slice(d.data.as_deref().unwrap_or_default()),
+                        None => tracing::debug!(conn_id = ?d.connection_id, "demux: data for a connection we didn't open"),
+                    }
                 }
                 other => tracing::debug!(?other, "demux: skipping unrelated message"),
             }
         }
     }
 
-    /// Send `req` (tagged `req_id`) on `conn` and wait for its answer.
+    /// Send `req` (tagged `req_id`) on the `ownership_service` connection `conn` and wait for its answer.
     async fn service_call(&mut self, conn: u32, req_id: u32, req: OwnershipReq) -> Result<OwnershipRsp, DmxError> {
-        self.service_send(conn, OwnershipReq { request_id: Some(req_id), ..req }).await?;
-        self.service_response(conn, req_id).await
+        let up = OwnershipUpstream { request: Some(OwnershipReq { request_id: Some(req_id), ..req }) };
+        self.send(&service_push(conn, &up)).await?;
+        self.service_recv(conn, |f| match OwnershipDownstream::decode(f) {
+            Ok(OwnershipDownstream { response: Some(r) }) if r.request_id.unwrap_or(0) == req_id => Some(r),
+            _ => None,
+        })
+        .await
     }
+
+    /// Send `req` (tagged `req_id`) on the `denuvo_service` connection `conn` and wait for its answer.
+    async fn denuvo_call(&mut self, conn: u32, req_id: u32, req: DenuvoReq) -> Result<DenuvoRsp, DmxError> {
+        let up = DenuvoUpstream { request: Some(DenuvoReq { request_id: Some(req_id), ..req }) };
+        self.send(&service_push(conn, &up)).await?;
+        self.service_recv(conn, |f| match DenuvoDownstream::decode(f) {
+            Ok(DenuvoDownstream { response: Some(r) }) if r.request_id.unwrap_or(0) == req_id => Some(r),
+            _ => None,
+        })
+        .await
+    }
+
+    /// `InitializeReq` on `ownership_service`, as the real launcher sends it first: `2 {2: 1, 3: 7, 5: 0}`.
+    async fn initialize(&mut self, conn: u32, req_id: u32, progress: &Progress) -> Result<InitializeRsp, DmxError> {
+        let init = OwnershipReq {
+            initialize: Some(InitializeReq { unknown2: Some(1), unknown3: Some(7), unknown5: Some(0) }),
+            ..Default::default()
+        };
+        let rsp = self.service_call(conn, req_id, init).await?.initialize.unwrap_or_default();
+        let ms = progress.done(step::INIT);
+        tracing::info!(result = ?rsp.result, ms, "demux: {}", step::INIT);
+        Ok(rsp)
+    }
+}
+
+/// `req` with the UbiServices ticket (`30`) and session id (`31`) every authenticated ownership request carries.
+fn with_ubi(session: &AccountSession, req: OwnershipReq) -> OwnershipReq {
+    OwnershipReq { ubi_ticket: Some(session.ticket.clone()), ubi_session_id: Some(session.session_id.clone()), ..req }
 }
 
 /// `19 {…}` from the `game_start` Steam block, if it carried everything the launcher sends.
@@ -539,55 +873,20 @@ pub async fn fetch_game_ticket<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut s = Session { stream, inbox: Vec::new() };
-    s.send(&Upstream {
-        request: None,
-        push: Some(Push { data: None, client_version: Some(ClientVersion { version: Some(CLIENT_VERSION) }) }),
-    })
-    .await?;
-
-    let auth = AuthenticateReq {
-        token: Some(Token { ubi_ticket: Some(session.ticket.clone()) }),
-        client_id: Some(CLIENT_ID.into()),
-        unknown4: Some(0),
-    };
-    s.send(&Upstream { request: Some(Req { request_id: Some(0), authenticate: Some(auth), open_connection: None }), push: None })
-        .await?;
-    let success = s.response(0).await?.authenticate.and_then(|a| a.success);
-    if success != Some(1) {
-        return Err(DmxError::AuthRejected(success));
-    }
-    let ms = progress.done(step::AUTH);
-    tracing::info!(ms, "demux: {}", step::AUTH);
-
-    let open = OpenConnectionReq { service_name: Some(OWNERSHIP_SERVICE.into()) };
-    s.send(&Upstream { request: Some(Req { request_id: Some(1), authenticate: None, open_connection: Some(open) }), push: None })
-        .await?;
-    let open = s.response(1).await?.open_connection.unwrap_or_default();
-    let conn = match (open.success, open.connection_id) {
-        (Some(1), Some(c)) => c,
-        _ => return Err(DmxError::OpenRejected(open.success)),
-    };
-    let ms = progress.done(step::OPEN);
-    tracing::info!(conn_id = conn, ms, "demux: {}", step::OPEN);
-
+    let mut s = Session::new(stream);
+    s.handshake(session, progress).await?;
+    let conn = s.open(1, OWNERSHIP_SERVICE, step::OPEN, progress).await?;
     // The ids below are the real launcher's: 1 = Initialize, 2 = Steam proof, 3 = game ticket.
-    let init = OwnershipReq {
-        initialize: Some(InitializeReq { unknown2: Some(1), unknown3: Some(7), unknown5: Some(0) }),
-        ..Default::default()
-    };
-    let r = s.service_call(conn, 1, init).await?.initialize.and_then(|i| i.result);
-    let ms = progress.done(step::INIT);
-    tracing::info!(result = ?r, ms, "demux: {}", step::INIT);
-
-    let with_ubi = |req: OwnershipReq| OwnershipReq {
-        ubi_ticket: Some(session.ticket.clone()),
-        ubi_session_id: Some(session.session_id.clone()),
-        ..req
-    };
+    let init = s.initialize(conn, 1, progress).await?;
+    let app_id = init
+        .owned_games
+        .as_deref()
+        .and_then(OwnedGames::decode_lenient)
+        .and_then(|g| g.app_id(product_id))
+        .map(|(id, _)| id);
     match steam_ownership(steam) {
         Some(proof) => {
-            let req = with_ubi(OwnershipReq { steam_ownership: Some(proof), ..Default::default() });
+            let req = with_ubi(session, OwnershipReq { steam_ownership: Some(proof), ..Default::default() });
             let r = s.service_call(conn, 2, req).await?.steam_ownership.and_then(|o| o.result);
             if r != Some(1) {
                 tracing::warn!(result = ?r, "demux: Steam ownership not confirmed; asking for the ticket anyway");
@@ -598,7 +897,7 @@ where
         None => tracing::warn!("demux: no Steam proof from game_start (22.7/22.9); skipping that step"),
     }
 
-    let req = with_ubi(OwnershipReq {
+    let req = with_ubi(session, OwnershipReq {
         game_ticket: Some(GameTicketReq { product_id: Some(product_id), unknown2: Some(0), product_id_2: Some(product_id) }),
         ..Default::default()
     });
@@ -607,13 +906,63 @@ where
         (Some(1), Some(t)) if !t.is_empty() => {
             let ms = progress.done(step::TICKET);
             tracing::info!(product_id, game_ticket_len = t.len(), ms, "demux: {}", step::TICKET);
-            Ok(GameTicket(t))
+            Ok(GameTicket::new(t).with_app_id(app_id))
         }
         (result, _) => Err(DmxError::TicketRefused { result }),
     }
 }
 
+/// Run the Denuvo activation on an already-connected (TLS) stream: an ownership token for `product_id`, then the game
+/// token for Denuvo's `request_token` from `denuvo_service`.
+///
+/// Demux request ids: 0 = authenticate, 1 = open `ownership_service`, 2 = open `denuvo_service`. Ownership ids:
+/// 1 = Initialize (the real launcher's connection is always initialized before `GetOwnershipToken`), 2 = the token.
+pub async fn fetch_denuvo_token<S>(
+    stream: &mut S,
+    session: &AccountSession,
+    product_id: u32,
+    request_token: &[u8],
+    progress: &Progress,
+) -> Result<Vec<u8>, DmxError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut s = Session::new(stream);
+    s.handshake(session, progress).await?;
+    let ownership = s.open(1, OWNERSHIP_SERVICE, step::OPEN, progress).await?;
+    let denuvo = s.open(2, DENUVO_SERVICE, step::DENUVO_OPEN, progress).await?;
+    s.initialize(ownership, 1, progress).await?;
+
+    let req = with_ubi(session, OwnershipReq { ownership_token: Some(OwnershipTokenReq { product_id: Some(product_id) }), ..Default::default() });
+    let rsp = s.service_call(ownership, 2, req).await?.ownership_token.unwrap_or_default();
+    let ownership_token = match (rsp.result, rsp.token) {
+        (Some(1), Some(t)) if !t.is_empty() => t,
+        (result, _) => return Err(DmxError::OwnershipTokenRefused { result }),
+    };
+    let ms = progress.done(step::OWNERSHIP_TOKEN);
+    tracing::info!(product_id, token_len = ownership_token.len(), expiration = ?rsp.expiration, ms, "demux: {}", step::OWNERSHIP_TOKEN);
+
+    let req = DenuvoReq {
+        request_id: None,
+        game_token: Some(DenuvoGameTokenReq { ownership_token: Some(ownership_token), request_token: Some(request_token.to_vec()) }),
+    };
+    let rsp = s.denuvo_call(denuvo, 1, req).await?;
+    match rsp.game_token.and_then(|g| g.game_token) {
+        Some(t) if !t.is_empty() => {
+            let ms = progress.done(step::GAME_TOKEN);
+            tracing::info!(product_id, game_token_len = t.len(), ms, "demux: {}", step::GAME_TOKEN);
+            Ok(t)
+        }
+        _ => Err(DmxError::GameTokenRefused),
+    }
+}
+
+/// Any demux transport: TLS in production, plain TCP against a local mock in tests.
+trait DmxStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> DmxStream for T {}
+
 /// The production provider: a fresh TLS connection to demux per sign-in, closed as soon as the ticket arrives.
+#[derive(Clone)]
 pub struct DmxClient {
     host: String,
     port: u16,
@@ -654,30 +1003,42 @@ impl DmxClient {
         self
     }
 
-    async fn run(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32, progress: &Progress) -> Result<GameTicket, DmxError> {
+    /// TCP (and TLS, unless this is a test client) to demux.
+    async fn connect(&self, progress: &Progress) -> Result<Box<dyn DmxStream>, DmxError> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         tcp.set_nodelay(true).ok();
         let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
         let ms = progress.done(step::TCP);
         tracing::info!(host = %self.host, port = self.port, %peer, ms, "demux: {}", step::TCP);
-        match &self.tls {
-            Some(tls) => {
-                let name = tokio_rustls::rustls::pki_types::ServerName::try_from(self.host.clone())
-                    .map_err(|e| DmxError::Io(format!("bad server name: {e}")))?;
-                let mut stream = tls.connect(name, tcp).await.map_err(|e| DmxError::Io(format!("TLS handshake: {e}")))?;
-                let version = stream.get_ref().1.protocol_version();
-                let ms = progress.done(step::TLS);
-                tracing::info!(?version, ms, "demux: {}", step::TLS);
-                let r = fetch_game_ticket(&mut stream, session, steam, product_id, progress).await;
-                stream.shutdown().await.ok();
-                r
-            }
-            None => {
-                let mut stream = tcp;
-                let r = fetch_game_ticket(&mut stream, session, steam, product_id, progress).await;
-                stream.shutdown().await.ok();
-                r
-            }
+        let Some(tls) = &self.tls else { return Ok(Box::new(tcp)) };
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(self.host.clone())
+            .map_err(|e| DmxError::Io(format!("bad server name: {e}")))?;
+        let stream = tls.connect(name, tcp).await.map_err(|e| DmxError::Io(format!("TLS handshake: {e}")))?;
+        let version = stream.get_ref().1.protocol_version();
+        let ms = progress.done(step::TLS);
+        tracing::info!(?version, ms, "demux: {}", step::TLS);
+        Ok(Box::new(stream))
+    }
+
+    async fn run(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32, progress: &Progress) -> Result<GameTicket, DmxError> {
+        let mut stream = self.connect(progress).await?;
+        let r = fetch_game_ticket(&mut stream, session, steam, product_id, progress).await;
+        stream.shutdown().await.ok();
+        r
+    }
+
+    /// Denuvo's game token for `request_token` ([`fetch_denuvo_token`] on a fresh connection), within the timeout.
+    pub async fn denuvo_token(&self, session: &AccountSession, product_id: u32, request_token: &[u8]) -> Result<Vec<u8>, DmxError> {
+        let progress = Progress::new();
+        let run = async {
+            let mut stream = self.connect(&progress).await?;
+            let r = fetch_denuvo_token(&mut stream, session, product_id, request_token, &progress).await;
+            stream.shutdown().await.ok();
+            r
+        };
+        match tokio::time::timeout(self.timeout, run).await {
+            Ok(r) => r,
+            Err(_) => Err(DmxError::TimedOut(progress.last())),
         }
     }
 }
@@ -690,5 +1051,156 @@ impl GameTicketProvider for DmxClient {
             Ok(r) => r,
             Err(_) => Err(DmxError::TimedOut(progress.last())),
         }
+    }
+}
+
+/// Denuvo activation for `uplay_aux_ipc_pipe_` through demux (`ownership_service` + `denuvo_service`).
+pub struct DmxDenuvoProvider {
+    client: DmxClient,
+}
+
+impl DmxDenuvoProvider {
+    pub fn new(client: DmxClient) -> Self {
+        Self { client }
+    }
+}
+
+/// How a demux failure is reported to `uplay_aux_r164.dll`. The real launcher's mapping is unknown (no failure has been
+/// captured); `result` stays `connectionError` and `errorCode` says what went wrong.
+pub fn activation_error(e: &DmxError) -> ActivationError {
+    let code = match e {
+        DmxError::Io(_) | DmxError::Closed => ErrorType::NoOnlineConnection,
+        DmxError::TimedOut(_) => ErrorType::Timeout,
+        DmxError::OwnershipTokenRefused { .. } => ErrorType::NoOwnership,
+        DmxError::GameTokenRefused | DmxError::TicketRefused { .. } => ErrorType::ActivationFailed,
+        DmxError::AuthRejected(_) | DmxError::OpenRejected { .. } | DmxError::Protocol(_) => ErrorType::InternalServerError,
+    };
+    ActivationError::new(OperationResult::ConnectionError, Some(code))
+}
+
+#[async_trait]
+impl DenuvoProvider for DmxDenuvoProvider {
+    async fn game_token(&self, req: &TokenRequest) -> Result<GameToken, ActivationError> {
+        let Some(session) = &req.session else {
+            tracing::warn!("denuvo: no UbiServices session; cannot activate");
+            return Err(ActivationError::OFFLINE);
+        };
+        match self.client.denuvo_token(session, req.uplay_id, &req.request_token).await {
+            // No ownership list in the captured exchange (UNO has no secure DLC).
+            Ok(game_token) => Ok(GameToken { game_token, ownership_list: None }),
+            Err(e) => {
+                tracing::warn!(error = %e, "denuvo: activation failed");
+                Err(activation_error(&e))
+            }
+        }
+    }
+
+    async fn burn_ticket(&self, _: &TokenRequest) -> Result<BurnTicket, ActivationError> {
+        tracing::warn!("denuvo: GetBurnTicketReq is not implemented (never captured)");
+        Err(ActivationError::new(OperationResult::ConnectionError, Some(ErrorType::ActivationFailed)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_failures_map_to_offline_and_timeout() {
+        let offline = ActivationError::new(OperationResult::ConnectionError, Some(ErrorType::NoOnlineConnection));
+        assert_eq!(activation_error(&DmxError::Io("refused".into())), offline);
+        assert_eq!(activation_error(&DmxError::Closed), offline);
+        assert_eq!(activation_error(&DmxError::TimedOut(step::OPEN)).error_code, Some(ErrorType::Timeout));
+        let rejected = DmxError::OpenRejected { service: DENUVO_SERVICE, success: Some(0) };
+        assert_eq!(rejected.to_string(), "demux refused to open denuvo_service (success = Some(0))");
+    }
+
+    #[test]
+    fn ownership_token_request_is_field_28() {
+        let req = OwnershipReq { request_id: Some(3), ownership_token: Some(OwnershipTokenReq { product_id: Some(3352) }), ..Default::default() };
+        assert_eq!(req.encode_to_vec(), [0x08, 0x03, 0xe2, 0x01, 0x03, 0x08, 0x98, 0x1a]);
+    }
+}
+
+#[cfg(test)]
+mod app_id_tests {
+    use super::*;
+
+    const APP: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    const SPACE: &str = "11111111-2222-4333-8444-555555555555";
+    const OTHER: &str = "99999999-8888-4777-8666-555555555555";
+
+    fn config(app_line: &str) -> String {
+        format!("version: 2.0\nroot:\n  name: l1\n  display_name: l1\n  space_id: {SPACE}\n{app_line}\n  start_game:\n    online:\n      executables:\n        - path:\n            relative: UNO.exe\nlocalizations:\n  default:\n    l1: \"UNO\u{ae}\"\n")
+    }
+
+    #[test]
+    fn yaml_app_id_reads_the_configuration() {
+        assert_eq!(yaml_app_id(&config(&format!("  app_id: {APP}"))).as_deref(), Some(APP));
+        assert_eq!(yaml_app_id(&config(&format!("  app_id: \"{}\"  # the game", APP.to_uppercase()))).as_deref(), Some(APP));
+        assert_eq!(yaml_app_id(&config(&format!("  app_id: '{APP}'"))).as_deref(), Some(APP));
+        assert_eq!(yaml_app_id(&config("  app_id: ")), None);
+        assert_eq!(yaml_app_id(&config("  app_id: not-a-uuid")), None);
+        assert_eq!(yaml_app_id(&config("")), None, "space_id is not an app id");
+    }
+
+    /// An entry shaped like the captured UNO one: other fields of every wire type around the ones we read.
+    fn owned_game(product: u32, config: Option<&str>, f30: &str, f31: &str) -> Vec<u8> {
+        use prost::encoding::{encode_key, encode_varint, WireType};
+        let mut g = Vec::new();
+        let ld = |tag: u32, body: &[u8], out: &mut Vec<u8>| {
+            encode_key(tag, WireType::LengthDelimited, out);
+            encode_varint(body.len() as u64, out);
+            out.extend_from_slice(body);
+        };
+        let var = |tag: u32, v: u64, out: &mut Vec<u8>| {
+            encode_key(tag, WireType::Varint, out);
+            encode_varint(v, out);
+        };
+        var(1, product.into(), &mut g);
+        ld(2, b"", &mut g);
+        var(5, product.into(), &mut g);
+        for dlc in [3765u64, 3766, 68826] {
+            var(16, dlc, &mut g);
+        }
+        if let Some(c) = config {
+            ld(17, c.as_bytes(), &mut g);
+        }
+        ld(21, b"0123456789abcdef0123456789abcdef01234567", &mut g);
+        ld(26, &[0x08, 0xd1, 0xa8, 0x01, 0x12, 0x02, b'x', b'y'], &mut g);
+        ld(30, f30.as_bytes(), &mut g);
+        ld(31, f31.as_bytes(), &mut g);
+        ld(41, &[0x0a, 0x00], &mut g);
+        let mut out = Vec::new();
+        ld(1, &g, &mut out);
+        out
+    }
+
+    #[test]
+    fn owned_games_give_the_requested_products_app_id() {
+        let mut raw = owned_game(1843, Some(&config(&format!("  app_id: {OTHER}"))), SPACE, OTHER);
+        raw.extend(owned_game(3352, Some(&config(&format!("  app_id: {APP}"))), SPACE, APP));
+        let games = OwnedGames::decode_lenient(&raw).unwrap();
+        assert_eq!(games.games.len(), 2);
+        assert_eq!(games.app_id(3352), Some((APP.to_owned(), AppIdSource::Configuration)));
+        assert_eq!(games.app_id(1843), Some((OTHER.to_owned(), AppIdSource::Configuration)));
+        assert_eq!(games.app_id(9999), None, "not owned");
+    }
+
+    #[test]
+    fn without_a_configuration_app_id_field_31_is_used() {
+        let raw = owned_game(3352, Some(&config("")), SPACE, APP);
+        let games = OwnedGames::decode_lenient(&raw).unwrap();
+        assert_eq!(games.app_id(3352), Some((APP.to_owned(), AppIdSource::Field31)));
+        let raw = owned_game(3352, None, SPACE, "");
+        assert_eq!(OwnedGames::decode_lenient(&raw).unwrap().app_id(3352), None);
+    }
+
+    #[test]
+    fn an_unreadable_owned_games_list_is_none_not_an_error() {
+        assert_eq!(OwnedGames::decode_lenient(&[0x5a; 64]), None);
+        // The InitializeRsp itself still decodes, so the ticket exchange carries on.
+        let rsp = InitializeRsp::decode(&[0x08, 0x01, 0x12, 0x03, 0xff, 0xff, 0xff][..]).unwrap();
+        assert_eq!((rsp.result, rsp.owned_games.as_deref()), (Some(1), Some(&[0xff, 0xff, 0xff][..])));
     }
 }

@@ -148,6 +148,13 @@ impl fmt::Debug for SteamTicketB64 {
 }
 
 /// Out: either a progress push (`1.5.1.1`) or the final result (`2.1`).
+///
+/// The real names, from the `mg.protocol.game_starter` descriptor embedded in `UbisoftGameLauncher.exe`:
+/// this is `Downstream {1: Push, 2: Rsp}`; the "progress" frames are `Push.updateHotKeysPush(5)` →
+/// `UpdateHotKeysPush.hotkeys(1)` → `Hotkeys.hotkeys(1)`, each step a `Hotkey {hotkeyType, keyCode, alt, shift,
+/// control}` (`{3, 123=F12}` and `{1, 113=F2, shift}`); the result is `Rsp.startGrantedRsp(1)` = `StartGrantedRsp
+/// {1: overlayEnabled, 2: windowedMode, 8: overlayInjectionMethod (3 = SDK), 9: hotkeys}`. The grant is what makes
+/// the game starter create the game process (after its `-gamelauncher_wait_handle` wait, if it was given one).
 #[derive(Clone, PartialEq, Message)]
 pub struct GameStartOut {
     #[prost(message, optional, tag = "1")]
@@ -564,17 +571,17 @@ impl fmt::Debug for InitRsp {
     }
 }
 
-/// `1.2 {1: profile id, 2: display name, 3: username, 4: email, 5: other name, 6: country}`.
-/// Names 2/3/5 are our best guess at which is which (see `docs/protocol.md`).
+/// `1.2 {1: accountId, 2: username, 3: nameOnPlatform, 4: email, 5: password, 6: country}`
+/// (confirmed from `proto_uplaydll/UplayDll.proto` embedded in `uplay_r264.dll`).
 #[derive(Clone, PartialEq, Message)]
 #[prost(skip_debug)]
 pub struct Account {
     #[prost(string, tag = "1")]
     pub profile_id: String,
     #[prost(string, tag = "2")]
-    pub display_name: String,
-    #[prost(string, tag = "3")]
     pub username: String,
+    #[prost(string, tag = "3")]
+    pub display_name: String,
     #[prost(string, tag = "4")]
     pub email: String,
     #[prost(string, tag = "5")]

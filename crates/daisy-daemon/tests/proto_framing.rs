@@ -212,7 +212,12 @@ fn ipc_init_product_overlay_store_roundtrip() {
     assert_eq!(back.product_id, 1843);
     assert_eq!(back.owned_products, vec![1843]);
     assert_eq!(back.ticket, "TICKET");
-    assert_eq!(back.account.unwrap().country, "US");
+    let acct = back.account.unwrap();
+    assert_eq!((acct.username.as_str(), acct.display_name.as_str(), acct.country.as_str()), ("user", "Disp", "US"));
+    // Account wire tags from UplayDll.proto: 2 = username (0x12), 3 = nameOnPlatform/display_name (0x1a).
+    let acct_bytes = acct.encode_to_vec();
+    assert!(acct_bytes.windows(6).any(|w| w == b"\x12\x04user"), "tag 2 must be username");
+    assert!(acct_bytes.windows(6).any(|w| w == b"\x1a\x04Disp"), "tag 3 must be nameOnPlatform (display_name)");
     assert_eq!(back.cd_keys.len(), 1, "base product carries an empty CD key entry");
     assert_eq!(back.cd_keys[0].cd_key, "");
     // Owned products are unpacked (one tag per id), as captured: 28 b3 0e = field 5 varint 1843.

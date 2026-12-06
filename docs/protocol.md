@@ -18,8 +18,9 @@ All named `\\.\pipe\terminal_<session>_<name>` (session 1 here; derive from the 
 | `uplay_api_process_ipc_pipe_` | each Siege stage (3 connections) | **Yes** — process registration |
 | `uplay_ipc_pipe_` | each Siege stage (3 connections) | **Yes** — the game API |
 | `uplay_overlay_ipc_pipe_` | `overlay64.dll` (Ubisoft's, loaded in the game) | Optional — in-game overlay POC, see [In-game overlay](#in-game-overlay-uplay_overlay_ipc_pipe_) |
+| `uplay_aux_ipc_pipe_` | `uplay_aux_r1(64).dll` in Denuvo games (UNO `3352`) | **Yes** for those games — see [Denuvo](#denuvo-uplay_aux_ipc_pipe_) |
 | `uplay_service_ipc_pipe_` | `UplayService.exe` (updater) | No |
-| `upc_api_process_ipc_pipe_standard`, `uplay_aux_…`, `orbit_…`, `uplay_protocol_…`, `crash_reporter_…` | none seen | Create them anyway in case of probes? (open question) |
+| `upc_api_process_ipc_pipe_standard`, `orbit_…`, `uplay_protocol_…`, `crash_reporter_…` | none seen | Create them anyway in case of probes? (open question) |
 | `mojo.*` | Chromium internals | No |
 | `daisy_control` | `daisy-app` (ours) | Ours — the Daisy control pipe, see [Daisy control pipe](#daisy-control-pipe) |
 
@@ -58,7 +59,7 @@ daisy-daemon treats any open `uplay_api_process` or `uplay_ipc` connection as "g
 
 ### InitRsp (`1`) contents
 - `1: 1` (result ok)
-- `2` account: Ubisoft profile id, display name, username, **email**, another name, country
+- `2` account (`mg.protocol.uplaydll.Account`): `1` `accountId` (profile id), `2` `username`, `3` `nameOnPlatform` (display name), `4` **email**, `5` `password`, `6` `country`
 - `3: 1`, `4: 1843`
 - `5`: repeated owned product ids (≈27)
 - `6`: repeated `{product id, CD key}` (keys for DLC products; empty for 1843)
@@ -87,8 +88,7 @@ captured bytes exactly for every reply below.
   CDN image (mean abs error ≈ 2/255 as BGRA vs ≈ 34 as RGBA; a translucent avatar matched straight alpha, not
   premultiplied). See [Avatars](#avatars).
 - **InitRsp.6** CD-key entries always write `2`, even empty (the base game's entry is `{1: 1843, 2: ""}`).
-- **InitRsp.2** account strings: `1` profile id (UUID; same as the user id the launcher logs), `2`, `3`, `5` three different names
-  (which is display name vs. username is a guess), `4` email, `6` two-letter country.
+- **InitRsp.2** account strings (confirmed from `proto_uplaydll/UplayDll.proto` embedded in `uplay_r264.dll`): `1` `accountId` (UUID), `2` `username`, `3` `nameOnPlatform` (display name), `4` `email`, `5` `password`, `6` two-letter `country`.
 - Request ids are `n << 16` for the first request of a kind and then count up (`65536, 65537, …`).
 
 ## UbiServices Steam sign-in (for daisy-daemon)
@@ -117,21 +117,134 @@ and length of the credential, JSON body keys, and the response status, error mes
   `spaceId` (Connect's `e17be87d-2996-4f3b-97c4-19bb2dae2933`), `clientIp`, `clientIpCountry`, `serverTime`, `sessionId`,
   `sessionKey`, `rememberMeTicket`. When the Steam account isn't linked the call returns 401 and the launcher logs
   `AccountsNotLinked`.
+- **Direct (non-Steam) sign-in — verified (`captures/direct-login.jsonl`, lines 16–17 and 78–79):** two real Ubisoft
+  Connect logins, one with "Keep me signed in" ticked and one without. `upc.exe` never sees the email, password, 2FA code
+  or CAPTCHA: **`UplayWebCore` shows Ubisoft's web login form** and hands `upc.exe` a UbiServices ticket, which `upc.exe`
+  exchanges for its own session. Both times `upc.exe` itself sent exactly this, and nothing else to
+  `/v3/profiles/sessions`:
+  ```
+  POST https://public-ubiservices.ubi.com/v3/profiles/sessions
+  User-Agent: Massgate_175.2.0.13423
+  Ubi-AppId: f68a4bb5-608a-4ff2-8123-be8ef797e0a6
+  Ubi-RequestedPlatformType: uplay
+  Content-Type: application/json
+  Cache-Control: private, no-cache, no-transform
+  Pragma: no-cache, no-transform
+  Authorization: ubi_v1 t=<3518-character ticket, starting "ewogICJ2ZXIi" = base64 of "{\n  \"ver\"">
+  {"rememberMe":false}                                  (20 bytes, the same with the box ticked or not)
+  ```
+  → `200` with `maskedPhone`, `platformType`, `ticket` (3518 characters), `twoFactorAuthenticationTicket: null`,
+  `profileId`, `userId`, `nameOnPlatform`, `environment`, `expiration`, `spaceId` (`e17be87d-…`), `clientIp`,
+  `clientIpCountry`, `serverTime`, `sessionId`, `sessionKey`, **`rememberMeTicket: null`**, `codeGenerationPreference`
+  (array), `codeCommunicationPreference`. So the remember-me ticket, if any, lives on the web side, not in `upc.exe`.
+  daisy-daemon sends the identical request in `DirectAuth::exchange_ubi_ticket` (with `rememberMe` as asked).
+- **How `daisy-daemon login` uses that:** it opens Ubisoft's account login page
+  (`https://www.ubisoft.com/en-us/account/login`; the older `connect.ubisoft.com/login?appId=314d4fef-…` URL errored
+  before showing the form; `DAISY_LOGIN_URL` overrides it) once, in an InPrivate WebView2
+  window with a throwaway profile, and reads the page's own `POST /v3/profiles/sessions` answers
+  (`WebResourceResponseReceived`); if it reaches `/ready` without one, it reads the web app's `localStorage`
+  `PRODloginData`. The window closes on the first answer carrying a sign-in. A captured `rememberMeTicket` is checked
+  with an `rm_v1` refresh under Connect's app id and saved; otherwise the `ticket` is exchanged with
+  `ubi_v1 … {"rememberMe":true}`. If that still yields `rememberMeTicket: null` (as Ubisoft answered `upc.exe`'s
+  `false`), nothing is saved and the person is told to tick "Keep me signed in" or use `login --cli`. **Verified
+  live:** email/password and 2FA in the window, a `rememberMeTicket` captured and saved, and an `rm_v1` refresh with it
+  under Connect's app id, followed by demux's game ticket for UNO (3352).
+- **`run` and the launcher hand-off (verified live with UNO):** the started `UNO.exe` exits at once and hands off to
+  `UbisoftGameLauncher.exe`, which sends `game_start` for the product with **no Steam block** (`has_steam=false`). With
+  the pre-authenticated session that gets the normal handshake, and `run` keeps the pipes up as launcher mode does
+  (instead of its 10 s self-relaunch wait) until the real game has connected and left.
+- **How `upc.exe` starts a game (captured):** it does not start the game exe itself. It spawns the game launcher from
+  its install directory (`HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher` `InstallDir`):
+
+  ```
+  "C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\UbisoftGameLauncher.exe" -gamelauncher_wait_handle <inheritable handle> -upc_uplay_id 3352 -upc_game_version 1 -upc_exe_path <b64 exe path> -upc_working_directory <b64 install dir> -upc_arguments <b64 game args>
+  ```
+
+  - `-upc_exe_path`, `-upc_working_directory` and `-upc_arguments` are standard base64 (with padding) of the UTF-8
+    string. The working directory is the product's install directory (the registry `Installs\<id>` `InstallDir`), not
+    the exe's directory. With no game arguments, `-upc_arguments` is the base64 of the empty string, which is an empty
+    argument (`""`).
+  - `UbisoftGameLauncher.exe` decodes these, sends `game_start` over the pipe (no Steam block), and spawns the game.
+    If the game exe is started directly, it relaunches `UbisoftGameLauncher.exe` *without* `-upc_exe_path` and exits 0.
+  - **Static analysis** (`UplayConnection.cpp`, the argument parser at `FUN_00425c30`):
+    - `-gamelauncher_wait_handle` may be left out. It is only read when present, as a u64 handle value, and a flag
+      records that it was given. **When given, it must be signaled** (see the gate below).
+    - `-upc_uplay_id`, `-upc_game_version`, `-upc_steam_free_package_id` and `-upc_steam_required_product_id` are
+      parsed as integers.
+    - The `game_start` pipe name is `game_start_ipc_pipe_` + `-upc_session_id` (or `-uplay_session`), and the suffix is
+      empty when neither is passed, as here.
+    - Other mode flags: `-uplay_steam_mode`, `-uplay_oculus_mode`, `-upc_gfn_mode`, `-upc_wegame_mode`,
+      `-upc_switch_mode`, `-upc_equinox_mode`.
+- **What gates the game's `CreateProcess` (static analysis + verified locally):**
+  - **The `game_start` messages:** `UbisoftGameLauncher.exe` embeds its descriptor (`proto_game_starter/game_starter.proto`,
+    package `mg.protocol.game_starter`). Our three reply frames are `Downstream`. The first two are
+    `push.updateHotKeysPush` (two hotkeys, F12 and Shift+F2). The third is `rsp.startGrantedRsp {overlayEnabled: true,
+    windowedMode: false, overlayInjectionMethod: SDK, hotkeys}`. The other `Rsp` cases are `startDeniedRsp`,
+    `discordRichPresence` and `closeSteamWebTicket`. Optional `StartGrantedRsp` strings `executablePath`,
+    `workingDirectory`, `arguments`, `additionalArguments` and `uplayArguments` override or extend the command-line
+    values. We send none of them.
+  - **The handler** (`FUN_00424cd0` → `FUN_00424500`): `startGrantedRsp` builds the launch parameters. Then, **if
+    `-gamelauncher_wait_handle` was given, it calls `WaitForSingleObject(handle, INFINITE)` and `CloseHandle`**, and
+    only then creates the game process (`FUN_0041c220` → `FUN_00418830`, `GameStarter.cpp`). With
+    `overlayInjectionMethod = SDK` (3), no `overlay.dll` is injected.
+  - **The game's environment:** the launcher gives the game `UPC_GAME_STARTER_RUNNING=TRUE` and
+    `UPLAY_ARGUMENTS=-upc_uplay_id <id> -upc_uplay_game_starter_id <launcher pid> -upc_overlay_disable_create_process_hooks
+    -orbit_launcher_log_dir "<launcher dir>//logs/"`. It builds these itself, only when its own environment has no
+    `UPLAY_ARGUMENTS`. It then waits for the game to exit and exits with it.
+  - **Verified locally**, with a throwaway pipe server sending daisy's exact frames and `PING.EXE` as the game (no
+    account or network involved):
+    - *No handle:* the game is spawned at once.
+    - *Handle never signaled:* the launcher hangs forever without spawning anything. This was the 18:31 live `run`.
+    - *Handle signaled after the grant:* the game is spawned.
+  - So `upc.exe` must signal the event once it has granted the start. daisy now does the same.
+  - **Open:** in the 18:32 live `run` without a handle, the launcher exited 0 about 170 ms after the grant. It only does
+    that once the game it spawned exits, so `UNO.exe` most likely started and quit almost at once, without opening any
+    daisy pipe.
+    - UNO is a Unity game. Its `UNO_Data\Plugins\x86_64\upc_r2_loader64.dll` loads `uplay_r264.dll` from the launcher's
+      `InstallDir` (`SOFTWARE\Ubisoft\Launcher`).
+    - What that SDK checks before it opens a pipe is the next thing to look at.
+- **`daisy-daemon run` does the same:**
+  - It looks for `UbisoftGameLauncher.exe` next to `daisy-daemon.exe` first, then in the launcher's `InstallDir`, and
+    spawns it with exactly these flags.
+  - Game arguments after `--` are joined into one command line, then encoded. Arguments that are empty or contain
+    spaces or quotes are quoted.
+  - For `-gamelauncher_wait_handle` it creates an inheritable, manual-reset, unsignaled `CreateEventW` event
+    (`launch_gate.rs`). It **signals the event once the `game_start` grant has been written**
+    (`AppState::wait_start_granted` → `launch_gate::release_on_grant`), and the game starter then creates the game
+    process.
+  - **Fallback:** without `UbisoftGameLauncher.exe`, it spawns the game exe directly in the exe's directory, as before.
+  - **Overrides:**
+    - `DAISY_GAME_LAUNCHER=<path>` uses that launcher; `DAISY_GAME_LAUNCHER=off` forces the direct spawn.
+    - `DAISY_GAMELAUNCHER_WAIT_HANDLE=off` leaves out the wait handle.
+- **`login --cli` (fallback, not captured):** the same request with `Authorization: Basic base64(<email>:<password>)`;
+  when the account has 2FA the 200 answer has `ticket: null` and a `twoFactorAuthenticationTicket`, answered by
+  repeating the request with `Authorization: ubi_2fa_v1 t=<that ticket>` and `Ubi-2FaCode: <code>`. These are the
+  schemes UbiServices clients use in the wild; the real launcher never sends them (the web form does the equivalent),
+  and a direct password sign-in may meet a CAPTCHA the CLI can't answer.
+- **Refresh (`run`, not captured):** `Authorization: rm_v1 t=<rememberMeTicket>`, body `{"rememberMe":true}`; the answer
+  may carry a new `rememberMeTicket`, which replaces the stored one. `run` then asks demux for the game ticket with no
+  Steam proof (step 2 of the `ownership_service` exchange is skipped).
 - **Dead ends (live runs before the capture):** `22.9`/`22.7`/`22.2.5` under Connect's id → `401 Steam ticket is invalid`;
   the same under Siege's id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` → `403 The operation is not allowed`.
 - **Siege's own ticket:** the game's `InitRsp.8` is a different, ≈684-character JWE (`{"enc":"A128CBC","int":"HS256",
   "typ":"JWE",…}`), not the ≈3.5k-character launcher ticket. It comes from demux (see below), and daisy-daemon fetches it
   there after sign-in (`dmx.rs`); if that fails, the game gets the launcher ticket instead.
-  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`;
-  daisy-daemon sends it too. The rest of `InitRsp.11`–`23` in `siege-1`: `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
+  The real launcher also hands the game Siege's app id `e3d5ea9e-50bd-43b7-88bf-39794f4e3d40` as `InitRsp.22 {1: <id>}`.
+  Without it the game can't use UbiServices: UNO (3352) logged `Request Stats Operation failed, netResult
+  UbiServicesAsyncResultFailure` when 22 was missing. daisy-daemon takes the app id from demux's owned-games list (see
+  [Owned games](#owned-games-ownership_service-initializersp)) for any product, and falls back to its built-in table
+  (Siege only) when demux is off or the list has no app id. The rest of `InitRsp.11`–`23` in `siege-1`: `11 {1: 0}`, `12: 0`, `14 {1: 0}`,
   `15 {1: 1, 2: 3}`, `16 {1: int, 2: int, 3: 1065353216 (= 1.0f)}`, `17 {1: <savegame dir>}`,
   `18 {1: repeated UUIDs, 2: 1}`, `19 {1: 1, 2: 0}`, `20 {2: 1}`, `21 {1: repeated UUIDs, 2: 1}`, `22 {1: app id}`,
   `23` empty. Meanings are unknown except 17 and 22.
 - **`InitRsp.17` (savegame directory):** a nested message `{1: string}` (107 bytes captured: `0a 69` + 105 characters),
   not a plain string: `C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/<Account.1>/1843/`. That is
   the launcher's install directory with forward slashes, `savegames/`, the same UUID as `InitRsp.2.1` (the profile
-  id), the product id, and a trailing slash. daisy-daemon sends `<its own directory>/savegames/<profile id>/<product>/`
-  (it sits at `upc.exe`'s path, so that is the same directory; `DAISY_LAUNCHER_DIR` overrides it). It creates the
+  id), the product id, and a trailing slash. In launcher mode daisy-daemon sends `<its own directory>/savegames/<profile
+  id>/<product>/` (it sits at `upc.exe`'s path, so that is the same directory; `DAISY_LAUNCHER_DIR` overrides it). In
+  `run` mode: `DAISY_LAUNCHER_DIR` if set; else the Ubisoft launcher's install directory (registry `InstallDir`) if
+  `<it>/savegames/<profile id>/<product>/` already exists, so someone switching from Ubisoft Connect keeps their saves
+  (UNO started as a new player when pointed elsewhere); else `%LOCALAPPDATA%\daisy` (`DAISY_DATA_DIR`). It creates the
   directory before replying (best effort; a failure is logged and the path is still sent). The id must be letters,
   digits and `-`, or 17 is left out. daisy-daemon also sends 11, 12, 14, 15, 19 and 20 with the captured values. It
   leaves out 16 (looks machine-specific), 18 and 21 (UUID lists of unknown meaning) and 23.
@@ -291,12 +404,141 @@ taken) or its accept loop fails, that is logged and the game pipes keep running 
 
 Example: `{"type":"OverlayShowRequested","section":1,"game_pid":7084}` ← daemon; `{"type":"SetOverlayOpen","open":true}` → daemon.
 
+## Denuvo (`uplay_aux_ipc_pipe_`)
+Client: Ubisoft's `uplay_aux_r164.dll` (`uplay_aux_r1.dll` for 32-bit games), loaded by Denuvo-protected games. UNO
+(`daisy-daemon run 3352`) connects the moment `UNO.exe` starts, sends `InitReq` and **blocks until it is answered** —
+the reason this pipe is now always served (it used to be an accept-and-log stub). daisy-daemon: `crate::uplay_aux`.
+
+### Schema (`mg.protocol.uplayauxdll`)
+Decoded from the `FileDescriptorProto` embedded in `uplay_aux_r164.dll` (`proto_uplayauxdll/UplayAuxDll.proto`, file
+offset `0xf37f0`, 1816 bytes, launcher build of 2026-11-18). Exact, not inferred. Same framing as every pipe.
+
+```proto
+syntax = "proto2";
+package mg.protocol.uplayauxdll;
+
+message DevArgs { optional bool uatOnly = 1; }
+message InitReq { required uint32 uplayId = 1; optional DevArgs devArgs = 2; }
+message InitRsp { required InitResult result = 1; optional uint32 uplayPID = 2; repeated uint32 addonsToValidate = 3; }
+
+message InvalidateCachedTokenReq {}
+message GetCachedOrFreshTokenReq { required bytes requestToken = 2; required bool secureDlcEnabled = 3; }
+message GetBurnTicketReq         { required bytes requestToken = 2; }
+message GetCachedOrFreshTokenRsp {
+  required OperationResult result = 2; optional uint32 errorCode = 3;
+  optional bytes gameToken = 4; optional bytes ownershipList = 5;
+}
+message GetBurnTicketRsp {
+  required OperationResult result = 2; optional uint32 errorCode = 3;
+  optional bytes burnTicket = 4; optional uint64 gracePeriodSec = 5;
+}
+message ActivateReq {
+  optional InvalidateCachedTokenReq invalidateCachedTokenReq = 1;
+  optional GetCachedOrFreshTokenReq getCachedOrFreshTokenReq = 2;
+  optional GetBurnTicketReq getBurnTicketReq = 3;
+}
+message ActivateRsp {   // no field 1: InvalidateCachedTokenReq has no response message
+  optional GetCachedOrFreshTokenRsp getCachedOrFreshTokenRsp = 2;
+  optional GetBurnTicketRsp getBurnTicketRsp = 3;
+}
+message Req { optional uint32 requestId = 1; optional InitReq initReq = 2; optional ActivateReq activateReq = 3; }
+message Rsp { optional uint32 requestId = 1; optional InitRsp initRsp = 2; optional ActivateRsp activateRsp = 3; }
+
+enum OperationResult { ok = 1; invalidArgument = 2; connectionError = 3; }
+enum InitResult { InitResult_Success = 1; InitResult_Failure = 2; InitResult_ReconnectRequired = 3; }
+enum ErrorType {   // declared, referenced by no field; errorCode most likely carries it
+  ErrorType_ActivationLimitExceeded = 1; ErrorType_ActivationFailed = 2; ErrorType_NoOnlineConnection = 3;
+  ErrorType_NoOwnership = 4; ErrorType_Timeout = 5; ErrorType_InternalServerError = 6; ErrorType_ErrorDetailCodeOnly = 7;
+}
+```
+
+UNO's first frame (payload, 7 bytes): `08 01 12 03 08 98 1a` = `Req { requestId: 1, initReq { uplayId: 3352 } }`.
+
+### What daisy-daemon answers
+- `InitReq` → `Rsp { requestId, initRsp { result: Success, uplayPID: <daemon pid>, addonsToValidate: [] } }`, at once (no
+  sign-in wait). A `uplayId` other than the daemon's product is logged and accepted.
+- `GetCachedOrFreshTokenReq` → the cached game token for this `uplayId` if the same `requestToken`/`secureDlcEnabled`
+  was answered before, else asks the `DenuvoProvider` (and caches a success; failures aren't cached).
+- `GetBurnTicketReq` → asks the `DenuvoProvider` (never cached).
+- `InvalidateCachedTokenReq` → drops the cached token, replies `activateRsp {}` (empty; see open questions).
+- With demux disabled the provider is `NoDenuvo`: `result: connectionError, errorCode: 3` (`NoOnlineConnection`),
+  without waiting for a sign-in. With demux it is `DmxDenuvoProvider` (below), which gets the UbiServices session
+  (waiting up to the `InitReq` timeout for it) plus `uplayId`, `requestToken` and `secureDlcEnabled`.
+- Every `Rsp` echoes `requestId`. Undecodable/empty requests are logged (length only — tokens are secrets) and skipped.
+- An open aux connection counts as a game connection for the idle-exit timer.
+
+### Demux side: `GetOwnershipToken` + `denuvo_service` (captured)
+Cold-cache UNO launch through the real launcher, `captures/uno-denuvo-cold.jsonl` (`sniff_http.py`; secrets reduced to
+their lengths). The launcher's demux connection is long-lived: `ownership_service` was already open (conn 2) and
+initialized (`InitializeReq`, L38 → L41) and had served the game ticket (`14`→`13`, L74/L75) before activation.
+
+| Line | Dir | Demux frame (payload len) | Meaning |
+|---|---|---|---|
+| L50 | out | `1 {1: 3, 3 {2: "denuvo_service"}}` (22) | open `denuvo_service` (demux request 3) |
+| L58 | in | `1 {1: 3, 3 {1: 3, 2: 1}}` (10) | opened: connection 3 |
+| L85 | out | `2 {1 {1: 2, 2: be32(1 {1: 3, 28 {1: 3352}, 30: <ticket, 3518>, 31: <session id>})}}` (3587) | `GetOwnershipToken` on `ownership_service` |
+| L86 | in | `2 {1 {1: 2, 2: be32(1 {1: 3, 27 {1: 1, 2: <JWE, 957>, 3: 1796412111}})}}` (992) | result 1, ownership token, expiry (unix s, +15 min) |
+| L87 | out | `2 {1 {1: 3, 2: be32(1 {1: 1, 2 {1: <ownership token, 957>, 2: <requestToken, 1704>}})}}` (2690) | game token request on `denuvo_service` |
+| L88 | in | `2 {1 {1: 3, 2: be32(1 {1: 1, 3 {1: <game token, 2356>}})}}` (2382) | the game token |
+
+So `ownership_service` gains `OwnershipReq.28 {1: product}` → `OwnershipRsp.27 {1: result, 2: token, 3: expiry}`, carrying
+`30`/`31` (UbiServices ticket and session id) like the other authenticated ownership requests; and `denuvo_service` is
+`Upstream {1: Req {1: id, 2 {1: ownership token, 2: requestToken}}}` → `Downstream {1: Rsp {1: id, 3 {1: game token}}}`.
+`requestToken` is the `uplay_aux` `GetCachedOrFreshTokenReq.requestToken`, passed through unchanged; the game token goes
+back as `GetCachedOrFreshTokenRsp.gameToken`. Both blobs were printable (the sniffer labelled them `str`).
+
+daisy-daemon (`dmx::fetch_denuvo_token`, `DmxDenuvoProvider`, enabled with demux — `DAISY_DMX_ADDR` not `off` — in
+launcher mode and in `run`): a fresh demux connection per activation; authenticate (request 0), open `ownership_service`
+(1) and `denuvo_service` (2), `InitializeReq` (ownership 1, as the real connection always is first), `GetOwnershipToken`
+(ownership 2), then the denuvo request (denuvo 1). The tests check that placeholders of the captured lengths encode to
+exactly the captured frame lengths (`tests/dmx_denuvo.rs`).
+
+### Still not captured
+1. **Failures**: `denuvo_service`'s and `GetOwnershipToken`'s error layouts (only success seen: `Rsp.3` with no result
+   field). daisy-daemon treats a missing token as a refusal and tells the DLL `connectionError` with `errorCode`
+   `NoOwnership` (ownership token refused), `ActivationFailed` (no game token), `NoOnlineConnection`/`Timeout`
+   (transport) or `InternalServerError` (auth/open/protocol). The real launcher's mapping is a guess.
+2. **Burn tickets** (`GetBurnTicketReq`): never captured; daisy-daemon answers `connectionError` / `ActivationFailed`
+   without asking demux.
+3. **`ownershipList`** (`secureDlcEnabled: true` games): UNO's exchange had none; we send none.
+4. Warm cache: whether the launcher reuses the ownership token until its expiry (we fetch a fresh one per activation;
+   game tokens are cached per `uplayId` + `requestToken` in `uplay_aux`).
+5. Whether the launcher replies to `InvalidateCachedTokenReq` (we send an empty `ActivateRsp`), and what
+   `InitRsp.uplayPID`/`addonsToValidate` it sends (`sniff.py` on the pipe would show it). The DLL imports
+   `GetNamedPipeServerProcessId`, `OpenProcessToken`/`GetTokenInformation` and has a `WindowsSecureFileToken` class: it
+   probably checks the pipe server against `uplayPID`, maybe the server binary too; a signature check would fail for
+   daisy-daemon and is untested.
+
+## Owned games (`ownership_service` `InitializeRsp`)
+`captures/uno-denuvo.jsonl` L41 (≈139 KB): `OwnershipRsp.2 = InitializeRsp {1: 1, 2: OwnedGames, 3 {…}, 5: 0, 6: 0}`,
+`OwnedGames {1: OwnedGame}` repeated (413 entries). UNO's entry:
+
+```
+1: 3352  2: ""  3: 0  5: 3352  6..12: 0/""  13: 3  16: [3765, 3766, 3776, …] (product associations / DLC)
+17: <1963 bytes>  18: 0  19: 3352  20: 1  21: <40 hex chars>  22: ""  23: 0  24: ""  25: 21585
+26 {1: 21585, 2: <11 chars>}  27: 3674  28: 656  29: 0  30: <uuid>  31: <uuid>  33, 36..39: 0  41 {1: <uuid>, 2..4: ""}
+```
+
+Field 17 is the product's configuration YAML: the sniffer labels any multi-line string `bytes`, so it shows as bytes.
+Fields 30 and 31 are UUIDs, most likely the UbiServices space and app ids, but the sniffer redacts every UUID on the
+demux stream, so the capture can't say which is which. daisy-daemon reads the app id from the YAML's `app_id:` line
+first, and only falls back to field 31 (the community ownership schema's `ubiservices_app_id`). It logs both
+candidates (`demux: game's UbiServices app id`, with `source`, `field30`, `field31`) so a live run can confirm. App and
+space ids are public identifiers, not secrets. The list is decoded on its own, after the `InitializeRsp`, so a field we
+mis-typed can only cost the app id, never the game ticket. Only fields 1, 17, 30 and 31 are declared; every captured
+entry uses the same wire types for them.
+
+`ProductRsp` (UNO sent three `ProductReq`s after `InitReq`) lists only the running product
+(`ProductEntry::base_game(<product id>)`, 3352 for UNO, never Siege's id); its DLC (`OwnedGame.16`) isn't listed.
+
 ## Needs dmx?
 - Ticket (`InitRsp.8`): UbiServices session from the Steam ticket — **no dmx**.
 - Account info (`InitRsp.2`): UbiServices profile — **no dmx**.
 - Owned products (`InitRsp.5`, `ProductRsp`) and CD keys (`InitRsp.6`): come from the launcher's **ownership** service (dmx) in the real client. **Open question:** does Siege work if these list only 1843 (or a cached list), with no CD keys?
 - Avatars: public Ubisoft avatar CDN by profile id (confirmed, see [Avatars](#avatars)), so **no dmx**.
 - Store catalogue: could be an empty list if Siege accepts it (Steam copies buy through Steam anyway) — **open question**.
+- Denuvo game tokens (`uplay_aux_ipc_pipe_`): `ownership_service` `GetOwnershipToken` + `denuvo_service` — **dmx needed**
+  for Denuvo games (implemented), see [Denuvo](#denuvo-uplay_aux_ipc_pipe_). Burn tickets: uncaptured.
 
 ## Open questions (for phase 2)
 1. Exact UbiServices call to turn the Steam ticket(s) from the handshake into a session — endpoint and `steam t=` scheme now known to be parsed; the game's app id (not Connect's) and which of `22.2`/`22.7`/`22.9` succeeds still to confirm live (see above).
@@ -305,7 +547,8 @@ Example: `{"type":"OverlayShowRequested","section":1,"game_pid":7084}` ← daemo
 4. What `InitRsp.9` is.
 5. Whether `TicketPush` (ticket refresh) is sent during long sessions — capture was ~1 minute.
 6. ~~Avatar pixel format and size layout~~ — answered: BGRA, no size fields (see [Avatars](#avatars)). Sizes `1`/`3` unseen.
-7. Whether any of the unused pipes must exist for Siege or `UbisoftGameLauncher` to proceed.
+7. Whether any of the unused pipes must exist for Siege or `UbisoftGameLauncher` to proceed (`uplay_aux_ipc_pipe_` must, for
+   Denuvo games: now served).
 
 ## Sniffer blind spots
 The sniffer sees `ReadFile`/`WriteFile` and completions via `GetOverlappedResult(Ex)` / `GetQueuedCompletionStatus(Ex)`.

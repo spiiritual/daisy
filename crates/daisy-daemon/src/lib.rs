@@ -1,17 +1,28 @@
 //! daisy-daemon (formerly upc-lite): answers Siege's Ubisoft launcher pipes without the real launcher, and serves
 //! the Daisy control pipe for `daisy-app`.
 
+pub mod accounts;
 pub mod auth;
 pub mod avatars;
 pub mod cli;
+pub mod commands;
+#[cfg(windows)]
+pub mod console;
 pub mod dmx;
 pub mod framing;
+pub mod games;
 pub mod handler;
+#[cfg(windows)]
+pub mod launch_gate;
 pub mod lifecycle;
 pub mod overlay;
 pub mod overlay_proto;
 pub mod pipes;
 pub mod proto;
+pub mod uplay_aux;
+#[cfg(windows)]
+pub mod webview_login;
+pub mod weblogin;
 
 use std::ffi::OsString;
 
@@ -21,6 +32,13 @@ pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 /// Setting `name`: `DAISY_<name>`, else the pre-rename `UPC_LITE_<name>`.
 pub fn env_var_os(name: &str) -> Option<OsString> {
     std::env::var_os(format!("DAISY_{name}")).or_else(|| std::env::var_os(format!("UPC_LITE_{name}")))
+}
+
+/// Daisy's own data directory: `DAISY_DATA_DIR`, else `%LOCALAPPDATA%\daisy`.
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    env_var_os("DATA_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("daisy")))
 }
 
 /// [`env_var_os`] as a `String`; a value that isn't valid Unicode counts as unset.

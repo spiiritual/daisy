@@ -39,6 +39,7 @@ impl AuthProvider for FakeAuth {
             session_id: "sess".into(),
             expiration: None,
             game_ticket: None,
+            game_app_id: None,
         })
     }
 }

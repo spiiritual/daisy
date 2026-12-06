@@ -147,3 +147,47 @@ async fn lifecycle_startup_timeout_respects_api_process_only_game() {
     let r = tokio::time::timeout(ms(400), wait_for_exit(&st, ms(100), ms(150), ms(10))).await;
     assert!(r.is_err(), "a connected game process is not 'no game connected'");
 }
+
+/// `run` after its child exits: a plain exit (no `game_start`) ends quickly, but once `UbisoftGameLauncher.exe` has
+/// sent `game_start` the daemon waits for the game like launcher mode does (live: UNO.exe → UbisoftGameLauncher.exe,
+/// and a 10 s "relaunch" wait used to quit before UNO itself connected).
+#[tokio::test]
+async fn lifecycle_after_child_exit_waits_for_a_launcher_handoff() {
+    use daisy_daemon::framing::write_frame;
+    use daisy_daemon::handler::handle_game_start;
+    use daisy_daemon::lifecycle::wait_after_child_exit;
+    use daisy_daemon::proto::GameStartIn;
+    use prost::Message;
+    let ms = Duration::from_millis;
+
+    // No hand-off: exit after the quick timeout.
+    let st = state();
+    let r = tokio::time::timeout(ms(2000), wait_after_child_exit(&st, ms(100), ms(5000), ms(5000), ms(10))).await;
+    assert_eq!(r.unwrap(), ExitReason::NoGameConnected);
+
+    // A game_start arrives: the quick timeout no longer applies.
+    let st = state();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let gs = tokio::spawn(handle_game_start(server, st.clone()));
+    write_frame(&mut client, &GameStartIn::default().encode_to_vec()).await.unwrap();
+    for _ in 0..100 {
+        if st.game_start_seen() {
+            break;
+        }
+        tokio::time::sleep(ms(10)).await;
+    }
+    assert!(st.game_start_seen());
+    let early = tokio::time::timeout(ms(400), wait_after_child_exit(&st, ms(100), ms(150), ms(5000), ms(10))).await;
+    assert!(early.is_err(), "the launcher is starting the game: keep the pipes up");
+
+    // The game connects, then leaves: exit after the hand-off grace.
+    let (ipc_client, ipc_server) = tokio::io::duplex(1024);
+    let ipc = tokio::spawn(handle_ipc(ipc_server, st.clone()));
+    tokio::time::sleep(ms(20)).await;
+    drop(ipc_client);
+    ipc.await.unwrap().unwrap();
+    let r = tokio::time::timeout(ms(2000), wait_after_child_exit(&st, ms(100), ms(150), ms(5000), ms(10))).await;
+    assert_eq!(r.unwrap(), ExitReason::GameExited);
+    drop(client);
+    gs.await.unwrap().unwrap();
+}

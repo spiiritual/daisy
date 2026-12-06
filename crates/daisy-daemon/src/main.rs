@@ -1,5 +1,6 @@
-//! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves Siege's pipes and the Daisy
-//! control pipe.
+//! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
+//! control pipe. Run directly, it also signs in Ubisoft accounts and starts installed non-Steam games
+//! (`login`, `accounts`, `games`, `run`; see [`daisy_daemon::cli::USAGE`]).
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -13,12 +14,18 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
+use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
-use daisy_daemon::dmx::DmxClient;
-use daisy_daemon::cli::Cli;
+use daisy_daemon::cli::{AccountsCommand, Cli, Command, RunArgs, USAGE};
+use daisy_daemon::commands;
+use daisy_daemon::console::{ensure_console, StdioPrompter};
+use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider};
+use daisy_daemon::games::{self, WindowsInstallRegistry};
+use daisy_daemon::{weblogin, webview_login};
 use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
 use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
-use daisy_daemon::lifecycle::{wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
+use daisy_daemon::launch_gate::{self, WaitEvent};
+use daisy_daemon::lifecycle::{wait_after_child_exit, wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
 use daisy_daemon::pipes::{self, PipeNames};
 use daisy_daemon::proto::SIEGE_PRODUCT_ID;
 use daisy_daemon::{env_var, env_var_os};
@@ -82,12 +89,55 @@ fn claim_single_instance(sid: u32) -> bool {
     unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
 }
 
-async fn run(cli: Cli, sid: u32) -> ExitCode {
+/// The demux client `DAISY_DMX_ADDR` asks for (production by default; `off` disables it).
+fn dmx_from_env() -> Option<DmxClient> {
+    match env_var("DMX_ADDR").as_deref() {
+        Some("off") => {
+            tracing::warn!(
+                "demux disabled (DAISY_DMX_ADDR / UPC_LITE_DMX_ADDR = off): the game gets the launcher ticket and no Denuvo activation"
+            );
+            None
+        }
+        Some(addr) => match addr.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
+            Some((host, port)) => Some(DmxClient::tls(host, port)),
+            None => {
+                tracing::error!(%addr, "DAISY_DMX_ADDR / UPC_LITE_DMX_ADDR must be host:port or off; demux disabled");
+                None
+            }
+        },
+        None => Some(DmxClient::production()),
+    }
+}
+
+/// The demux game-ticket provider (`InitRsp.8`), if demux is enabled.
+fn game_tickets_from_env() -> Option<Arc<dyn GameTicketProvider>> {
+    dmx_from_env().map(|c| Arc::new(c) as Arc<dyn GameTicketProvider>)
+}
+
+/// Denuvo activation (`uplay_aux_ipc_pipe_`) through demux when it is enabled; without it, activation reports offline.
+fn with_denuvo_from_env(state: AppState) -> AppState {
+    match dmx_from_env() {
+        Some(c) => state.with_denuvo(Arc::new(DmxDenuvoProvider::new(c))),
+        None => state,
+    }
+}
+
+/// UbiServices under the configured base URL and application id (`DAISY_UBI_URL`, `DAISY_UBI_APP_ID`).
+fn ubiservices(product_id: u32) -> Arc<UbiServicesAuth> {
     let base = env_var("UBI_URL").unwrap_or_else(|| UBISERVICES_URL.into());
-    let product_id = cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID);
     let app_id = env_var("UBI_APP_ID").unwrap_or_else(|| UBI_APP_ID_CONNECT.into());
     tracing::info!(product_id, %app_id, "UbiServices application id");
-    let auth = Arc::new(UbiServicesAuth::new(base, app_id));
+    Arc::new(UbiServicesAuth::new(base, app_id))
+}
+
+/// Launcher mode's savegame root: `DAISY_LAUNCHER_DIR`, else daisy-daemon's own directory (it sits at `upc.exe`'s
+/// path, so that is the real launcher's directory, like the real upc.exe's saves).
+fn launcher_mode_dir() -> Option<PathBuf> {
+    env_var_os("LAUNCHER_DIR").map(PathBuf::from).or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))
+}
+
+/// The shared pipe state for `product_id`: avatars as configured, saves under `launcher_dir/savegames/`.
+fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<PathBuf>) -> AppState {
     let avatars: Arc<dyn AvatarProvider> = match env_var("AVATAR_URL").as_deref() {
         Some("off") => {
             tracing::warn!("avatars disabled (DAISY_AVATAR_URL / UPC_LITE_AVATAR_URL = off)");
@@ -97,23 +147,20 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
         None => Arc::new(CdnAvatarProvider::new(AVATAR_CDN_URL)),
     };
     let mut state = AppState::new(auth, avatars, product_id);
-    // Saves go under the launcher's own directory (`InitRsp.17`), like the real upc.exe's.
-    let launcher_dir = env_var_os("LAUNCHER_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from));
     match launcher_dir {
         Some(dir) => state = state.with_launcher_dir(dir),
         None => tracing::warn!("cannot locate daisy-daemon's directory; the game gets no savegame directory"),
     }
-    match env_var("DMX_ADDR").as_deref() {
-        Some("off") => tracing::warn!("demux disabled (DAISY_DMX_ADDR / UPC_LITE_DMX_ADDR = off): the game gets the launcher ticket"),
-        Some(addr) => match addr.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?))) {
-            Some((host, port)) => state = state.with_game_tickets(Arc::new(DmxClient::tls(host, port))),
-            None => tracing::error!(%addr, "DAISY_DMX_ADDR / UPC_LITE_DMX_ADDR must be host:port or off; demux disabled"),
-        },
-        None => state = state.with_game_tickets(Arc::new(DmxClient::production())),
+    state
+}
+
+async fn run(cli: Cli, sid: u32) -> ExitCode {
+    let product_id = cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID);
+    let mut state = app_state(ubiservices(product_id), product_id, launcher_mode_dir());
+    if let Some(p) = game_tickets_from_env() {
+        state = state.with_game_tickets(p);
     }
-    let state = Arc::new(state);
+    let state = Arc::new(with_denuvo_from_env(state));
 
     let (stop, stop_rx) = watch::channel(false);
     let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, cli.bind_stub_pipes));
@@ -121,11 +168,7 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     let code = tokio::select! {
         r = &mut server => {
             // The server task is finished; return without awaiting its handle again.
-            return match r {
-                Ok(Ok(())) => { tracing::info!("pipe server stopped"); ExitCode::SUCCESS }
-                Ok(Err(e)) => { tracing::error!(error = %e, "pipe server failed"); ExitCode::FAILURE }
-                Err(e) => { tracing::error!(error = %e, "pipe server panicked"); ExitCode::FAILURE }
-            };
+            return server_result(r);
         }
         reason = wait_for_exit(&state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
             tracing::info!(?reason, "exiting");
@@ -143,10 +186,303 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     code
 }
 
+fn server_result(r: Result<std::io::Result<()>, tokio::task::JoinError>) -> ExitCode {
+    match r {
+        Ok(Ok(())) => { tracing::info!("pipe server stopped"); ExitCode::SUCCESS }
+        Ok(Err(e)) => { tracing::error!(error = %e, "pipe server failed"); ExitCode::FAILURE }
+        Err(e) => { tracing::error!(error = %e, "pipe server panicked"); ExitCode::FAILURE }
+    }
+}
+
+/// After the game process we started exits, how long the pipes stay up in case it relaunched itself (a relaunched
+/// process isn't our child, but it reconnects to the pipes). A hand-off to `UbisoftGameLauncher.exe` (a `game_start`
+/// request) gets launcher mode's longer timeouts instead; see [`wait_after_child_exit`].
+const RELAUNCH_GRACE: Duration = Duration::from_secs(10);
+
+/// `run <product_id>`: sign in from the stored account, serve the pipes already signed in, start the game and exit
+/// when it's gone.
+async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
+    let store = match account_store() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let auth = ubiservices(args.product_id);
+    let tickets = game_tickets_from_env();
+    let prepared = match commands::prepare_run(&args, &store, auth.as_ref(), tickets.as_deref(), &WindowsInstallRegistry).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "run: cannot start the game");
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(
+        product_id = prepared.product_id,
+        account = %prepared.account.profile_id,
+        exe = %prepared.executable.display(),
+        has_game_ticket = prepared.session.game_ticket.is_some(),
+        "run: signed in; starting the game"
+    );
+    // Saves: the Ubisoft launcher's existing ones for this profile + product if there are any, else
+    // %LOCALAPPDATA%\daisy\savegames (never next to the binary, which for a dev build is target\).
+    let save_root = commands::run_launcher_dir(
+        env_var_os("LAUNCHER_DIR").map(PathBuf::from),
+        games::ubisoft_launcher_dir(),
+        daisy_daemon::data_dir(),
+        &prepared.session.profile_id,
+        prepared.product_id,
+    );
+    let state = Arc::new(with_denuvo_from_env(app_state(auth, prepared.product_id, save_root)).with_session(prepared.session.clone()));
+
+    let (stop, stop_rx) = watch::channel(false);
+    let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, args.bind_stub_pipes));
+
+    // Like the real upc.exe: hand the game to UbisoftGameLauncher.exe, which does the game_start handshake and starts
+    // it. Only without one is the game's exe started directly.
+    let game_launcher = game_launcher();
+    let wait_event = game_launcher.as_ref().and_then(|_| wait_event()).map(Arc::new);
+    let plan = commands::plan_launch(&prepared, game_launcher.as_deref(), wait_event.as_deref().map(WaitEvent::value));
+    tracing::info!(
+        program = %plan.program.display(),
+        via_game_launcher = plan.via_game_launcher,
+        wait_handle = ?wait_event.as_deref().map(WaitEvent::value),
+        "run: starting"
+    );
+    // The game starter blocks on the wait handle right before it creates the game process: release it once the
+    // game_start grant has gone out, as upc.exe does. Without this it waits forever.
+    if let Some(event) = wait_event.clone() {
+        launch_gate::release_on_grant(state.clone(), event);
+    }
+    let mut child = match tokio::process::Command::new(&plan.program).args(&plan.args).current_dir(&plan.current_dir).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!(error = %e, program = %plan.program.display(), "run: cannot start the game");
+            eprintln!("error: cannot start {}: {e}", plan.program.display());
+            let _ = stop.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+            return ExitCode::FAILURE;
+        }
+    };
+    tracing::info!(pid = ?child.id(), "run: game started");
+
+    let code = tokio::select! {
+        r = &mut server => return server_result(r),
+        status = child.wait() => {
+            tracing::info!(?status, "run: game process exited; waiting in case it relaunched itself or handed off to the launcher");
+            tokio::select! {
+                r = &mut server => return server_result(r),
+                reason = wait_after_child_exit(&state, RELAUNCH_GRACE, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_millis(500)) => {
+                    tracing::info!(?reason, "run: exiting");
+                    ExitCode::SUCCESS
+                }
+                Ok(()) = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
+            }
+        }
+        reason = wait_for_exit(&state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
+            tracing::info!(?reason, "run: game pipes idle; exiting");
+            ExitCode::SUCCESS
+        }
+        Ok(()) = tokio::signal::ctrl_c() => {
+            tracing::info!("Ctrl+C; exiting");
+            ExitCode::SUCCESS
+        }
+    };
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    code
+}
+
+/// `UbisoftGameLauncher.exe`: `DAISY_GAME_LAUNCHER` (a path, or `off` to start games directly), else the one next to
+/// daisy-daemon (it sits at `upc.exe`'s path), else the one in the Ubisoft launcher's install directory.
+fn game_launcher() -> Option<PathBuf> {
+    match env_var_os("GAME_LAUNCHER") {
+        Some(v) if v == "off" => {
+            tracing::warn!("UbisoftGameLauncher.exe disabled (DAISY_GAME_LAUNCHER=off): starting the game directly");
+            return None;
+        }
+        Some(v) => {
+            let p = PathBuf::from(v);
+            if p.is_file() {
+                return Some(p);
+            }
+            tracing::warn!(path = %p.display(), "DAISY_GAME_LAUNCHER does not exist; looking in the usual places");
+        }
+        None => {}
+    }
+    let mut dirs = Vec::new();
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        dirs.push(d);
+    }
+    dirs.extend(games::ubisoft_launcher_dir());
+    let found = commands::find_game_launcher(&dirs);
+    if found.is_none() {
+        tracing::warn!(searched = ?dirs, "no UbisoftGameLauncher.exe found; starting the game directly");
+    }
+    found
+}
+
+/// The `-gamelauncher_wait_handle` event, like the real upc.exe passes; signalled once `game_start` is granted.
+/// `DAISY_GAMELAUNCHER_WAIT_HANDLE=off` leaves the flag out (the game starter then starts the game without waiting).
+fn wait_event() -> Option<WaitEvent> {
+    if env_var("GAMELAUNCHER_WAIT_HANDLE").as_deref() == Some("off") {
+        return None;
+    }
+    WaitEvent::new()
+        .inspect_err(|e| tracing::warn!(error = %e, "cannot create the game starter's wait handle; leaving it out"))
+        .ok()
+}
+
+fn account_store() -> Result<AccountStore<CredentialManager>, ExitCode> {
+    match default_index_path() {
+        Some(path) => Ok(AccountStore::new(path, CredentialManager)),
+        None => {
+            eprintln!("error: cannot locate %LOCALAPPDATA% for the account index");
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn report<T>(r: Result<T, impl std::fmt::Display>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::error!(error = %e, "command failed");
+            eprintln!("error: {e}");
+            None
+        }
+    }
+}
+
+fn new_runtime() -> Option<tokio::runtime::Runtime> {
+    match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(rt) => Some(rt),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot start async runtime");
+            None
+        }
+    }
+}
+
+/// The direct-use subcommands. Everything printed for the person goes to stdout/stderr; the log gets no emails,
+/// passwords or tickets.
+fn direct(cmd: Command) -> ExitCode {
+    let ok = |b: bool| if b { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    match cmd {
+        Command::Help => {
+            ensure_console(false);
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Command::Games => {
+            ensure_console(false);
+            let Some(list) = report(games::discover(&WindowsInstallRegistry)) else { return ExitCode::FAILURE };
+            print!("{}", commands::format_games(&list));
+            ExitCode::SUCCESS
+        }
+        Command::Accounts(action) => {
+            ensure_console(false);
+            let store = match account_store() {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            match action {
+                AccountsCommand::List => {
+                    let Some(list) = report(store.list()) else { return ExitCode::FAILURE };
+                    print!("{}", commands::format_accounts(&list));
+                    ExitCode::SUCCESS
+                }
+                AccountsCommand::Default(sel) => ok(report(store.set_default(&sel))
+                    .map(|a| println!("Default account: {} ({})", a.display_name, a.profile_id))
+                    .is_some()),
+                AccountsCommand::Remove(sel) => ok(report(store.remove(&sel))
+                    .map(|a| println!("Removed {} ({}) and its saved sign-in.", a.display_name, a.profile_id))
+                    .is_some()),
+            }
+        }
+        Command::Login { cli: false, .. } => {
+            ensure_console(false);
+            let store = match account_store() {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            println!("Opening Ubisoft's sign-in page in a new window…");
+            // On this (main) thread, before any runtime: the window's thread must be a COM single-threaded apartment.
+            let capture = match webview_login::sign_in(&weblogin::login_url()) {
+                Ok(Some(c)) => c,
+                Ok(None) => {
+                    eprintln!("The sign-in window was closed before signing in; nothing was saved.");
+                    return ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "web login unavailable");
+                    eprintln!("error: {e}");
+                    eprintln!("You can sign in at the prompt instead: daisy-daemon login --cli");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let auth = ubiservices(0);
+            let r = rt.block_on(commands::complete_web_login(auth.as_ref(), &store, &capture));
+            ok(report(r)
+                .map(|a| {
+                    let default = if a.default { " (default)" } else { "" };
+                    println!("Signed in as {} ({}){default}.", a.display_name, a.profile_id);
+                })
+                .is_some())
+        }
+        Command::Login { cli: true, email } => {
+            ensure_console(true);
+            let store = match account_store() {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let auth = ubiservices(0);
+            let r = rt.block_on(commands::login(auth.as_ref(), &store, email, &mut StdioPrompter));
+            ok(report(r)
+                .map(|a| {
+                    let default = if a.default { " (default)" } else { "" };
+                    println!("Signed in as {} ({}){default}.", a.display_name, a.profile_id);
+                })
+                .is_some())
+        }
+        Command::Run(args) => {
+            let sid = match pipes::current_session_id() {
+                Ok(sid) => sid,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot determine Windows session id");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if !claim_single_instance(sid) {
+                tracing::error!(sid, "run: daisy-daemon is already serving this session");
+                eprintln!("error: another daisy-daemon is already running in this session");
+                return ExitCode::FAILURE;
+            }
+            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let code = rt.block_on(run_game(args, sid));
+            rt.shutdown_timeout(Duration::from_secs(1));
+            code
+        }
+        Command::Serve(_) => unreachable!("launcher mode is handled by main"),
+    }
+}
+
 fn main() -> ExitCode {
     let marker = std::hint::black_box(&LITE_MARKER);
     init_logging();
-    let cli = Cli::parse(std::env::args().skip(1));
+    let cli = match Command::parse(std::env::args().skip(1)) {
+        Ok(Command::Serve(cli)) => cli,
+        Ok(cmd) => {
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), command = ?CommandKind(&cmd), "daisy-daemon command");
+            return direct(cmd);
+        }
+        Err(e) => {
+            ensure_console(false);
+            eprintln!("error: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         marker = %String::from_utf8_lossy(marker),
@@ -172,14 +508,27 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot start async runtime");
-            return ExitCode::FAILURE;
-        }
-    };
+    let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
     let code = rt.block_on(run(cli, sid));
     rt.shutdown_timeout(Duration::from_secs(1));
     code
+}
+
+/// What a command is, for the log: never its arguments (an email may be among them).
+struct CommandKind<'a>(&'a Command);
+
+impl std::fmt::Debug for CommandKind<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Command::Serve(_) => write!(f, "serve"),
+            Command::Login { cli: false, .. } => write!(f, "login (web)"),
+            Command::Login { cli: true, .. } => write!(f, "login --cli"),
+            Command::Accounts(AccountsCommand::List) => write!(f, "accounts list"),
+            Command::Accounts(AccountsCommand::Default(_)) => write!(f, "accounts default"),
+            Command::Accounts(AccountsCommand::Remove(_)) => write!(f, "accounts remove"),
+            Command::Games => write!(f, "games"),
+            Command::Run(r) => write!(f, "run {}", r.product_id),
+            Command::Help => write!(f, "help"),
+        }
+    }
 }

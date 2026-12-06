@@ -40,11 +40,13 @@ struct Script {
     close_after_auth: bool,
     /// Never answer InitializeReq.
     stall_on_init: bool,
+    /// Send a real owned-games list (product 1843 configured with this app id) instead of an opaque blob.
+    owned_app_id: Option<&'static str>,
 }
 
 impl Script {
     fn ok() -> Self {
-        Self { auth_success: 1, open_success: 1, refuse_ticket: None, close_after_auth: false, stall_on_init: false }
+        Self { auth_success: 1, open_success: 1, refuse_ticket: None, close_after_auth: false, stall_on_init: false, owned_app_id: None }
     }
 }
 
@@ -97,10 +99,32 @@ fn ld(key: u8, body: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(body);
 }
 
-/// `1 {1: rid, 2 {1: 1, 2: <owned games>}}`, with a ≈140 KB owned-games blob like the real one.
-fn initialize_reply(rid: Option<u32>) -> Vec<u8> {
+/// `1 {1: rid, 2 {1: 1, 2: <owned games>}}`, with a ≈140 KB owned-games blob like the real one; or, with `app_id`, a
+/// decodable list in which product 1843's configuration names that app id.
+fn initialize_reply(rid: Option<u32>, app_id: Option<&str>) -> Vec<u8> {
+    let owned = match app_id {
+        None => vec![0x5a; 140_000],
+        Some(id) => {
+            let game = |product: u32, config: String| OwnedGame {
+                product_id: Some(product),
+                configuration: Some(config.into_bytes()),
+                uuid30: Some(b"11111111-2222-4333-8444-555555555555".to_vec()),
+                uuid31: None,
+            };
+            let games = (5000..5300).map(|p| game(p, format!("root:
+  name: l1
+  app_id: 99999999-8888-4777-8666-{p:012}
+")));
+            let games = games.chain([game(1843, format!("version: 2.0
+root:
+  name: l1
+  app_id: {id}
+"))]).collect();
+            OwnedGames { games }.encode_to_vec()
+        }
+    };
     let mut init = vec![0x08, 0x01];
-    ld(0x12, &[0x5a; 140_000], &mut init);
+    ld(0x12, &owned, &mut init);
     let mut rsp = vec![0x08];
     prost::encoding::encode_varint(u64::from(rid.unwrap_or(0)), &mut rsp);
     ld(0x12, &init, &mut rsp);
@@ -147,7 +171,7 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
                 if script.stall_on_init {
                     continue;
                 }
-                initialize_reply(rid)
+                initialize_reply(rid, script.owned_app_id)
             } else if req.steam_ownership.is_some() {
                 let r = OwnershipRsp { request_id: rid, steam_ownership: Some(ResultRsp { result: Some(1) }), ..Default::default() };
                 OwnershipDownstream { response: Some(r) }.encode_to_vec()
@@ -224,6 +248,17 @@ async fn fetches_the_game_ticket_like_the_launcher() {
     assert_eq!(t.game_ticket.clone().unwrap(), GameTicketReq { product_id: Some(1843), unknown2: Some(0), product_id_2: Some(1843) });
     assert_eq!((t.ubi_ticket.as_deref(), t.ubi_session_id.as_deref()), (Some(LAUNCHER_TICKET), Some(SESSION_ID)));
     assert!(seen.ownership_raw[2].windows(10).any(|w| w == [0x72, 0x08, 0x08, 0xb3, 0x0e, 0x10, 0x00, 0x18, 0xb3, 0x0e]));
+}
+
+#[tokio::test]
+async fn the_game_ticket_carries_the_app_id_from_the_owned_games_list() {
+    const SIEGE_APP: &str = "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40";
+    let (r, _, _) = run(Script { owned_app_id: Some(SIEGE_APP), ..Script::ok() }).await;
+    let t = r.unwrap();
+    assert_eq!((t.as_str(), t.app_id()), (GAME_TICKET, Some(SIEGE_APP)));
+    // An owned-games list we can't read costs the app id, never the ticket.
+    let (r, _, _) = run(Script::ok()).await;
+    assert_eq!(r.unwrap().app_id(), None);
 }
 
 #[tokio::test]

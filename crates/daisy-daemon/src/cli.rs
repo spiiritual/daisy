@@ -36,3 +36,200 @@ impl Cli {
         cli
     }
 }
+
+/// What daisy-daemon was asked to do. Launched by the Ubisoft launcher chain (as `upc.exe`) the arguments are
+/// launcher flags and it serves the pipes ([`Command::Serve`]); run by a user or a plugin, the first argument names a
+/// subcommand. Launcher flags all start with `-`, so the two never collide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Launcher mode: the flags as [`Cli::parse`] reads them.
+    Serve(Cli),
+    /// `login`: sign in with a Ubisoft account and store it. By default through Ubisoft's own web login page in a
+    /// one-time WebView2 window; `--cli` (or `--basic`) prompts for email, password and 2FA code instead (the password
+    /// is never taken on the command line).
+    Login { cli: bool, email: Option<String> },
+    Accounts(AccountsCommand),
+    /// `games`: list the installed Ubisoft games.
+    Games,
+    Run(RunArgs),
+    /// `help`, `-h`, `--help`.
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountsCommand {
+    List,
+    Default(String),
+    Remove(String),
+}
+
+/// `run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunArgs {
+    pub product_id: u32,
+    pub account: Option<String>,
+    pub exe: Option<std::path::PathBuf>,
+    pub bind_stub_pipes: bool,
+    /// Everything after `--`, passed to the game as is.
+    pub game_args: Vec<String>,
+}
+
+/// A subcommand's arguments didn't make sense; the message says why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageError(pub String);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for UsageError {}
+
+pub const USAGE: &str = "\
+daisy-daemon — headless Ubisoft launcher stand-in
+
+As upc.exe (launched by the Ubisoft launcher chain):
+  daisy-daemon [-upc_uplay_id <id>] [-uplay_steam_mode] [-upc_game_starter] [--bind-stub-pipes] …
+
+Direct use:
+  daisy-daemon login                            sign in on Ubisoft's login page (one-time window) and store the account
+  daisy-daemon login --cli [--email <email>]    sign in at the prompt instead (password and 2FA code are asked for)
+  daisy-daemon accounts [list]                  list stored accounts (* = default)
+  daisy-daemon accounts default <id_or_name>    make an account the default
+  daisy-daemon accounts remove <id_or_name>     forget an account and its saved sign-in
+  daisy-daemon games                            list installed Ubisoft games
+  daisy-daemon run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]
+                                                start an installed game signed in with a stored account
+";
+
+fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, UsageError> {
+    args.next().filter(|v| !v.is_empty()).ok_or_else(|| UsageError(format!("{flag} needs a value")))
+}
+
+impl Command {
+    pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Self, UsageError> {
+        let args: Vec<String> = args.into_iter().collect();
+        let Some(first) = args.first() else { return Ok(Command::Serve(Cli::default())) };
+        let mut rest = args[1..].iter().cloned();
+        match first.as_str() {
+            "help" | "-h" | "--help" | "/?" => Ok(Command::Help),
+            "login" => {
+                let (mut email, mut cli) = (None, false);
+                while let Some(a) = rest.next() {
+                    match a.as_str() {
+                        "--cli" | "--basic" => cli = true,
+                        "--email" => email = Some(value("--email", &mut rest)?),
+                        "--password" => {
+                            return Err(UsageError("passwords are never taken on the command line; you'll be prompted".into()))
+                        }
+                        other => return Err(UsageError(format!("login: unexpected argument {other:?}"))),
+                    }
+                }
+                if email.is_some() && !cli {
+                    return Err(UsageError("--email only applies to `login --cli`".into()));
+                }
+                Ok(Command::Login { cli, email })
+            }
+            "accounts" => {
+                let cmd = match rest.next().as_deref() {
+                    None | Some("list") => AccountsCommand::List,
+                    Some("default") => AccountsCommand::Default(value("accounts default", &mut rest)?),
+                    Some("remove") => AccountsCommand::Remove(value("accounts remove", &mut rest)?),
+                    Some(other) => return Err(UsageError(format!("accounts: unknown action {other:?}"))),
+                };
+                match rest.next() {
+                    Some(extra) => Err(UsageError(format!("accounts: unexpected argument {extra:?}"))),
+                    None => Ok(Command::Accounts(cmd)),
+                }
+            }
+            "games" => match rest.next() {
+                Some(extra) => Err(UsageError(format!("games: unexpected argument {extra:?}"))),
+                None => Ok(Command::Games),
+            },
+            "run" => {
+                let mut run = RunArgs::default();
+                let mut product = None;
+                while let Some(a) = rest.next() {
+                    match a.as_str() {
+                        "--account" => run.account = Some(value("--account", &mut rest)?),
+                        "--exe" => run.exe = Some(value("--exe", &mut rest)?.into()),
+                        "--bind-stub-pipes" => run.bind_stub_pipes = true,
+                        "--" => {
+                            run.game_args = rest.by_ref().collect();
+                        }
+                        p if product.is_none() && !p.starts_with('-') => {
+                            product = Some(p.parse::<u32>().map_err(|_| UsageError(format!("run: {p:?} is not a product id")))?)
+                        }
+                        other => return Err(UsageError(format!("run: unexpected argument {other:?}"))),
+                    }
+                }
+                run.product_id = product.ok_or_else(|| UsageError("run: which product id?".into()))?;
+                Ok(Command::Run(run))
+            }
+            _ => Ok(Command::Serve(Cli::parse(args))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, UsageError> {
+        Command::parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn launcher_flags_still_serve() {
+        let c = parse(&["-upc_uplay_id", "1843", "-uplay_steam_mode", "-upc_game_starter", "--bind-stub-pipes", "-x"]).unwrap();
+        let Command::Serve(cli) = c else { panic!("{c:?}") };
+        assert_eq!(cli.uplay_id, Some(1843));
+        assert!(cli.steam_mode && cli.game_starter && cli.bind_stub_pipes);
+        assert_eq!(cli.ignored, vec!["-x".to_string()]);
+        assert_eq!(parse(&[]).unwrap(), Command::Serve(Cli::default()));
+        // Anything that isn't a subcommand keeps the never-fail launcher behaviour.
+        assert!(matches!(parse(&["whatever", "-upc_uplay_id", "3352"]).unwrap(), Command::Serve(c) if c.uplay_id == Some(3352)));
+    }
+
+    #[test]
+    fn subcommands() {
+        assert_eq!(parse(&["login"]).unwrap(), Command::Login { cli: false, email: None });
+        assert_eq!(parse(&["login", "--cli"]).unwrap(), Command::Login { cli: true, email: None });
+        assert_eq!(parse(&["login", "--basic"]).unwrap(), Command::Login { cli: true, email: None });
+        assert_eq!(
+            parse(&["login", "--cli", "--email", "a@b.c"]).unwrap(),
+            Command::Login { cli: true, email: Some("a@b.c".into()) }
+        );
+        assert!(parse(&["login", "--email", "a@b.c"]).is_err(), "the web login asks for the email itself");
+        assert!(parse(&["login", "--password", "hunter2"]).is_err());
+        assert_eq!(parse(&["accounts"]).unwrap(), Command::Accounts(AccountsCommand::List));
+        assert_eq!(parse(&["accounts", "list"]).unwrap(), Command::Accounts(AccountsCommand::List));
+        assert_eq!(parse(&["accounts", "default", "Bob"]).unwrap(), Command::Accounts(AccountsCommand::Default("Bob".into())));
+        assert_eq!(parse(&["accounts", "remove", "p-1"]).unwrap(), Command::Accounts(AccountsCommand::Remove("p-1".into())));
+        assert!(parse(&["accounts", "remove"]).is_err());
+        assert!(parse(&["accounts", "frobnicate"]).is_err());
+        assert_eq!(parse(&["games"]).unwrap(), Command::Games);
+        assert_eq!(parse(&["--help"]).unwrap(), Command::Help);
+    }
+
+    #[test]
+    fn run_args() {
+        assert_eq!(parse(&["run", "3352"]).unwrap(), Command::Run(RunArgs { product_id: 3352, ..Default::default() }));
+        let c = parse(&["run", "--account", "Bob", "3352", "--exe", r"D:\x\UNO.exe", "--bind-stub-pipes", "--", "-a", "--b"]).unwrap();
+        assert_eq!(
+            c,
+            Command::Run(RunArgs {
+                product_id: 3352,
+                account: Some("Bob".into()),
+                exe: Some(r"D:\x\UNO.exe".into()),
+                bind_stub_pipes: true,
+                game_args: vec!["-a".into(), "--b".into()],
+            })
+        );
+        assert!(parse(&["run"]).is_err());
+        assert!(parse(&["run", "uno"]).is_err());
+        assert!(parse(&["run", "3352", "--account"]).is_err());
+        assert!(parse(&["run", "3352", "4000"]).is_err());
+    }
+}

@@ -35,6 +35,7 @@ impl AuthProvider for FakeAuth {
             session_id: "sess".into(),
             expiration: None,
             game_ticket: None,
+            game_app_id: None,
         })
     }
 }
@@ -289,6 +290,25 @@ fn pipe_names_derive_from_session() {
     assert_eq!(n.overlay, format!(r"\\.\pipe\terminal_{sid}_uplay_overlay_ipc_pipe_"));
     assert!(n.stubs.iter().any(|p| p.ends_with("upc_api_process_ipc_pipe_standard")));
     assert!(!n.stubs.contains(&n.overlay), "the overlay pipe is served, not stubbed");
+    assert_eq!(n.aux, format!(r"\\.\pipe\terminal_{sid}_uplay_aux_ipc_pipe_"));
+    assert!(!n.stubs.contains(&n.aux), "the aux pipe is served, not stubbed");
+}
+
+/// UNO.exe's first message on `uplay_aux_ipc_pipe_`, over a real named pipe served by `serve_all` (no stub flag).
+#[tokio::test(flavor = "multi_thread")]
+async fn aux_pipe_answers_unos_init_request() {
+    use daisy_daemon::uplay_aux::{InitResult, Rsp};
+    let s = start(Duration::ZERO);
+    let mut aux = connect(&s.names.aux).await;
+    send_raw(&mut aux, &[0x08, 0x01, 0x12, 0x03, 0x08, 0x98, 0x1a]).await;
+    let rsp: Rsp = recv(&mut aux).await;
+    assert_eq!(rsp.request_id, Some(1));
+    let init = rsp.init_rsp.expect("InitRsp");
+    assert_eq!(init.result, InitResult::Success as i32);
+    assert_eq!(init.uplay_pid, Some(std::process::id()), "the pipe server's own pid");
+    assert!(s.state.game_served(), "an aux connection counts as the game");
+    s.stop.send(true).unwrap();
+    timeout(Duration::from_secs(5), s.task).await.expect("serve_all stops on shutdown").unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -474,5 +494,240 @@ async fn control_pipe_serves_snapshot_and_overlay_pushes() {
     drop(lines);
     drop(w);
     assert_eq!(recv::<IpcRsp>(&mut ipc).await, IpcRsp::overlay_state(false));
+    s.stop.send(true).unwrap();
+}
+
+/// `run`: a non-Steam product, already signed in. `InitReq` is answered at once with the stored account and the
+/// game's ticket, nothing asks the Steam auth provider, and a stray Steam `game_start` doesn't replace the account.
+#[tokio::test(flavor = "multi_thread")]
+async fn preauthenticated_session_serves_a_non_steam_game() {
+    use daisy_ipc::DaemonEvent;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    const UNO: u32 = 3352;
+    let launcher = tempfile::tempdir().unwrap();
+    let names = PipeNames::with_prefix(&unique_prefix());
+    let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: Duration::ZERO });
+    let session = AccountSession {
+        profile_id: "prof-direct".into(),
+        user_id: "user-direct".into(),
+        display_name: "Direct".into(),
+        username: "direct_user".into(),
+        email: "d@example.com".into(),
+        country: "FR".into(),
+        ticket: "LAUNCHER_TICKET".into(),
+        session_id: "sess-d".into(),
+        expiration: None,
+        game_ticket: Some("UNO_GAME_TICKET".into()),
+        game_app_id: None,
+    };
+    let state = Arc::new(
+        AppState::new(auth.clone(), Arc::new(StubAvatarProvider), UNO)
+            .with_launcher_dir(launcher.path())
+            // Long enough that a reply waiting on login would time the test out.
+            .with_init_timeout(Duration::from_secs(60))
+            .with_session(session),
+    );
+    assert!(state.preauthenticated());
+    let (stop, rx) = watch::channel(false);
+    let _task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+
+    let mut ipc = connect(&names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: UNO, pid: 4242, api_version: 1 }), ..Default::default() }).await;
+    let init = timeout(Duration::from_secs(5), recv::<IpcRsp>(&mut ipc)).await.expect("no wait for game_start").init.unwrap();
+    assert_eq!(init.result, 1);
+    assert_eq!(init.ticket, "UNO_GAME_TICKET");
+    assert_eq!((init.product_id, init.owned_products.clone()), (UNO, vec![UNO]));
+    assert_eq!(init.app, None, "no known UbiServices app id for this product");
+    let acct = init.account.unwrap();
+    assert_eq!((acct.profile_id.as_str(), acct.display_name.as_str(), acct.username.as_str()), ("prof-direct", "Direct", "direct_user"));
+    let want = format!("{}/savegames/prof-direct/{UNO}/", launcher.path().to_string_lossy().replace('\\', "/"));
+    assert_eq!(init.savegames.unwrap().path, want);
+
+    send(&mut ipc, &IpcReq { product: Some(ProductReq { header: req_id_header(7) }), ..Default::default() }).await;
+    assert_eq!(recv::<IpcRsp>(&mut ipc).await, IpcRsp::product(7, vec![ProductEntry::base_game(UNO)]));
+
+    // The control pipe's snapshot shows the direct session and product.
+    let (r, _w) = tokio::io::split(connect(&names.control).await);
+    let mut lines = BufReader::new(r).lines();
+    let line = timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+    match daisy_ipc::from_line::<DaemonEvent>(&line).unwrap() {
+        DaemonEvent::Snapshot { session, active_game_pids, product_id, .. } => {
+            assert_eq!(session.unwrap().profile_id, "prof-direct");
+            assert_eq!((active_game_pids, product_id), (vec![4242], UNO));
+        }
+        e => panic!("expected a snapshot, got {e:?}"),
+    }
+
+    do_game_start(&names).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(auth.calls.lock().unwrap().is_empty(), "the Steam provider is never asked");
+    assert_eq!(state.session().unwrap().profile_id, "prof-direct");
+    stop.send(true).unwrap();
+}
+
+/// The game's UbiServices app id from demux's owned-games list goes into `InitRsp.22` for any product, and wins over
+/// the built-in table (which only knows Siege).
+#[tokio::test(flavor = "multi_thread")]
+async fn init_rsp_carries_the_app_id_from_demux() {
+    const UNO_APP_ID: &str = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    for (product, want) in [(3352u32, UNO_APP_ID), (SIEGE_PRODUCT_ID, UNO_APP_ID)] {
+        let names = PipeNames::with_prefix(&unique_prefix());
+        let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: Duration::ZERO });
+        let session = AccountSession {
+            profile_id: "prof-direct".into(),
+            game_ticket: Some("GAME_TICKET".into()),
+            game_app_id: Some(UNO_APP_ID.into()),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new(auth, Arc::new(StubAvatarProvider), product).with_session(session));
+        let (stop, rx) = watch::channel(false);
+        let _task = tokio::spawn(pipes::serve_all(names.clone(), state, rx, false));
+        let mut ipc = connect(&names.ipc).await;
+        send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: product, pid: 1, api_version: 1 }), ..Default::default() }).await;
+        let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
+        assert_eq!(init.app.map(|a| a.app_id).as_deref(), Some(want), "product {product}");
+        stop.send(true).unwrap();
+    }
+}
+
+/// A session installed while a UI is connected reaches it as `SessionUpdated` plus a fresh `Snapshot`.
+#[tokio::test(flavor = "multi_thread")]
+async fn set_session_notifies_control_clients() {
+    use daisy_ipc::DaemonEvent;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let s = start(Duration::ZERO);
+    let (r, _w) = tokio::io::split(connect(&s.names.control).await);
+    let mut lines = BufReader::new(r).lines();
+    assert!(matches!(next_event(&mut lines).await, DaemonEvent::Snapshot { session: None, .. }));
+    assert!(!s.state.preauthenticated());
+
+    s.state.set_session(AccountSession { profile_id: "prof-x".into(), display_name: "X".into(), ..Default::default() });
+    match next_event(&mut lines).await {
+        DaemonEvent::SessionUpdated { session } => assert_eq!(session.profile_id, "prof-x"),
+        e => panic!("expected SessionUpdated, got {e:?}"),
+    }
+    match next_event(&mut lines).await {
+        DaemonEvent::Snapshot { session, product_id, .. } => {
+            assert_eq!((session.unwrap().profile_id.as_str(), product_id), ("prof-x", SIEGE_PRODUCT_ID));
+        }
+        e => panic!("expected Snapshot, got {e:?}"),
+    }
+    s.stop.send(true).unwrap();
+}
+
+async fn next_event<R: tokio::io::AsyncBufRead + Unpin>(lines: &mut tokio::io::Lines<R>) -> daisy_ipc::DaemonEvent {
+    let line = timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
+    daisy_ipc::from_line(&line).unwrap()
+}
+
+/// `run 3352`, live: `UNO.exe` hands off to `UbisoftGameLauncher.exe`, which sends `game_start` for 3352 with no
+/// Steam block. With a pre-authenticated session that's a normal start: the full success handshake goes out, the Steam
+/// provider isn't asked, and the game's `InitReq` gets the stored account.
+#[tokio::test(flavor = "multi_thread")]
+async fn preauthenticated_game_start_without_steam_succeeds() {
+    const UNO: u32 = 3352;
+    let names = PipeNames::with_prefix(&unique_prefix());
+    let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: Duration::ZERO });
+    let session = AccountSession {
+        profile_id: "prof-direct".into(),
+        display_name: "Direct".into(),
+        ticket: "LAUNCHER_TICKET".into(),
+        game_ticket: Some("UNO_GAME_TICKET".into()),
+        ..Default::default()
+    };
+    let state = Arc::new(AppState::new(auth.clone(), Arc::new(StubAvatarProvider), UNO).with_session(session));
+    let (stop, rx) = watch::channel(false);
+    let _task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+    assert!(!state.game_start_seen());
+
+    let mut req = game_start_in();
+    let info = req.request.as_mut().unwrap().info.as_mut().unwrap();
+    info.steam = None;
+    info.product_id = Some(UNO);
+    info.game_args = Some(Vec::new());
+    let mut gs = connect(&names.game_start).await;
+    send(&mut gs, &req).await;
+    for expected in GameStartOut::handshake() {
+        assert_eq!(recv::<GameStartOut>(&mut gs).await, expected, "the normal progress + result frames");
+    }
+    assert!(state.game_start_seen());
+
+    let mut ipc = connect(&names.ipc).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: UNO, pid: 99, api_version: 1 }), ..Default::default() }).await;
+    let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
+    assert_eq!((init.ticket.as_str(), init.account.unwrap().profile_id.as_str()), ("UNO_GAME_TICKET", "prof-direct"));
+    assert!(auth.calls.lock().unwrap().is_empty(), "no Steam sign-in attempted");
+    stop.send(true).unwrap();
+}
+
+/// `run`'s fix for the game starter hanging: its `-gamelauncher_wait_handle` is released only once the `game_start`
+/// grant (`StartGrantedRsp`) has been written, not before.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn game_start_grant_releases_the_launcher_wait_handle() {
+    use daisy_daemon::launch_gate::{release_on_grant, WaitEvent};
+    const UNO: u32 = 3352;
+    let names = PipeNames::with_prefix(&unique_prefix());
+    let auth = Arc::new(FakeAuth { calls: Mutex::new(Vec::new()), delay: Duration::ZERO });
+    let session = AccountSession { profile_id: "prof-direct".into(), ticket: "T".into(), ..Default::default() };
+    let state = Arc::new(AppState::new(auth, Arc::new(StubAvatarProvider), UNO).with_session(session));
+    let (stop, rx) = watch::channel(false);
+    let _task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+
+    let event = Arc::new(WaitEvent::new().unwrap());
+    let releaser = release_on_grant(state.clone(), event.clone());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!state.start_granted() && !event.is_signaled(), "nothing granted yet: the launcher must keep waiting");
+
+    let mut req = game_start_in();
+    let info = req.request.as_mut().unwrap().info.as_mut().unwrap();
+    info.steam = None;
+    info.product_id = Some(UNO);
+    let mut gs = connect(&names.game_start).await;
+    send(&mut gs, &req).await;
+    for expected in GameStartOut::handshake() {
+        assert_eq!(recv::<GameStartOut>(&mut gs).await, expected);
+    }
+    tokio::time::timeout(Duration::from_secs(5), releaser).await.expect("released after the grant").unwrap();
+    assert!(state.start_granted());
+    assert!(event.is_signaled(), "the game starter may now create the game process");
+    stop.send(true).unwrap();
+}
+
+/// `wait_start_granted` also returns at once when the grant went out before anyone waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn start_grant_is_remembered_for_late_waiters() {
+    let s = start(Duration::ZERO);
+    let mut req = game_start_in();
+    req.request.as_mut().unwrap().info.as_mut().unwrap().steam = None;
+    let mut gs = connect(&s.names.game_start).await;
+    send(&mut gs, &req).await;
+    for _ in GameStartOut::handshake() {
+        recv::<GameStartOut>(&mut gs).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !s.state.start_granted() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), s.state.wait_start_granted()).await.expect("already granted");
+    s.stop.send(true).unwrap();
+}
+
+/// Without a session, a Steam-less `game_start` still gets its handshake (a launch is never blocked on it).
+#[tokio::test(flavor = "multi_thread")]
+async fn game_start_without_steam_or_session_still_answers() {
+    let s = start(Duration::ZERO);
+    let mut req = game_start_in();
+    req.request.as_mut().unwrap().info.as_mut().unwrap().steam = None;
+    let mut gs = connect(&s.names.game_start).await;
+    send(&mut gs, &req).await;
+    for expected in GameStartOut::handshake() {
+        assert_eq!(recv::<GameStartOut>(&mut gs).await, expected);
+    }
+    assert!(s.auth.calls.lock().unwrap().is_empty());
+    assert!(s.state.session().is_none());
     s.stop.send(true).unwrap();
 }
