@@ -1,180 +1,84 @@
-//! `daisy-app`: the GPUI overlay spike (Phase 1B).
+//! `daisy-app`: Daisy's GPUI in-game overlay.
 //!
-//! One transparent, borderless, topmost GPUI window that starts hidden. `Shift+F2` or the game's "Open Overlay"
-//! button (relayed by `daisy-daemon` as `DaemonEvent::OverlayShowRequested`) lays it over the game window, shows
-//! and focuses it, and tells the daemon `SetOverlayOpen { open: true }`; `Esc`, `Shift+F2` or the Close button hide
-//! it again, tell the daemon, and hand focus back to the game.
+//! One transparent, borderless, topmost GPUI window. The overlay hotkey (`Shift+F2` by default, rebindable in
+//! Settings) or the game's "Open Overlay" button (relayed by `daisy-daemon` as `DaemonEvent::OverlayShowRequested`)
+//! lays it over the game window, shows and focuses it, and tells the daemon `SetOverlayOpen { open: true }`; `Esc`,
+//! the hotkey, the bar's ✕ or a click on the backdrop close it again, tell the daemon, and hand focus back to the
+//! game. While closed, the window is click-through and only draws the FPS pill, pinned-challenges HUD and toasts.
 //!
-//! Flags: `--open` shows the overlay right away (handy for standalone desktop testing).
+//! Flags:
+//! - `--open`: show the overlay right away (handy for standalone desktop testing).
+//! - `--preview`: standalone demo: no daemon connection, placeholder data, a painted game backdrop, opens at once.
+//!   Presets (like the prototype's URL params): `--panels friends,chat,...`, `--picker`, `--popover`, `--closed`,
+//!   `--toasts`.
+//! - `--screenshot <path.png>`: after `--screenshot-delay-ms <ms>` (default 1500) save a PNG of the overlay window
+//!   as it appears on screen, then exit.
+//!
 //! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `RUST_LOG` the log filter (default `daisy_app=info`).
 
+mod ui;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use daisy_app::capture;
 use daisy_app::control::{self, ControlMsg};
 use daisy_app::hotkey::Hotkey;
-use daisy_app::model::{Intent, OverlayModel, TriggerSource};
+use daisy_app::model::TriggerSource;
+use daisy_app::state::Panel;
 use daisy_app::win32::{self, Hwnd};
 use daisy_ipc::UiCommand;
 use gpui::{
-    actions, div, point, prelude::*, px, rgb, rgba, size, App, Bounds, Context, FocusHandle, FontWeight,
-    KeyBinding, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    point, px, size, App, AppContext, Bounds, Context, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use ui::{LaunchOptions, Overlay};
 
-actions!(daisy, [CloseOverlay]);
-
-const KEY_CONTEXT: &str = "DaisyOverlay";
-
-struct Overlay {
-    model: OverlayModel,
-    hwnd: Hwnd,
-    focus: FocusHandle,
-    commands: UnboundedSender<UiCommand>,
-    /// The window to give focus back to on close (the game, or whatever was in front when there is no game).
-    restore_to: Option<Hwnd>,
+#[derive(Debug, Default)]
+struct Args {
+    open: bool,
+    preview: bool,
+    panels: Option<Vec<Panel>>,
+    picker: bool,
+    popover: bool,
+    closed: bool,
+    toasts: bool,
+    screenshot: Option<PathBuf>,
+    screenshot_delay: Option<Duration>,
 }
 
-impl Overlay {
-    fn handle_intent(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
-        match intent {
-            Intent::None => {}
-            Intent::Open { source, game_pid } => self.open(source, game_pid, window, cx),
-            Intent::Close => self.close(cx),
-        }
-    }
-
-    fn open(&mut self, source: TriggerSource, game_pid: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model.open {
-            return;
-        }
-        let overlay = self.hwnd;
-        let pids = self.model.candidate_pids(game_pid);
-        let (rect, restore_to) = match win32::find_game_window(&pids) {
-            Some(game) => (win32::client_rect_on_screen(game).unwrap_or_else(win32::primary_monitor_rect), Some(game)),
-            None => (win32::primary_monitor_rect(), win32::foreground_window().filter(|h| *h != overlay)),
-        };
-        tracing::info!(%source, ?pids, ?restore_to, ?rect, "opening overlay");
-        self.restore_to = restore_to;
-        self.model.set_open(true, Some(source));
-        let _ = self.commands.send(UiCommand::SetOverlayOpen { open: true });
-        cx.notify();
-
-        // Win32 calls that synchronously re-enter GPUI's window procedure (WM_SIZE, WM_ACTIVATE, ...) must not run
-        // while the App is borrowed, i.e. inside this update. Run them on the next main-loop turn instead.
-        let focus = self.focus.clone();
-        cx.spawn_in(window, async move |_this, cx| {
-            win32::place_topmost(overlay, rect);
-            let focused = win32::show_and_focus(overlay);
-            tracing::debug!(focused, "overlay shown");
-            let _ = cx.update(|window, cx| window.focus(&focus, cx));
-        })
-        .detach();
-    }
-
-    fn close(&mut self, cx: &mut Context<Self>) {
-        if !self.model.open {
-            return;
-        }
-        tracing::info!(restore_to = ?self.restore_to, "closing overlay");
-        self.model.set_open(false, None);
-        let _ = self.commands.send(UiCommand::SetOverlayOpen { open: false });
-        cx.notify();
-
-        let overlay = self.hwnd;
-        let restore_to = self.restore_to.take();
-        cx.spawn(async move |_this, _cx| {
-            win32::hide(overlay);
-            if let Some(game) = restore_to.filter(|h| h.is_alive()) {
-                win32::force_foreground(game);
-            }
-        })
-        .detach();
-    }
+fn parse_panel(s: &str) -> Option<Panel> {
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "friends" => Panel::Friends,
+        "chat" => Panel::Chat,
+        "challenges" => Panel::Challenges,
+        "rewards" => Panel::Rewards,
+        "achievements" => Panel::Achievements,
+        "settings" => Panel::Settings,
+        _ => return None,
+    })
 }
 
-fn info_row(label: &'static str, value: String) -> impl IntoElement {
-    div()
-        .flex()
-        .justify_between()
-        .gap_4()
-        .child(div().text_sm().text_color(rgb(0x8b93a3)).child(label))
-        .child(div().text_sm().child(value))
-}
-
-impl Render for Overlay {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let m = &self.model;
-        let (pill_text, pill_fg, pill_bg) = if m.connected {
-            ("Connected", rgb(0x4ade80), rgba(0x22c55e33))
-        } else {
-            ("Waiting for daisy-daemon...", rgb(0xfbbf24), rgba(0xf59e0b33))
-        };
-
-        div()
-            .id("daisy-overlay")
-            .track_focus(&self.focus)
-            .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|this, _: &CloseOverlay, _window, cx| this.close(cx)))
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            // rgba(10, 12, 16, 0.55)
-            .bg(rgba(0x0a0c108c))
-            .text_color(rgb(0xe6e9ef))
-            .child(
-                div()
-                    .w(px(440.))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_6()
-                    .rounded_xl()
-                    .bg(rgb(0x14171d))
-                    .border_1()
-                    .border_color(rgb(0x2a2f3a))
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .mb_2()
-                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Daisy"))
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(pill_bg)
-                                    .text_color(pill_fg)
-                                    .text_xs()
-                                    .child(pill_text),
-                            ),
-                    )
-                    .child(info_row("Signed in", m.user_label()))
-                    .child(info_row("Game PID(s)", m.pids_label()))
-                    .child(info_row("Product ID", m.product_label()))
-                    .child(info_row("Last trigger", m.trigger_label()))
-                    .child(
-                        div()
-                            .id("close-overlay")
-                            .mt_3()
-                            .px_4()
-                            .py_2()
-                            .flex()
-                            .justify_center()
-                            .rounded_md()
-                            .bg(rgb(0x2b5fd9))
-                            .hover(|s| s.bg(rgb(0x3b72f0)))
-                            .active(|s| s.bg(rgb(0x2250bf)))
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Close Overlay (Esc / Shift+F2)")
-                            .on_click(cx.listener(|this, _, _window, cx| this.close(cx))),
-                    ),
-            )
+fn parse_args() -> Args {
+    let mut a = Args::default();
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--open" => a.open = true,
+            "--preview" => a.preview = true,
+            "--picker" => a.picker = true,
+            "--popover" => a.popover = true,
+            "--closed" => a.closed = true,
+            "--toasts" => a.toasts = true,
+            "--panels" => a.panels = it.next().map(|v| v.split(',').filter_map(parse_panel).collect()),
+            "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
+            "--screenshot-delay-ms" => a.screenshot_delay = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis),
+            other => tracing::warn!("ignoring unknown argument {other:?}"),
+        }
     }
+    a
 }
 
 fn hwnd_of(window: &Window) -> Option<Hwnd> {
@@ -192,16 +96,24 @@ fn main() {
         )
         .init();
 
-    let open_now = std::env::args().skip(1).any(|a| a == "--open");
+    let args = parse_args();
+    let opts = LaunchOptions { preview: args.preview };
 
-    // Control pipe client on its own thread + tokio runtime.
-    let pipe_name = control::resolve_pipe_name();
-    tracing::info!(pipe = %pipe_name, "daisy-app starting");
+    // Control pipe client on its own thread + tokio runtime (not in preview: no daemon, nothing sent to a game).
     let (control_tx, control_rx) = unbounded_channel::<ControlMsg>();
-    let (command_tx, command_rx) = unbounded_channel::<UiCommand>();
-    control::spawn(pipe_name, control_tx, command_rx).expect("spawn control thread");
+    let commands = if args.preview {
+        tracing::info!("daisy-app starting in preview mode");
+        drop(control_tx);
+        None
+    } else {
+        let pipe_name = control::resolve_pipe_name();
+        tracing::info!(pipe = %pipe_name, "daisy-app starting");
+        let (command_tx, command_rx) = unbounded_channel::<UiCommand>();
+        control::spawn(pipe_name, control_tx, command_rx).expect("spawn control thread");
+        Some(command_tx)
+    };
 
-    // Global Shift+F2 on its own message-loop thread.
+    // The global hotkey on its own message-loop thread.
     let (hotkey_tx, hotkey_rx) = unbounded_channel::<()>();
     let hotkey = {
         let tx = hotkey_tx.clone();
@@ -218,15 +130,21 @@ fn main() {
             }
         }
     };
-    if open_now {
+    if args.open && !args.preview {
         let _ = hotkey_tx.send(());
     }
 
     gpui_platform::application().run(move |cx: &mut App| {
-        cx.bind_keys([KeyBinding::new("escape", CloseOverlay, Some(KEY_CONTEXT))]);
+        ui::bind_keys(cx);
 
+        // Lay the hidden window out at the primary monitor's size from the start, so the first frame after
+        // showing already has the right viewport (it is moved over the game window on open).
+        let mon = win32::primary_monitor_rect();
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds { origin: point(px(0.), px(0.)), size: size(px(960.), px(600.)) })),
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: point(px(0.), px(0.)),
+                size: size(px(mon.width().max(960) as f32), px(mon.height().max(600) as f32)),
+            })),
             titlebar: None,
             focus: false,
             show: false,
@@ -241,13 +159,15 @@ fn main() {
 
         let opened = cx.open_window(options, move |window, cx| {
             let hwnd = hwnd_of(window).expect("GPUI window has a Win32 HWND");
+            let vp = window.viewport_size();
+            let vp = (f32::from(vp.width), f32::from(vp.height));
             cx.new(move |cx: &mut Context<Overlay>| {
                 // Control pipe events → model → open/close.
                 cx.spawn_in(window, async move |this, cx| {
                     let mut rx: UnboundedReceiver<ControlMsg> = control_rx;
                     while let Some(msg) = rx.recv().await {
                         let alive = this.update_in(cx, |this, window, cx| {
-                            let intent = this.model.apply_control(msg);
+                            let intent = this.model_mut().apply_control(msg);
                             this.handle_intent(intent, window, cx);
                             cx.notify();
                         });
@@ -258,46 +178,77 @@ fn main() {
                 })
                 .detach();
 
-                // Shift+F2 → toggle.
+                // Hotkey → toggle.
                 cx.spawn_in(window, async move |this, cx| {
                     let mut rx: UnboundedReceiver<()> = hotkey_rx;
                     while rx.recv().await.is_some() {
-                        let alive = this.update_in(cx, |this, window, cx| {
-                            let intent = this.model.hotkey();
-                            this.handle_intent(intent, window, cx);
-                        });
-                        if alive.is_err() {
+                        if this.update_in(cx, |this, window, cx| this.toggle(window, cx)).is_err() {
                             break;
                         }
                     }
                 })
                 .detach();
 
-                // Alt+F4 / WM_CLOSE on the overlay just hides it; the window lives as long as the app.
+                // Alt+F4 / WM_CLOSE on the overlay just closes it; the window lives as long as the app.
                 let weak = cx.entity().downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     let _ = weak.update(cx, |this, cx| this.close(cx));
                     false
                 });
 
-                Overlay { model: OverlayModel::default(), hwnd, focus: cx.focus_handle(), commands: command_tx, restore_to: None }
+                Overlay::new(hwnd, &opts, commands, hotkey, hotkey_tx, vp, window, cx)
             })
         });
 
-        match opened {
-            Ok(handle) => {
-                // Style the HWND outside of any GPUI update (SetWindowPos re-enters the window procedure).
-                cx.spawn(async move |cx| {
-                    let _ = handle.update(cx, |view, _window, _cx| view.hwnd).map(win32::make_overlay_window);
-                })
-                .detach();
-            }
+        let handle = match opened {
+            Ok(handle) => handle,
             Err(e) => {
                 tracing::error!("failed to open the overlay window: {e:#}");
                 cx.quit();
+                return;
             }
-        }
-    });
+        };
 
-    drop(hotkey);
+        // Style the HWND outside of any GPUI update (SetWindowPos re-enters the window procedure).
+        cx.spawn(async move |cx| {
+            let _ = handle.update(cx, |view, _window, _cx| view.hwnd()).map(win32::make_overlay_window);
+            if !args.preview {
+                return;
+            }
+            // Preview: open with the requested preset, like the prototype's screenshot URL params.
+            let _ = handle.update(cx, |view, window, cx| {
+                view.open(TriggerSource::Hotkey, None, window, cx);
+                if let Some(panels) = &args.panels {
+                    view.preview_set_panels(panels, cx);
+                }
+                if args.picker {
+                    view.show_picker(window, cx);
+                    view.preview_pick(&["v", "l"], cx);
+                }
+                if args.popover {
+                    view.preview_popover(cx);
+                }
+                if args.closed {
+                    view.close(cx);
+                }
+                if args.toasts {
+                    view.preview_toasts(cx);
+                }
+            });
+            let Some(path) = args.screenshot.clone() else { return };
+            cx.background_executor().timer(args.screenshot_delay.unwrap_or(Duration::from_millis(1500))).await;
+            let hwnd = handle.update(cx, |view, _, _| view.hwnd()).ok();
+            let result = hwnd
+                .and_then(win32::client_rect_on_screen)
+                .ok_or_else(|| std::io::Error::other("overlay window has no rect"))
+                .and_then(capture::capture_screen)
+                .and_then(|img| capture::save_png(&img, &path).map(|()| (img.width, img.height)));
+            match result {
+                Ok((w, h)) => tracing::info!(path = %path.display(), w, h, "screenshot saved"),
+                Err(e) => tracing::error!(path = %path.display(), "screenshot failed: {e}"),
+            }
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
 }

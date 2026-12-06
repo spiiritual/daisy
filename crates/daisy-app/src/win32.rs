@@ -10,9 +10,10 @@ use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// A window handle we can hold across threads/closures (HWNDs are process-global integers).
@@ -167,23 +168,33 @@ pub fn make_overlay_window(hwnd: Hwnd) {
     }
 }
 
-/// Move/resize the (hidden) overlay over `rect`, topmost, without activating it.
+/// The window rect that gives a client area of exactly `target`, given the window's current window and client
+/// rects (Windows keeps an invisible resize frame around the client area of some popup styles).
+pub fn outset_for_client(target: Rect, window: Rect, client: Rect) -> Rect {
+    Rect {
+        left: target.left - (client.left - window.left),
+        top: target.top - (client.top - window.top),
+        right: target.right + (window.right - client.right),
+        bottom: target.bottom + (window.bottom - client.bottom),
+    }
+}
+
+/// Move/resize the (hidden) overlay so its client area covers `rect`, topmost, without activating it.
 pub fn place_topmost(hwnd: Hwnd, rect: Rect) {
-    for _ in 0..2 {
+    let mut want = rect;
+    for _ in 0..3 {
         unsafe {
-            SetWindowPos(
-                hwnd.raw(),
-                HWND_TOPMOST,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                SWP_NOACTIVATE,
-            );
+            SetWindowPos(hwnd.raw(), HWND_TOPMOST, want.left, want.top, want.width(), want.height(), SWP_NOACTIVATE);
         }
-        // A move across monitors with different DPI makes GPUI apply the WM_DPICHANGED suggested rect; re-assert ours.
-        if window_rect(hwnd) == Some(rect) {
-            break;
+        // A move across monitors with different DPI makes GPUI apply the WM_DPICHANGED suggested rect, and the
+        // client area may be inset from the window rect; re-assert until the client area is exactly `rect`.
+        match (window_rect(hwnd), client_rect_on_screen(hwnd)) {
+            (Some(w), Some(c)) if c == rect => {
+                tracing::trace!(?w, "overlay placed");
+                break;
+            }
+            (Some(w), Some(c)) => want = outset_for_client(rect, w, c),
+            _ => break,
         }
     }
 }
@@ -199,6 +210,48 @@ pub fn show_and_focus(hwnd: Hwnd) -> bool {
 
 pub fn hide(hwnd: Hwnd) {
     unsafe { ShowWindow(hwnd.raw(), SW_HIDE) };
+}
+
+/// Show the overlay topmost without activating it (the closed-state HUD / toasts layer).
+pub fn show_no_activate(hwnd: Hwnd) {
+    unsafe {
+        ShowWindow(hwnd.raw(), SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd.raw(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+pub fn is_visible(hwnd: Hwnd) -> bool {
+    unsafe { IsWindowVisible(hwnd.raw()) != 0 }
+}
+
+/// Make the overlay ignore the mouse and never take focus (closed state: HUD and toasts over a playable game), or
+/// interactive again (open state). The window stays `WS_EX_LAYERED` once set; with a fully opaque layered alpha
+/// that only changes hit testing, not how the DirectComposition content is drawn.
+pub fn set_click_through(hwnd: Hwnd, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd.raw(), GWL_EXSTYLE) as u32;
+        let new_ex = if on {
+            ex | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+        } else {
+            ex & !(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
+        };
+        if new_ex == ex {
+            return;
+        }
+        SetWindowLongPtrW(hwnd.raw(), GWL_EXSTYLE, new_ex as isize);
+        if new_ex & WS_EX_LAYERED != 0 && ex & WS_EX_LAYERED == 0 {
+            SetLayeredWindowAttributes(hwnd.raw(), 0, 255, LWA_ALPHA);
+        }
+        SetWindowPos(
+            hwnd.raw(),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 /// `SetForegroundWindow`, falling back to briefly attaching to the current foreground thread's input queue when the
@@ -245,6 +298,15 @@ mod tests {
         assert_eq!(pick_largest([(1, r(0, 0, 0, 0))]), None);
         let got = pick_largest([(1, r(0, 0, 100, 100)), (2, r(0, 0, 1920, 1080)), (3, r(0, 0, 1920, 1080))]);
         assert_eq!(got.map(|(h, _)| h), Some(2));
+    }
+
+    #[test]
+    fn outset_compensates_an_inset_client_area() {
+        // Window at the monitor rect, client inset 8px left/right/bottom: grow the window by that frame.
+        let got = outset_for_client(r(0, 0, 1920, 1080), r(0, 0, 1920, 1080), r(8, 0, 1912, 1072));
+        assert_eq!(got, r(-8, 0, 1928, 1088));
+        let same = outset_for_client(r(10, 10, 50, 50), r(0, 0, 100, 100), r(0, 0, 100, 100));
+        assert_eq!(same, r(10, 10, 50, 50));
     }
 
     #[test]

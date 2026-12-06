@@ -1,0 +1,919 @@
+//! The overlay's UI state and layout math, independent of GPUI so it can be unit tested.
+//!
+//! Mirrors the approved prototype: any number of free-floating panels, dragged 1:1 by their header and clamped
+//! below the top bar, click-to-front z-order, positions remembered across close/reopen, a pinned-challenges HUD,
+//! and a toast stack in a configurable corner that dodges the HUD / FPS pill / top bar.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use crate::data::{ChatEntry, ChatThread, Friend, OverlayData, Presence, RewardState, Sender, ThreadKind};
+use crate::hotkey::HotkeySpec;
+
+/// Top of the panel area (the bar sits at y=30..80).
+pub const TOP: f32 = 96.0;
+/// Gap between auto-placed panels.
+pub const GAP: f32 = 20.0;
+/// Minimum distance from the viewport edges.
+pub const EDGE: f32 = 8.0;
+/// Pinned challenges HUD width.
+pub const HUD_W: f32 = 270.0;
+/// The most challenges that can be pinned to the HUD.
+pub const MAX_PINS: usize = 3;
+/// The most friends the UNO picker can invite at once.
+pub const MAX_PICKS: usize = 3;
+/// The most toasts on screen at once (oldest dropped first).
+pub const MAX_TOASTS: usize = 4;
+/// Toast stack geometry.
+pub const TOAST_W: f32 = 340.0;
+pub const TOAST_MARGIN: f32 = 28.0;
+pub const TOAST_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Panel {
+    /// The game-triggered "Invite to UNO" friend picker.
+    Picker,
+    Friends,
+    Chat,
+    Challenges,
+    Rewards,
+    Achievements,
+    Settings,
+}
+
+impl Panel {
+    /// The top bar tabs, left to right.
+    pub const TABS: [Panel; 6] =
+        [Panel::Friends, Panel::Chat, Panel::Challenges, Panel::Rewards, Panel::Achievements, Panel::Settings];
+    /// Left-to-right order used by "Reset panel layout".
+    pub const ORDER: [Panel; 7] = [
+        Panel::Picker,
+        Panel::Friends,
+        Panel::Chat,
+        Panel::Challenges,
+        Panel::Rewards,
+        Panel::Achievements,
+        Panel::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Panel::Picker => "Invite to UNO",
+            Panel::Friends => "Friends",
+            Panel::Chat => "Chat",
+            Panel::Challenges => "Challenges",
+            Panel::Rewards => "Rewards",
+            Panel::Achievements => "Achievements",
+            Panel::Settings => "Settings",
+        }
+    }
+
+    pub fn width(self) -> f32 {
+        match self {
+            Panel::Chat => 680.0,
+            _ => 384.0,
+        }
+    }
+
+    /// `max-height: min(640px, 100vh - 140px)` (Friends and Chat: 560px).
+    pub fn max_height(self, vh: f32) -> f32 {
+        let cap: f32 = match self {
+            Panel::Friends | Panel::Chat => 560.0,
+            _ => 640.0,
+        };
+        cap.min(vh - 140.0).max(160.0)
+    }
+
+    /// A conservative height used until the panel has been laid out once.
+    pub fn estimated_height(self, vh: f32) -> f32 {
+        let natural: f32 = match self {
+            Panel::Picker => 560.0,
+            Panel::Friends | Panel::Chat => 560.0,
+            Panel::Challenges => 540.0,
+            Panel::Rewards => 600.0,
+            Panel::Achievements => 560.0,
+            Panel::Settings => 420.0,
+        };
+        natural.min(self.max_height(vh))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Vec2 {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+}
+
+/// Keep a `size` box at `pos` inside the viewport: `EDGE` from the sides and bottom, at or below `min_top`.
+pub fn clamp(pos: Vec2, size: (f32, f32), vp: (f32, f32), min_top: f32) -> Vec2 {
+    let (w, h) = size;
+    let (vw, vh) = vp;
+    let x = pos.x.max(EDGE).min((vw - w - EDGE).max(EDGE));
+    let y = pos.y.max(min_top).min((vh - h - EDGE).max(min_top));
+    Vec2::new(x.round(), y.round())
+}
+
+/// Open panels, their z-order and their remembered positions.
+#[derive(Clone, Debug, Default)]
+pub struct Layout {
+    /// Open panels in the order they were opened (drives the active tabs).
+    pub open: Vec<Panel>,
+    /// Open panels back-to-front.
+    pub z: Vec<Panel>,
+    /// Remembered top-left corners (kept when a panel closes, so it reopens where it was dragged to).
+    pub pos: HashMap<Panel, Vec2>,
+    /// Laid-out sizes, reported by the view after each paint.
+    pub measured: HashMap<Panel, (f32, f32)>,
+    /// What was open before the UNO picker took over.
+    pub before_picker: Option<Vec<Panel>>,
+}
+
+impl Layout {
+    pub fn is_open(&self, p: Panel) -> bool {
+        self.open.contains(&p)
+    }
+
+    pub fn front(&self) -> Option<Panel> {
+        self.z.last().copied()
+    }
+
+    pub fn size_of(&self, p: Panel, vp: (f32, f32)) -> (f32, f32) {
+        self.measured.get(&p).copied().unwrap_or((p.width(), p.estimated_height(vp.1)))
+    }
+
+    /// Record a laid-out size; returns whether it changed.
+    pub fn set_measured(&mut self, p: Panel, size: (f32, f32)) -> bool {
+        let rounded = (size.0.round(), size.1.round());
+        self.measured.insert(p, rounded) != Some(rounded)
+    }
+
+    /// The clamped on-screen position of an open panel.
+    pub fn position(&mut self, p: Panel, vp: (f32, f32)) -> Vec2 {
+        let pos = match self.pos.get(&p) {
+            Some(pos) => *pos,
+            None => {
+                let spot = self.find_spot(p, vp);
+                self.pos.insert(p, spot);
+                spot
+            }
+        };
+        clamp(pos, self.size_of(p, vp), vp, TOP)
+    }
+
+    fn rect_of(&self, p: Panel, vp: (f32, f32)) -> Option<Rect> {
+        let pos = self.pos.get(&p)?;
+        let (w, h) = self.size_of(p, vp);
+        Some(Rect::new(pos.x, pos.y, w, h))
+    }
+
+    /// Where a newly opened panel goes: centred if alone, else beside the others on the first free spot.
+    pub fn find_spot(&self, p: Panel, vp: (f32, f32)) -> Vec2 {
+        let (vw, _) = vp;
+        let (w, h) = self.size_of(p, vp);
+        let others: Vec<Rect> = self.open.iter().filter(|o| **o != p).filter_map(|o| self.rect_of(*o, vp)).collect();
+        let y = TOP + 12.0;
+        if others.is_empty() {
+            return clamp(Vec2::new((vw - w) / 2.0, y), (w, h), vp, TOP);
+        }
+        let free = |x: f32, y: f32| {
+            x >= EDGE
+                && x + w <= vw - EDGE
+                && !others.iter().any(|o| x < o.right() + GAP && x + w + GAP > o.x && y < o.bottom() && y + h > o.y)
+        };
+        let right = others.iter().map(Rect::right).fold(f32::MIN, f32::max) + GAP;
+        if free(right, y) {
+            return Vec2::new(right, y);
+        }
+        let left = others.iter().map(|o| o.x).fold(f32::MAX, f32::min) - GAP - w;
+        if free(left, y) {
+            return Vec2::new(left, y);
+        }
+        let mut x = EDGE;
+        while x + w <= vw - EDGE {
+            if free(x, y) {
+                return Vec2::new(x, y);
+            }
+            x += 8.0;
+        }
+        let last = others[others.len() - 1];
+        clamp(Vec2::new(last.x + 36.0, last.y + 36.0), (w, h), vp, TOP)
+    }
+
+    pub fn raise(&mut self, p: Panel) {
+        if self.is_open(p) {
+            self.z.retain(|q| *q != p);
+            self.z.push(p);
+        }
+    }
+
+    pub fn open_panel(&mut self, p: Panel, vp: (f32, f32)) {
+        if !self.is_open(p) {
+            if !self.pos.contains_key(&p) {
+                let spot = self.find_spot(p, vp);
+                self.pos.insert(p, spot);
+            }
+            self.open.push(p);
+        }
+        self.raise(p);
+    }
+
+    pub fn close_panel(&mut self, p: Panel) {
+        self.open.retain(|q| *q != p);
+        self.z.retain(|q| *q != p);
+    }
+
+    /// Tab click: open (to the front) or close. Returns whether it is now open.
+    pub fn toggle(&mut self, p: Panel, vp: (f32, f32)) -> bool {
+        if self.is_open(p) {
+            self.close_panel(p);
+            false
+        } else {
+            self.open_panel(p, vp);
+            true
+        }
+    }
+
+    /// Replace the whole set of open panels (keeps remembered positions).
+    pub fn set_open(&mut self, panels: &[Panel], vp: (f32, f32)) {
+        self.open.clear();
+        self.z.clear();
+        for p in panels {
+            self.open_panel(*p, vp);
+        }
+    }
+
+    /// "Reset panel layout": forget dragged positions and lay the open panels out in a centred row (or, when they
+    /// do not fit side by side, on the first free spots).
+    pub fn reset(&mut self, vp: (f32, f32)) {
+        self.pos.clear();
+        let vis: Vec<Panel> = Panel::ORDER.iter().copied().filter(|p| self.is_open(*p)).collect();
+        let total: f32 = vis.iter().map(|p| self.size_of(*p, vp).0).sum::<f32>() + GAP * vis.len().saturating_sub(1) as f32;
+        if total <= vp.0 - 32.0 {
+            let mut x = (vp.0 - total) / 2.0;
+            for p in &vis {
+                self.pos.insert(*p, Vec2::new(x.round(), TOP + 12.0));
+                x += self.size_of(*p, vp).0 + GAP;
+            }
+        } else {
+            // Place one by one so each sees the ones before it.
+            let open = std::mem::take(&mut self.open);
+            for p in &vis {
+                let spot = self.find_spot(*p, vp);
+                self.pos.insert(*p, spot);
+                self.open.push(*p);
+            }
+            self.open = open;
+        }
+    }
+}
+
+/// Toast stack corner (Settings → Notification corner).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Corner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+    pub fn label(self) -> &'static str {
+        match self {
+            Corner::TopLeft => "Top left",
+            Corner::TopRight => "Top right",
+            Corner::BottomLeft => "Bottom left",
+            Corner::BottomRight => "Bottom right",
+        }
+    }
+    pub fn is_top(self) -> bool {
+        matches!(self, Corner::TopLeft | Corner::TopRight)
+    }
+    pub fn is_left(self) -> bool {
+        matches!(self, Corner::TopLeft | Corner::BottomLeft)
+    }
+}
+
+/// Where the toast stack sits: `inset` from the corner's side edge and `offset` from its top/bottom edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackPlacement {
+    pub corner: Corner,
+    pub inset: f32,
+    pub offset: f32,
+}
+
+/// Place the toast stack in `corner`, pushed clear of any `obstacles` (HUD, FPS pill, top bar, popover) that
+/// overlap its column on the same half of the screen.
+pub fn place_toasts(corner: Corner, vp: (f32, f32), obstacles: &[Rect]) -> StackPlacement {
+    let (vw, vh) = vp;
+    let x0 = if corner.is_left() { TOAST_MARGIN } else { vw - TOAST_MARGIN - TOAST_W };
+    let x1 = x0 + TOAST_W;
+    let in_column = obstacles.iter().filter(|r| r.w > 0.0 && r.right() > x0 && r.x < x1);
+    let offset = if corner.is_top() {
+        in_column.filter(|r| r.y < vh / 2.0).map(|r| r.bottom() + TOAST_GAP).fold(TOAST_MARGIN, f32::max)
+    } else {
+        in_column.filter(|r| r.bottom() > vh / 2.0).map(|r| vh - r.y + TOAST_GAP).fold(TOAST_MARGIN, f32::max)
+    };
+    StackPlacement { corner, inset: TOAST_MARGIN, offset }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Invite,
+    Achievement,
+    FriendOnline,
+    Chat,
+    Info,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub title: String,
+    pub sub: String,
+    /// Friend id for the avatar (invite / chat / online).
+    pub friend: Option<String>,
+    /// The compact pill style ("Vireo is online").
+    pub mini: bool,
+    pub life: Duration,
+    pub born: Instant,
+    /// What clicking it opens.
+    pub opens: Option<Panel>,
+}
+
+impl Toast {
+    pub fn new(kind: ToastKind, title: impl Into<String>, sub: impl Into<String>) -> Self {
+        let (life, mini, opens) = match kind {
+            ToastKind::Invite => (Duration::from_secs(6), false, Some(Panel::Friends)),
+            ToastKind::Achievement => (Duration::from_secs(6), false, Some(Panel::Achievements)),
+            ToastKind::FriendOnline => (Duration::from_secs(4), true, Some(Panel::Friends)),
+            ToastKind::Chat => (Duration::from_millis(4500), false, Some(Panel::Chat)),
+            ToastKind::Info => (Duration::from_millis(3500), false, None),
+        };
+        Toast { id: 0, kind, title: title.into(), sub: sub.into(), friend: None, mini, life, born: Instant::now(), opens }
+    }
+    pub fn with_friend(mut self, id: impl Into<String>) -> Self {
+        self.friend = Some(id.into());
+        self
+    }
+    pub fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.born) >= self.life
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinResult {
+    Pinned,
+    Unpinned,
+    Full,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddFriendError {
+    Empty,
+    AlreadyFriends(String),
+}
+
+/// Settings panel state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub toasts: bool,
+    pub corner: Corner,
+    pub fps: bool,
+    pub hud: bool,
+    pub hotkey: HotkeySpec,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { toasts: true, corner: Corner::TopRight, fps: true, hud: true, hotkey: HotkeySpec::shift_f2() }
+    }
+}
+
+/// Everything the overlay view renders besides the live session.
+#[derive(Clone, Debug)]
+pub struct UiState {
+    pub data: OverlayData,
+    pub layout: Layout,
+    pub settings: Settings,
+    pub presence: Presence,
+    /// Presence popover open.
+    pub popover: bool,
+    /// Settings → Overlay hotkey is waiting for a key.
+    pub capturing_hotkey: bool,
+    /// Why the last key pressed while capturing was refused (e.g. "needs Ctrl, Alt or Win").
+    pub hotkey_hint: Option<String>,
+    // Friends
+    pub add_open: bool,
+    pub requests_open: bool,
+    pub invited: HashSet<String>,
+    // Chat
+    pub active_thread: String,
+    // Challenges
+    pub challenge_tab: crate::data::ChallengeTab,
+    pub pins: Vec<String>,
+    // UNO picker
+    pub picks: Vec<String>,
+    // HUD
+    pub hud_pos: Option<Vec2>,
+    pub hud_size: (f32, f32),
+    // Toasts
+    pub toasts: Vec<Toast>,
+    next_toast: u64,
+}
+
+impl UiState {
+    pub fn new(data: OverlayData) -> Self {
+        let active_thread = data.threads.first().map(|t| t.id.clone()).unwrap_or_default();
+        UiState {
+            data,
+            layout: Layout::default(),
+            settings: Settings::default(),
+            presence: Presence::Online,
+            popover: false,
+            capturing_hotkey: false,
+            hotkey_hint: None,
+            add_open: false,
+            requests_open: true,
+            invited: HashSet::new(),
+            active_thread,
+            challenge_tab: crate::data::ChallengeTab::Weekly,
+            pins: Vec::new(),
+            picks: Vec::new(),
+            hud_pos: None,
+            hud_size: (HUD_W, 96.0),
+            toasts: Vec::new(),
+            next_toast: 1,
+        }
+    }
+
+    /// The `--preview` demo: placeholder data with the prototype's first weekly challenge pinned to the HUD. The live
+    /// app uses `UiState::new(OverlayData::default())` (no data, no pins, so no HUD until the user pins something).
+    pub fn preview() -> Self {
+        let mut s = UiState::new(OverlayData::placeholder());
+        s.pins = vec!["w1".into()];
+        s
+    }
+
+    /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side.
+    pub fn with_default_panels(mut self, vp: (f32, f32)) -> Self {
+        self.layout.set_open(&[Panel::Friends, Panel::Challenges], vp);
+        self.layout.reset(vp);
+        self
+    }
+
+    // ----- panels -----
+
+    pub fn toggle_panel(&mut self, p: Panel, vp: (f32, f32)) {
+        if self.layout.toggle(p, vp) && p == Panel::Chat {
+            let id = self.active_thread.clone();
+            self.mark_read(&id);
+        }
+    }
+
+    pub fn ensure_panel(&mut self, p: Panel, vp: (f32, f32)) {
+        self.layout.open_panel(p, vp);
+    }
+
+    /// The game asked for the UNO friend picker: it takes over the panel area until sent or cancelled.
+    pub fn open_picker(&mut self, vp: (f32, f32)) {
+        if !self.layout.is_open(Panel::Picker) {
+            self.layout.before_picker = Some(self.layout.open.clone());
+        }
+        self.picks.clear();
+        self.layout.set_open(&[Panel::Picker], vp);
+    }
+
+    /// Close the picker and restore the panels that were open before. Returns the picked friends' names.
+    pub fn close_picker(&mut self, vp: (f32, f32)) -> Vec<String> {
+        let names = self.picks.iter().filter_map(|id| self.data.friend(id)).map(|f| f.name.clone()).collect();
+        let before = self.layout.before_picker.take().unwrap_or_else(|| vec![Panel::Friends]);
+        self.layout.set_open(&before, vp);
+        self.picks.clear();
+        names
+    }
+
+    pub fn toggle_pick(&mut self, id: &str) {
+        let reachable = self.data.friend(id).is_some_and(|f| f.presence != Presence::Offline);
+        if let Some(i) = self.picks.iter().position(|p| p == id) {
+            self.picks.remove(i);
+        } else if reachable && self.picks.len() < MAX_PICKS {
+            self.picks.push(id.into());
+        }
+    }
+
+    // ----- friends -----
+
+    pub fn add_friend(&mut self, name: &str) -> Result<(), AddFriendError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AddFriendError::Empty);
+        }
+        if let Some(f) = self.data.friends.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+            return Err(AddFriendError::AlreadyFriends(f.name.clone()));
+        }
+        self.data.sent_requests.insert(0, name.to_string());
+        self.data.sent_requests.truncate(3);
+        self.add_open = false;
+        Ok(())
+    }
+
+    pub fn accept_request(&mut self, id: &str) {
+        if let Some(i) = self.data.requests.iter().position(|r| r.id == id) {
+            let r = self.data.requests.remove(i);
+            let at = self.data.friends.iter().filter(|f| f.presence == Presence::Online).count();
+            self.data.friends.insert(
+                at.min(self.data.friends.len()),
+                Friend { id: r.id, name: r.name, tint: r.tint, presence: Presence::Online, status: "Online · new friend".into() },
+            );
+        }
+    }
+
+    pub fn decline_request(&mut self, id: &str) {
+        self.data.requests.retain(|r| r.id != id);
+    }
+
+    pub fn invite_friend(&mut self, id: &str) {
+        self.invited.insert(id.to_string());
+    }
+
+    /// Friends grouped for the list, filtered by `query` (case-insensitive substring).
+    pub fn friend_groups(&self, query: &str) -> [(&'static str, Vec<&Friend>); 3] {
+        let q = query.trim().to_lowercase();
+        let matches = |f: &&Friend| q.is_empty() || f.name.to_lowercase().contains(&q);
+        let by = |pred: fn(Presence) -> bool| self.data.friends.iter().filter(|f| pred(f.presence)).filter(matches).collect();
+        [
+            ("Online", by(|p| matches!(p, Presence::Online | Presence::DoNotDisturb))),
+            ("Away", by(|p| p == Presence::Away)),
+            ("Offline", by(|p| matches!(p, Presence::Offline | Presence::Invisible))),
+        ]
+    }
+
+    // ----- chat -----
+
+    pub fn mark_read(&mut self, thread: &str) {
+        if let Some(t) = self.data.threads.iter_mut().find(|t| t.id == thread) {
+            t.unread = 0;
+        }
+    }
+
+    pub fn select_thread(&mut self, id: &str) {
+        self.active_thread = id.to_string();
+        self.mark_read(id);
+    }
+
+    /// Message button on a friend: open (or start) the direct thread and the Chat panel.
+    pub fn open_thread_for(&mut self, friend_id: &str, vp: (f32, f32)) {
+        let existing = self.data.threads.iter().find(|t| t.kind == ThreadKind::Direct(friend_id.into())).map(|t| t.id.clone());
+        let id = match existing {
+            Some(id) => id,
+            None => {
+                let Some(f) = self.data.friend(friend_id) else { return };
+                let t = ChatThread {
+                    id: friend_id.into(),
+                    name: f.name.clone(),
+                    kind: ThreadKind::Direct(friend_id.into()),
+                    unread: 0,
+                    entries: vec![],
+                };
+                self.data.threads.insert(0, t);
+                friend_id.to_string()
+            }
+        };
+        self.select_thread(&id);
+        self.ensure_panel(Panel::Chat, vp);
+    }
+
+    /// Append our message to the active thread and move that thread to the top. Returns false for blank text.
+    pub fn send_message(&mut self, text: &str, time: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        let Some(i) = self.data.threads.iter().position(|t| t.id == self.active_thread) else { return false };
+        let mut t = self.data.threads.remove(i);
+        t.entries.push(ChatEntry::Message { from: Sender::Me, time: time.into(), text: text.into() });
+        self.data.threads.insert(0, t);
+        true
+    }
+
+    // ----- challenges / rewards -----
+
+    pub fn toggle_pin(&mut self, id: &str) -> PinResult {
+        if let Some(i) = self.pins.iter().position(|p| p == id) {
+            self.pins.remove(i);
+            PinResult::Unpinned
+        } else if self.pins.len() >= MAX_PINS {
+            PinResult::Full
+        } else {
+            self.pins.push(id.into());
+            PinResult::Pinned
+        }
+    }
+
+    pub fn pinned(&self) -> Vec<&crate::data::Challenge> {
+        self.data.challenges.all().filter(|c| self.pins.contains(&c.id)).collect()
+    }
+
+    /// Claim a ready reward we can afford. Returns whether it was claimed.
+    pub fn claim(&mut self, id: &str) -> bool {
+        let units = self.data.units;
+        let Some(r) = self.data.rewards.iter_mut().find(|r| r.id == id) else { return false };
+        if r.state != RewardState::Ready || r.cost > units {
+            return false;
+        }
+        r.state = RewardState::Claimed;
+        r.sub = "Claimed just now".into();
+        self.data.units -= r.cost;
+        true
+    }
+
+    // ----- HUD -----
+
+    pub fn hud_visible(&self) -> bool {
+        // Pins that match no known challenge draw nothing, so they don't count.
+        self.settings.hud && !self.pinned().is_empty()
+    }
+
+    pub fn hud_position(&self, vp: (f32, f32)) -> Vec2 {
+        let pos = self.hud_pos.unwrap_or(Vec2::new(vp.0 - HUD_W - 24.0, 24.0));
+        clamp(pos, self.hud_size, vp, EDGE)
+    }
+
+    // ----- toasts -----
+
+    /// Whether a non-forced toast would be shown right now.
+    pub fn toasts_muted(&self) -> bool {
+        !self.settings.toasts || self.presence == Presence::DoNotDisturb
+    }
+
+    /// Show a toast unless notifications are muted (`force` shows it anyway). Returns its id if shown.
+    pub fn push_toast(&mut self, mut toast: Toast, force: bool) -> Option<u64> {
+        if !force && self.toasts_muted() {
+            return None;
+        }
+        toast.id = self.next_toast;
+        self.next_toast += 1;
+        self.toasts.push(toast);
+        while self.toasts.len() > MAX_TOASTS {
+            self.toasts.remove(0);
+        }
+        Some(self.next_toast - 1)
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64) -> Option<Toast> {
+        let i = self.toasts.iter().position(|t| t.id == id)?;
+        Some(self.toasts.remove(i))
+    }
+
+    /// Drop expired toasts; returns whether any were removed.
+    pub fn expire_toasts(&mut self, now: Instant) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| !t.expired(now));
+        self.toasts.len() != before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VP: (f32, f32) = (1920.0, 1080.0);
+
+    fn ui() -> UiState {
+        UiState::preview()
+    }
+
+    #[test]
+    fn live_state_starts_empty_with_no_hud() {
+        let s = UiState::new(OverlayData::default()).with_default_panels(VP);
+        assert!(s.pins.is_empty());
+        assert!(!s.hud_visible());
+        assert!(s.toasts.is_empty());
+        assert!(s.data.fps.is_none());
+        assert!(s.data.friends.is_empty() && s.data.threads.is_empty());
+    }
+
+    #[test]
+    fn stale_pins_do_not_show_the_hud() {
+        let mut s = UiState::new(OverlayData::default());
+        s.pins = vec!["w1".into()];
+        assert!(!s.hud_visible());
+    }
+
+    #[test]
+    fn clamp_keeps_boxes_inside_and_below_the_bar() {
+        assert_eq!(clamp(Vec2::new(-50.0, 0.0), (384.0, 500.0), VP, TOP), Vec2::new(EDGE, TOP));
+        assert_eq!(clamp(Vec2::new(5000.0, 5000.0), (384.0, 500.0), VP, TOP), Vec2::new(1920.0 - 384.0 - 8.0, 1080.0 - 500.0 - 8.0));
+        // Taller than the viewport: pinned to min_top rather than going above it.
+        assert_eq!(clamp(Vec2::new(10.0, 10.0), (384.0, 2000.0), VP, TOP).y, TOP);
+    }
+
+    #[test]
+    fn default_panels_sit_side_by_side_centred() {
+        let mut s = ui().with_default_panels(VP);
+        let f = s.layout.position(Panel::Friends, VP);
+        let c = s.layout.position(Panel::Challenges, VP);
+        assert_eq!(f.y, TOP + 12.0);
+        assert_eq!(c.x - f.x, 384.0 + GAP);
+        let total = 384.0 * 2.0 + GAP;
+        assert_eq!(f.x, ((1920.0 - total) / 2.0_f32).round());
+    }
+
+    #[test]
+    fn new_panels_go_beside_the_open_ones_and_positions_are_remembered() {
+        let mut s = ui().with_default_panels(VP);
+        s.toggle_panel(Panel::Rewards, VP);
+        let r = s.layout.position(Panel::Rewards, VP);
+        let c = s.layout.position(Panel::Challenges, VP);
+        assert_eq!(r.x, c.x + 384.0 + GAP);
+        assert_eq!(s.layout.front(), Some(Panel::Rewards));
+
+        // Drag it somewhere, close and reopen: same spot.
+        s.layout.pos.insert(Panel::Rewards, Vec2::new(40.0, 300.0));
+        s.toggle_panel(Panel::Rewards, VP);
+        assert!(!s.layout.is_open(Panel::Rewards));
+        s.toggle_panel(Panel::Rewards, VP);
+        assert_eq!(s.layout.position(Panel::Rewards, VP), Vec2::new(40.0, 300.0));
+    }
+
+    #[test]
+    fn raise_moves_to_front_only_when_open() {
+        let mut s = ui().with_default_panels(VP);
+        s.layout.raise(Panel::Friends);
+        assert_eq!(s.layout.front(), Some(Panel::Friends));
+        s.layout.raise(Panel::Settings);
+        assert_eq!(s.layout.front(), Some(Panel::Friends));
+    }
+
+    #[test]
+    fn reset_forgets_drags() {
+        let mut s = ui().with_default_panels(VP);
+        let before = s.layout.position(Panel::Friends, VP);
+        s.layout.pos.insert(Panel::Friends, Vec2::new(900.0, 400.0));
+        s.layout.reset(VP);
+        assert_eq!(s.layout.position(Panel::Friends, VP), before);
+    }
+
+    #[test]
+    fn reset_falls_back_to_free_spots_when_too_wide() {
+        let mut s = ui();
+        let vp = (1280.0, 720.0);
+        s.layout.set_open(&[Panel::Friends, Panel::Chat, Panel::Challenges, Panel::Settings], vp);
+        s.layout.reset(vp);
+        for p in [Panel::Friends, Panel::Chat, Panel::Challenges, Panel::Settings] {
+            let pos = s.layout.position(p, vp);
+            assert!(pos.x >= EDGE && pos.x + p.width() <= vp.0 - EDGE + 0.5, "{p:?} at {pos:?}");
+            assert!(pos.y >= TOP);
+        }
+    }
+
+    #[test]
+    fn picker_takes_over_and_restores() {
+        let mut s = ui().with_default_panels(VP);
+        s.open_picker(VP);
+        assert_eq!(s.layout.open, vec![Panel::Picker]);
+        s.toggle_pick("v");
+        s.toggle_pick("l");
+        s.toggle_pick("n"); // offline: ignored
+        s.toggle_pick("k");
+        s.toggle_pick("m"); // full
+        assert_eq!(s.picks, ["v", "l", "k"]);
+        s.toggle_pick("l");
+        assert_eq!(s.picks, ["v", "k"]);
+        let names = s.close_picker(VP);
+        assert_eq!(names, ["Vireo", "Kestrel_9"]);
+        assert_eq!(s.layout.open, vec![Panel::Friends, Panel::Challenges]);
+    }
+
+    #[test]
+    fn pins_cap_at_three() {
+        let mut s = ui();
+        assert_eq!(s.pins, ["w1"]);
+        assert_eq!(s.toggle_pin("w2"), PinResult::Pinned);
+        assert_eq!(s.toggle_pin("l1"), PinResult::Pinned);
+        assert_eq!(s.toggle_pin("c1"), PinResult::Full);
+        assert_eq!(s.toggle_pin("w1"), PinResult::Unpinned);
+        assert_eq!(s.pinned().len(), 2);
+        s.settings.hud = false;
+        assert!(!s.hud_visible());
+    }
+
+    #[test]
+    fn claim_respects_state_and_balance() {
+        let mut s = ui();
+        assert!(s.claim("r1"));
+        assert!(!s.claim("r1"), "already claimed");
+        assert!(s.claim("r2"));
+        assert_eq!(s.data.units, 940);
+        assert!(!s.claim("r3"), "1,000 > 940");
+        assert!(!s.claim("r5"), "locked");
+        assert!(!s.data.rewards_badge());
+    }
+
+    #[test]
+    fn friends_requests_and_add() {
+        let mut s = ui();
+        s.accept_request("c");
+        assert!(s.data.friend("c").is_some_and(|f| f.presence == Presence::Online));
+        s.decline_request("h");
+        assert!(s.data.requests.is_empty());
+        assert_eq!(s.add_friend("  "), Err(AddFriendError::Empty));
+        assert_eq!(s.add_friend("vireo"), Err(AddFriendError::AlreadyFriends("Vireo".into())));
+        for n in ["a", "b", "c2", "d"] {
+            s.add_friend(n).unwrap();
+        }
+        assert_eq!(s.data.sent_requests, ["d", "c2", "b"]);
+        let [on, away, off] = s.friend_groups("o");
+        assert_eq!(on.1.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Moth.exe", "Vireo", "lowtide", "Corvid"]);
+        assert!(away.1.is_empty());
+        assert_eq!(off.1.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Oaken"]);
+    }
+
+    #[test]
+    fn chat_threads() {
+        let mut s = ui().with_default_panels(VP);
+        assert_eq!(s.active_thread, "k");
+        s.toggle_panel(Panel::Chat, VP);
+        s.select_thread("sq");
+        assert_eq!(s.data.thread("sq").unwrap().unread, 0);
+        assert!(!s.send_message("   ", "9:50"));
+        assert!(s.send_message("on my way", "9:50"));
+        assert_eq!(s.data.threads[0].id, "sq");
+        s.open_thread_for("b", VP);
+        assert_eq!(s.active_thread, "b");
+        assert_eq!(s.data.threads[0].name, "Brisk");
+        s.open_thread_for("k", VP);
+        assert_eq!(s.active_thread, "k");
+        assert_eq!(s.data.threads.iter().filter(|t| t.id == "k").count(), 1);
+    }
+
+    #[test]
+    fn toasts_mute_cap_and_expire() {
+        let mut s = ui();
+        s.presence = Presence::DoNotDisturb;
+        assert_eq!(s.push_toast(Toast::new(ToastKind::Achievement, "a", "b"), false), None);
+        assert!(s.push_toast(Toast::new(ToastKind::Info, "i", "forced"), true).is_some());
+        s.presence = Presence::Online;
+        for i in 0..5 {
+            s.push_toast(Toast::new(ToastKind::Chat, format!("t{i}"), ""), false);
+        }
+        assert_eq!(s.toasts.len(), MAX_TOASTS);
+        assert_eq!(s.toasts[0].title, "t1");
+        let id = s.toasts[0].id;
+        assert!(s.dismiss_toast(id).is_some());
+        assert!(s.expire_toasts(Instant::now() + Duration::from_secs(10)));
+        assert!(s.toasts.is_empty());
+    }
+
+    #[test]
+    fn toast_stack_dodges_hud_and_fps() {
+        // Top right with the HUD in its default spot: pushed below it.
+        let hud = Rect::new(1920.0 - 270.0 - 24.0, 24.0, 270.0, 120.0);
+        let p = place_toasts(Corner::TopRight, VP, &[hud]);
+        assert_eq!(p.offset, 24.0 + 120.0 + TOAST_GAP);
+        // Top left: the FPS pill (20,20,80x28) is in the column.
+        let fps = Rect::new(20.0, 20.0, 80.0, 28.0);
+        assert_eq!(place_toasts(Corner::TopLeft, VP, &[hud, fps]).offset, TOAST_MARGIN.max(48.0 + TOAST_GAP));
+        // Bottom corners ignore top-half obstacles.
+        assert_eq!(place_toasts(Corner::BottomRight, VP, &[hud]).offset, TOAST_MARGIN);
+        let low = Rect::new(1700.0, 1000.0, 100.0, 40.0);
+        assert_eq!(place_toasts(Corner::BottomRight, VP, &[low]).offset, 1080.0 - 1000.0 + TOAST_GAP);
+    }
+
+    #[test]
+    fn hud_defaults_top_right_and_clamps() {
+        let mut s = ui();
+        assert_eq!(s.hud_position(VP), Vec2::new(1920.0 - HUD_W - 24.0, 24.0));
+        s.hud_pos = Some(Vec2::new(-100.0, -100.0));
+        assert_eq!(s.hud_position(VP), Vec2::new(EDGE, EDGE));
+    }
+}

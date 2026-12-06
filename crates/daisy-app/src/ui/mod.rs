@@ -1,0 +1,873 @@
+//! The GPUI overlay view.
+//!
+//! One transparent, borderless, topmost window laid over the game. Open: interactive top bar + free-floating
+//! panels, focused so `Esc` works. Closed: the window turns click-through and non-activating and only draws the
+//! FPS pill, the pinned-challenges HUD and toasts (or hides entirely when there is nothing to draw).
+//!
+//! - [`chrome`]: backdrop, top bar, presence popover, FPS pill, HUD, toasts.
+//! - [`panels`]: the panel shell and Friends / Chat / Challenges / Rewards / Achievements / Settings / UNO picker.
+//! - [`theme`]: tokens, icons, small components. [`input`]: the text field.
+
+pub mod chrome;
+pub mod input;
+pub mod panels;
+pub mod theme;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use daisy_app::data::OverlayData;
+use daisy_app::hotkey::{Hotkey, HotkeyReject, HotkeySpec, Mods};
+use daisy_app::model::{Intent, OverlayModel, TriggerSource};
+use daisy_app::state::{self, Panel, Rect, Toast, ToastKind, UiState, Vec2};
+use daisy_app::win32::{self, Hwnd};
+use daisy_ipc::UiCommand;
+use gpui::{
+    actions, canvas, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseMoveEvent, MouseUpEvent, Point, Pixels, ScrollHandle, Subscription, WeakEntity, Window,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+use input::{InputEvent, TextInput};
+
+actions!(daisy, [CloseOverlay]);
+
+pub const KEY_CONTEXT: &str = "DaisyOverlay";
+const STORE_URL: &str = "https://store.ubisoft.com/";
+
+/// Sizes the view measures while painting, folded back into the layout on the next render.
+#[derive(Default)]
+pub struct Measured {
+    pub panels: HashMap<Panel, (f32, f32)>,
+    pub hud: Option<(f32, f32)>,
+    pub me_button: Option<Rect>,
+    pub bar: Option<Rect>,
+    pub fps: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DragTarget {
+    Panel(Panel),
+    Hud,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    target: DragTarget,
+    /// Pointer minus the dragged box's top-left at mouse down.
+    offset: Vec2,
+    start: Vec2,
+    /// Becomes true after a few pixels of movement, so clicks on header buttons stay clicks.
+    active: bool,
+}
+
+pub struct Inputs {
+    pub friend_search: Entity<TextInput>,
+    pub add_friend: Entity<TextInput>,
+    pub composer: Entity<TextInput>,
+    pub picker_search: Entity<TextInput>,
+}
+
+/// How `daisy-app` was started.
+#[derive(Clone, Debug, Default)]
+pub struct LaunchOptions {
+    /// Standalone demo: no daemon connection, placeholder data everywhere, a painted game backdrop.
+    pub preview: bool,
+}
+
+pub struct Overlay {
+    model: OverlayModel,
+    ui: UiState,
+    hwnd: Hwnd,
+    focus: FocusHandle,
+    /// `None` in preview mode (no daemon).
+    commands: Option<UnboundedSender<UiCommand>>,
+    /// The window to give focus back to on close (the game, or whatever was in front when there is no game).
+    restore_to: Option<Hwnd>,
+    inputs: Inputs,
+    drag: Option<Drag>,
+    measured: Rc<RefCell<Measured>>,
+    preview: bool,
+    hotkey: Option<Hotkey>,
+    hotkey_tx: UnboundedSender<()>,
+    /// Bumped on every open (re-runs the bar's settle animation) and per panel on every show (card-in).
+    open_gen: u64,
+    panel_gen: HashMap<Panel, u64>,
+    /// Whether the closed-state layer (HUD / toasts) is currently shown click-through.
+    closed_layer_shown: bool,
+    /// Last laid-out viewport in logical px.
+    vp: (f32, f32),
+    fps_seed: u32,
+    chat_scroll: ScrollHandle,
+    _subs: Vec<Subscription>,
+}
+
+/// `9:41`-style local time.
+pub fn now_hm() -> String {
+    let t = unsafe {
+        let mut st = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
+        st
+    };
+    format!("{}:{:02}", t.wHour, t.wMinute)
+}
+
+impl Overlay {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        hwnd: Hwnd,
+        opts: &LaunchOptions,
+        commands: Option<UnboundedSender<UiCommand>>,
+        hotkey: Option<Hotkey>,
+        hotkey_tx: UnboundedSender<()>,
+        vp: (f32, f32),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Placeholder data (and its pinned challenge, FPS counter, ...) only in the preview demo: over a real game the
+        // closed layer must stay empty until real toasts / pins exist.
+        let ui = if opts.preview {
+            let mut ui = UiState::preview();
+            ui.data.fps = Some(144);
+            ui
+        } else {
+            UiState::new(OverlayData::default())
+        }
+        .with_default_panels(vp);
+        let first_thread = ui.data.threads.first().map(|t| t.name.clone()).unwrap_or_default();
+        let inputs = Inputs {
+            friend_search: cx.new(|cx| TextInput::new("Search friends", cx)),
+            add_friend: cx.new(|cx| TextInput::new("Add friend by Ubisoft name…", cx)),
+            composer: cx.new(|cx| TextInput::new(format!("Message {first_thread}"), cx)),
+            picker_search: cx.new(|cx| TextInput::new("Search friends", cx)),
+        };
+        let subs = vec![
+            cx.subscribe_in(&inputs.friend_search, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Cancel => this.escape(window, cx),
+                _ => cx.notify(),
+            }),
+            cx.subscribe_in(&inputs.add_friend, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Submit => this.submit_add_friend(window, cx),
+                // Esc collapses the field, never closes the overlay.
+                InputEvent::Cancel => this.set_add_open(false, window, cx),
+                InputEvent::Changed => cx.notify(),
+            }),
+            cx.subscribe_in(&inputs.composer, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Submit => this.send_message(cx),
+                InputEvent::Cancel => this.escape(window, cx),
+                InputEvent::Changed => cx.notify(),
+            }),
+            cx.subscribe_in(&inputs.picker_search, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Cancel => this.escape(window, cx),
+                _ => cx.notify(),
+            }),
+        ];
+
+        // Toast lifetimes and the (preview) FPS counter.
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(225)).await;
+            if this.update_in(cx, |this, _window, cx| this.tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        Overlay {
+            model: OverlayModel::default(),
+            ui,
+            hwnd,
+            focus: cx.focus_handle(),
+            commands,
+            restore_to: None,
+            inputs,
+            drag: None,
+            measured: Rc::default(),
+            preview: opts.preview,
+            hotkey,
+            hotkey_tx,
+            open_gen: 0,
+            panel_gen: HashMap::new(),
+            closed_layer_shown: false,
+            vp,
+            fps_seed: 0x2545_f491,
+            chat_scroll: ScrollHandle::new(),
+            _subs: subs,
+        }
+    }
+
+    pub fn hwnd(&self) -> Hwnd {
+        self.hwnd
+    }
+
+    pub fn model_mut(&mut self) -> &mut OverlayModel {
+        &mut self.model
+    }
+
+    fn send(&self, cmd: UiCommand) {
+        if let Some(tx) = &self.commands {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    // ----- open / close -----
+
+    pub fn handle_intent(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        match intent {
+            Intent::None => {}
+            Intent::Open { source, game_pid } => self.open(source, game_pid, window, cx),
+            Intent::Close => self.close(cx),
+        }
+        // Game pids / session may have changed what the closed layer shows.
+        self.sync_closed_layer(cx);
+    }
+
+    /// The rect to cover (the game's client area, else the primary monitor) and the window to restore focus to.
+    fn target(&self, game_pid: Option<u32>) -> (win32::Rect, Option<Hwnd>) {
+        let pids = self.model.candidate_pids(game_pid);
+        match win32::find_game_window(&pids) {
+            Some(game) => (win32::client_rect_on_screen(game).unwrap_or_else(win32::primary_monitor_rect), Some(game)),
+            None => (win32::primary_monitor_rect(), win32::foreground_window().filter(|h| *h != self.hwnd)),
+        }
+    }
+
+    pub fn open(&mut self, source: TriggerSource, game_pid: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.open {
+            return;
+        }
+        let overlay = self.hwnd;
+        let (rect, restore_to) = self.target(game_pid);
+        tracing::info!(%source, ?restore_to, ?rect, "opening overlay");
+        self.restore_to = restore_to;
+        self.model.set_open(true, Some(source));
+        self.send(UiCommand::SetOverlayOpen { open: true });
+        self.open_gen += 1;
+        self.ui.popover = false;
+        // Opening while an invite toast is up lands on Friends.
+        if let Some(id) = self.ui.toasts.iter().find(|t| t.kind == ToastKind::Invite).map(|t| t.id) {
+            self.ui.dismiss_toast(id);
+            self.show_panel(Panel::Friends);
+        }
+        for p in self.ui.layout.open.clone() {
+            self.bump_panel(p);
+        }
+        self.closed_layer_shown = false;
+        cx.notify();
+
+        // Win32 calls that synchronously re-enter GPUI's window procedure (WM_SIZE, WM_ACTIVATE, ...) must not run
+        // while the App is borrowed, i.e. inside this update. Run them on the next main-loop turn instead.
+        let focus = self.focus.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            win32::place_topmost(overlay, rect);
+            win32::set_click_through(overlay, false);
+            let focused = win32::show_and_focus(overlay);
+            tracing::debug!(focused, "overlay shown");
+            let _ = cx.update(|window, cx| window.focus(&focus, cx));
+        })
+        .detach();
+    }
+
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if !self.model.open {
+            return;
+        }
+        tracing::info!(restore_to = ?self.restore_to, "closing overlay");
+        self.model.set_open(false, None);
+        self.send(UiCommand::SetOverlayOpen { open: false });
+        self.ui.popover = false;
+        self.end_hotkey_capture(None, cx);
+        self.drag = None;
+        if self.ui.layout.is_open(Panel::Picker) {
+            self.ui.close_picker(self.vp);
+        }
+        let keep = self.closed_layer_has_content();
+        self.closed_layer_shown = keep;
+        cx.notify();
+
+        let overlay = self.hwnd;
+        let restore_to = self.restore_to.take();
+        cx.spawn(async move |_this, _cx| {
+            win32::set_click_through(overlay, true);
+            if !keep {
+                win32::hide(overlay);
+            }
+            if let Some(game) = restore_to.filter(|h| h.is_alive()) {
+                win32::force_foreground(game);
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The hotkey is unregistered while Settings listens for a new one, but a press may already be queued.
+        if self.ui.capturing_hotkey {
+            return;
+        }
+        let intent = self.model.hotkey();
+        self.handle_intent(intent, window, cx);
+    }
+
+    /// The closed layer only draws over a running game (or in preview), and only when it has something to show.
+    fn closed_layer_has_content(&self) -> bool {
+        let game = self.preview || !self.model.active_game_pids.is_empty();
+        game && (!self.ui.toasts.is_empty()
+            || self.ui.hud_visible()
+            || (self.ui.settings.fps && self.ui.data.fps.is_some()))
+    }
+
+    /// While closed: show the click-through layer when it has content, hide the window when it does not.
+    fn sync_closed_layer(&mut self, cx: &mut Context<Self>) {
+        if self.model.open {
+            return;
+        }
+        let want = self.closed_layer_has_content();
+        if want == self.closed_layer_shown {
+            return;
+        }
+        self.closed_layer_shown = want;
+        let overlay = self.hwnd;
+        let rect = want.then(|| self.target(None).0);
+        cx.spawn(async move |_this, _cx| match rect {
+            Some(rect) => {
+                win32::set_click_through(overlay, true);
+                win32::place_topmost(overlay, rect);
+                win32::show_no_activate(overlay);
+            }
+            None => win32::hide(overlay),
+        })
+        .detach();
+    }
+
+    // ----- panels -----
+
+    fn bump_panel(&mut self, p: Panel) {
+        *self.panel_gen.entry(p).or_default() += 1;
+    }
+
+    fn show_panel(&mut self, p: Panel) {
+        if !self.ui.layout.is_open(p) {
+            self.bump_panel(p);
+        }
+        self.ui.ensure_panel(p, self.vp);
+    }
+
+    fn toggle_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
+        if !self.ui.layout.is_open(p) {
+            self.bump_panel(p);
+            if p == Panel::Chat {
+                self.chat_scroll.scroll_to_bottom();
+            }
+        }
+        self.ui.toggle_panel(p, self.vp);
+        cx.notify();
+    }
+
+    fn close_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
+        self.ui.layout.close_panel(p);
+        cx.notify();
+    }
+
+    /// The game's "invite friends" flow: the UNO picker takes over the panel area.
+    pub fn show_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui.open_picker(self.vp);
+        self.bump_panel(Panel::Picker);
+        self.inputs.picker_search.update(cx, |i, cx| i.clear(cx));
+        if self.model.open {
+            cx.notify();
+        } else {
+            self.open(TriggerSource::Hotkey, None, window, cx);
+        }
+    }
+
+    fn finish_picker(&mut self, send: bool, cx: &mut Context<Self>) {
+        let names = self.ui.close_picker(self.vp);
+        self.close(cx);
+        if send && !names.is_empty() {
+            let toast = Toast::new(ToastKind::Info, format!("Invited {}", names.join(", ")), "UNO · invites sent from the game");
+            self.push_toast(toast, true, cx);
+        }
+    }
+
+    // ----- escape / keys -----
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ui.capturing_hotkey {
+            self.end_hotkey_capture(None, cx);
+        } else if self.ui.popover {
+            self.ui.popover = false;
+        } else if self.ui.layout.is_open(Panel::Picker) {
+            self.finish_picker(false, cx);
+        } else {
+            self.close(cx);
+            return;
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Settings → Overlay hotkey is listening: the next non-modifier key becomes the hotkey.
+    fn capture_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if !self.ui.capturing_hotkey {
+            return;
+        }
+        let k = &ev.keystroke;
+        if k.key == "escape" {
+            return; // handled by the CloseOverlay action
+        }
+        cx.stop_propagation();
+        let m = k.modifiers;
+        let mods = Mods { ctrl: m.control, alt: m.alt, shift: m.shift, win: m.platform };
+        match HotkeySpec::from_key(mods, &k.key) {
+            Ok(spec) => self.end_hotkey_capture(Some(spec), cx),
+            // A bare modifier, Escape, arrows, ...: keep listening quietly.
+            Err(HotkeyReject::Unsupported) => {}
+            // A bare typing key: keep listening and say why it was refused.
+            Err(e @ HotkeyReject::NeedsModifier) => {
+                self.ui.hotkey_hint = Some(e.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// Settings → Overlay hotkey → Change: unregister the current hotkey while listening, so pressing it neither
+    /// toggles the overlay nor gets swallowed before we can capture it.
+    fn begin_hotkey_capture(&mut self, cx: &mut Context<Self>) {
+        if self.ui.capturing_hotkey {
+            return;
+        }
+        self.ui.capturing_hotkey = true;
+        self.ui.hotkey_hint = None;
+        drop(self.hotkey.take());
+        cx.notify();
+    }
+
+    /// Stop listening: register `new` if given (falling back to the previous hotkey if that fails), else restore the
+    /// previous hotkey. Any failure is surfaced as a toast rather than silently leaving no hotkey.
+    fn end_hotkey_capture(&mut self, new: Option<HotkeySpec>, cx: &mut Context<Self>) {
+        if !self.ui.capturing_hotkey {
+            return;
+        }
+        self.ui.capturing_hotkey = false;
+        self.ui.hotkey_hint = None;
+        let tx = self.hotkey_tx.clone();
+        let register = |spec: &HotkeySpec| {
+            let tx = tx.clone();
+            Hotkey::register(spec, move || {
+                let _ = tx.send(());
+            })
+        };
+        if let Some(spec) = new {
+            match register(&spec) {
+                Ok(h) => {
+                    tracing::info!(hotkey = %spec.label(), "overlay hotkey changed");
+                    self.hotkey = Some(h);
+                    self.ui.settings.hotkey = spec;
+                }
+                Err(e) => {
+                    tracing::warn!("{e}");
+                    let t = Toast::new(ToastKind::Info, format!("{} is unavailable", spec.label()), "Another app already uses it");
+                    self.push_toast(t, true, cx);
+                }
+            }
+        }
+        if self.hotkey.is_none() {
+            let old = self.ui.settings.hotkey.clone();
+            match register(&old) {
+                Ok(h) => self.hotkey = Some(h),
+                Err(e) => {
+                    tracing::error!("restoring the overlay hotkey failed: {e}");
+                    let t = Toast::new(
+                        ToastKind::Info,
+                        "Overlay hotkey is off",
+                        format!("{} could not be re-registered · pick another in Settings", old.label()),
+                    );
+                    self.push_toast(t, true, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ----- toasts -----
+
+    pub fn push_toast(&mut self, toast: Toast, force: bool, cx: &mut Context<Self>) {
+        if self.ui.push_toast(toast, force).is_none() {
+            tracing::debug!("toast suppressed (muted or do not disturb)");
+        }
+        cx.notify();
+        self.sync_closed_layer(cx);
+    }
+
+    fn click_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(t) = self.ui.dismiss_toast(id) {
+            if let Some(p) = t.opens {
+                self.show_panel(p);
+            }
+        }
+        cx.notify();
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.ui.expire_toasts(Instant::now());
+        if self.preview && self.ui.settings.fps {
+            if let Some(fps) = self.ui.data.fps {
+                // xorshift jitter around 144 (141 while the overlay is up, like the prototype).
+                self.fps_seed ^= self.fps_seed << 13;
+                self.fps_seed ^= self.fps_seed >> 17;
+                self.fps_seed ^= self.fps_seed << 5;
+                let target: i32 = if self.model.open { 141 } else { 144 };
+                let next = target + (self.fps_seed % 5) as i32 - 2;
+                let next = ((fps as i32 + next) / 2).max(1) as u32;
+                if next != fps {
+                    self.ui.data.fps = Some(next);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+            self.sync_closed_layer(cx);
+        }
+    }
+
+    // ----- friends / chat / misc actions -----
+
+    fn set_add_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui.add_open = open;
+        if open {
+            let f = self.inputs.add_friend.read(cx).focus_handle(cx);
+            window.focus(&f, cx);
+        } else {
+            self.inputs.add_friend.update(cx, |i, cx| i.clear(cx));
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_add_friend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.inputs.add_friend.read(cx).text().to_string();
+        match self.ui.add_friend(&name) {
+            Ok(()) => self.set_add_open(false, window, cx),
+            Err(e) => {
+                tracing::debug!(?e, "add friend rejected");
+                self.inputs.add_friend.update(cx, |i, cx| i.select_all_text(cx));
+            }
+        }
+    }
+
+    fn send_message(&mut self, cx: &mut Context<Self>) {
+        let text = self.inputs.composer.read(cx).text().to_string();
+        if self.ui.send_message(&text, &now_hm()) {
+            self.inputs.composer.update(cx, |i, cx| i.clear(cx));
+            self.chat_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn select_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ui.select_thread(id);
+        self.after_thread_change(window, cx);
+    }
+
+    fn open_thread_for(&mut self, friend: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ui.layout.is_open(Panel::Chat) {
+            self.bump_panel(Panel::Chat);
+        }
+        self.ui.open_thread_for(friend, self.vp);
+        self.after_thread_change(window, cx);
+    }
+
+    fn after_thread_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.ui.data.thread(&self.ui.active_thread).map(|t| t.name.clone()).unwrap_or_default();
+        self.inputs.composer.update(cx, |i, cx| i.set_placeholder(format!("Message {name}"), cx));
+        self.chat_scroll.scroll_to_bottom();
+        let f = self.inputs.composer.read(cx).focus_handle(cx);
+        window.focus(&f, cx);
+        cx.notify();
+    }
+
+    fn accept_invite(&mut self, cx: &mut Context<Self>) {
+        let Some(from) = self.ui.data.invite.as_ref().filter(|i| !i.joining).map(|i| i.from.clone()) else { return };
+        if let Some(inv) = self.ui.data.invite.as_mut() {
+            inv.joining = true;
+        }
+        let who = self.ui.data.friend(&from).map(|f| f.name.clone()).unwrap_or_default();
+        let game = self.ui.data.game_title.clone().unwrap_or_else(|| "Squad".into());
+        // The overlay session this accept belongs to: if the user closes and reopens within the delay, the new
+        // session must not be closed out from under them.
+        let session = self.open_gen;
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Overlay>, cx| {
+            cx.background_executor().timer(Duration::from_millis(900)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ui.data.invite = None;
+                if this.open_gen == session {
+                    this.close(cx);
+                }
+                let t = Toast::new(ToastKind::Info, format!("Joined {who}’s squad"), format!("{game} · loading lobby"));
+                this.push_toast(t, true, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn open_store(&self, cx: &mut App) {
+        cx.open_url(STORE_URL);
+    }
+
+    // ----- preview presets (`--preview --panels/--picker/--popover/--toasts`) -----
+
+    pub fn preview_set_panels(&mut self, panels: &[Panel], cx: &mut Context<Self>) {
+        self.ui.layout.set_open(panels, self.vp);
+        self.ui.layout.reset(self.vp);
+        for p in panels {
+            self.bump_panel(*p);
+        }
+        cx.notify();
+    }
+
+    pub fn preview_pick(&mut self, ids: &[&str], cx: &mut Context<Self>) {
+        for id in ids {
+            self.ui.toggle_pick(id);
+        }
+        cx.notify();
+    }
+
+    pub fn preview_popover(&mut self, cx: &mut Context<Self>) {
+        self.ui.popover = true;
+        cx.notify();
+    }
+
+    /// The prototype's demo strip: a squad invite, an achievement, and a friend coming online.
+    pub fn preview_toasts(&mut self, cx: &mut Context<Self>) {
+        let hold = Duration::from_secs(3600); // keep them up for screenshots
+        self.ui.data.invite = Some(daisy_app::data::GameInvite {
+            from: "v".into(),
+            detail: "Rainbow Six Siege · casual squad · 1 of 5".into(),
+            joining: false,
+        });
+        let mut t = Toast::new(ToastKind::Invite, "Vireo invited you", "Rainbow Six Siege · casual squad · 1 of 5").with_friend("v");
+        t.life = hold;
+        self.push_toast(t, false, cx);
+        let mut t = Toast::new(ToastKind::Achievement, "Achievement unlocked", "Untouchable · Win a round without taking damage");
+        t.life = hold;
+        self.push_toast(t, false, cx);
+        if let Some(f) = self.ui.data.friend_mut("n") {
+            f.presence = daisy_app::data::Presence::Online;
+            f.status = "Online · just now".into();
+        }
+        let mut t = Toast::new(ToastKind::FriendOnline, "nullbyte", "is online").with_friend("n");
+        t.life = hold;
+        self.push_toast(t, false, cx);
+    }
+
+    // ----- dragging -----
+
+    fn start_drag(&mut self, target: DragTarget, pointer: Point<Pixels>) {
+        let p = Vec2::new(f32::from(pointer.x), f32::from(pointer.y));
+        let origin = match target {
+            DragTarget::Panel(panel) => {
+                self.ui.layout.raise(panel);
+                self.ui.layout.position(panel, self.vp)
+            }
+            DragTarget::Hud => self.ui.hud_position(self.vp),
+        };
+        self.drag = Some(Drag { target, offset: Vec2::new(p.x - origin.x, p.y - origin.y), start: p, active: false });
+    }
+
+    fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut d) = self.drag else { return };
+        if ev.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        let p = Vec2::new(f32::from(ev.position.x), f32::from(ev.position.y));
+        if !d.active && ((p.x - d.start.x).abs() + (p.y - d.start.y).abs()) < 3.0 {
+            return;
+        }
+        d.active = true;
+        self.drag = Some(d);
+        let to = Vec2::new(p.x - d.offset.x, p.y - d.offset.y);
+        match d.target {
+            DragTarget::Panel(panel) => {
+                let size = self.ui.layout.size_of(panel, self.vp);
+                self.ui.layout.pos.insert(panel, state::clamp(to, size, self.vp, state::TOP));
+            }
+            DragTarget::Hud => self.ui.hud_pos = Some(state::clamp(to, self.ui.hud_size, self.vp, state::EDGE)),
+        }
+        cx.notify();
+    }
+
+    fn drag_end(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some_and(|d| d.active) {
+            cx.notify();
+        }
+    }
+
+    /// While a drag is pending/active, follow the mouse anywhere in the window (panels occlude what is behind
+    /// them, so element-level move handlers would not see every move).
+    fn drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let w = weak.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        let _ = w.update(cx, |this, cx| this.drag_move(ev, cx));
+                    }
+                });
+                let w = weak.clone();
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        let _ = w.update(cx, |this, cx| this.drag_end(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
+    /// Fold sizes measured during the last paint into the layout.
+    fn absorb_measurements(&mut self) {
+        let m = self.measured.borrow();
+        for (p, size) in &m.panels {
+            self.ui.layout.set_measured(*p, *size);
+        }
+        if let Some(h) = m.hud {
+            self.ui.hud_size = h;
+        }
+    }
+
+    /// Obstacles the toast stack steps around.
+    fn toast_obstacles(&self) -> Vec<Rect> {
+        let m = self.measured.borrow();
+        let mut obs = Vec::new();
+        if self.ui.hud_visible() {
+            let p = self.ui.hud_position(self.vp);
+            obs.push(Rect::new(p.x, p.y, self.ui.hud_size.0, self.ui.hud_size.1));
+        }
+        if self.ui.settings.fps && self.ui.data.fps.is_some() {
+            obs.push(m.fps.unwrap_or(Rect::new(20.0, 20.0, 84.0, 28.0)));
+        }
+        if self.model.open {
+            if let Some(bar) = m.bar {
+                obs.push(bar);
+            }
+            if self.ui.popover {
+                if let Some(me) = m.me_button {
+                    obs.push(Rect::new(me.x, me.bottom() + 14.0, 236.0, 4.0 * 34.0 + 12.0));
+                }
+            }
+        }
+        obs
+    }
+}
+
+/// A zero-layout canvas that reports its parent's bounds (logical px) into `measured` after layout, and asks the
+/// view to re-render once when they change.
+pub fn measure(
+    cell: &Rc<RefCell<Measured>>,
+    view: WeakEntity<Overlay>,
+    store: impl Fn(&mut Measured, Rect) -> bool + 'static,
+) -> impl IntoElement {
+    let cell = cell.clone();
+    canvas(
+        move |bounds, _window, cx| {
+            let r = Rect::new(
+                f32::from(bounds.origin.x),
+                f32::from(bounds.origin.y),
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            );
+            let changed = store(&mut cell.borrow_mut(), r);
+            if changed {
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn same(a: Option<Rect>, b: Rect) -> bool {
+    a.is_some_and(|a| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5 && (a.w - b.w).abs() < 0.5 && (a.h - b.h).abs() < 0.5)
+}
+
+impl Render for Overlay {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let vp = window.viewport_size();
+        self.vp = (f32::from(vp.width), f32::from(vp.height));
+        self.absorb_measurements();
+        let open = self.model.open;
+
+        div()
+            .id("daisy-overlay")
+            .track_focus(&self.focus)
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| this.escape(window, cx)))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| this.capture_key(ev, cx)))
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(theme::FONT)
+            .text_size(px(13.))
+            .line_height(gpui::relative(1.35))
+            .text_color(theme::fg())
+            .when(self.preview, |d| d.child(chrome::backdrop()))
+            .when(open, |d| {
+                d.child(self.render_shade(cx))
+                    .children(self.render_panels(window, cx))
+                    .child(self.render_bar(cx))
+            })
+            .when(self.ui.settings.fps && self.ui.data.fps.is_some(), |d| d.child(self.render_fps(cx)))
+            .when(self.ui.hud_visible(), |d| d.child(self.render_hud(cx)))
+            .when(open && self.ui.popover, |d| d.child(self.render_popover(cx)))
+            .child(self.render_toasts(cx))
+            .when(self.drag.is_some(), |d| d.child(self.drag_tracker(cx)))
+    }
+}
+
+/// Bind the overlay's keys (Esc) and the text field's keys.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new("escape", CloseOverlay, Some(KEY_CONTEXT))]);
+    input::bind_keys(cx);
+}
+
+/// Measurement stores for [`measure`].
+pub mod store {
+    use super::*;
+
+    pub fn panel(p: Panel) -> impl Fn(&mut Measured, Rect) -> bool {
+        move |m, r| {
+            let prev = m.panels.insert(p, (r.w, r.h));
+            prev.is_none_or(|(w, h)| (w - r.w).abs() >= 0.5 || (h - r.h).abs() >= 0.5)
+        }
+    }
+    pub fn hud(m: &mut Measured, r: Rect) -> bool {
+        let prev = m.hud.replace((r.w, r.h));
+        prev.is_none_or(|(w, h)| (w - r.w).abs() >= 0.5 || (h - r.h).abs() >= 0.5)
+    }
+    pub fn me_button(m: &mut Measured, r: Rect) -> bool {
+        let changed = !same(m.me_button, r);
+        m.me_button = Some(r);
+        changed
+    }
+    pub fn bar(m: &mut Measured, r: Rect) -> bool {
+        let changed = !same(m.bar, r);
+        m.bar = Some(r);
+        changed
+    }
+    pub fn fps(m: &mut Measured, r: Rect) -> bool {
+        let changed = !same(m.fps, r);
+        m.fps = Some(r);
+        changed
+    }
+}

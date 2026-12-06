@@ -2,11 +2,17 @@
 //!
 //! Everything except the GPUI view lives here so it can be unit/integration tested without a window:
 //! - [`control`]: the auto-reconnecting control pipe client (`daisy-daemon` ↔ `daisy-app`).
-//! - [`hotkey`]: the global `Shift+F2` hotkey (`RegisterHotKey` on a dedicated message thread).
-//! - [`model`]: the overlay state the UI renders, and what each event asks the UI to do.
-//! - [`win32`]: HWND plumbing (session id, game window lookup, topmost placement, focus handoff).
+//! - [`hotkey`]: the global overlay hotkey (`RegisterHotKey` on a dedicated message thread).
+//! - [`model`]: the live session state from the daemon, and what each event asks the UI to do.
+//! - [`data`]: what the panels show (friends, chat, challenges, rewards, achievements; placeholder until `dmx`).
+//! - [`state`]: the overlay UI state and layout math (panels, drag/clamp, HUD, toasts).
+//! - [`win32`]: HWND plumbing (session id, game window lookup, topmost placement, focus handoff, click-through).
+//! - [`capture`]: screenshotting the overlay to PNG (`--preview --screenshot`).
 
+pub mod capture;
 pub mod control;
+pub mod data;
 pub mod hotkey;
 pub mod model;
+pub mod state;
 pub mod win32;

@@ -11,8 +11,13 @@ use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(5);
 
+/// Tests run in parallel in one process and `SystemTime` only ticks every 100 ns on Windows, so a counter keeps two
+/// tests from picking the same name (the second `first_pipe_instance` create would fail with Access Denied).
 fn unique_pipe() -> String {
-    format!(r"\\.\pipe\daisy_app_test_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    format!(r"\\.\pipe\daisy_app_test_{}_{n}_{nanos}", std::process::id())
 }
 
 async fn next(rx: &mut UnboundedReceiver<ControlMsg>) -> ControlMsg {
