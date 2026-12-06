@@ -16,11 +16,13 @@ pub mod handler;
 pub mod launch_gate;
 pub mod library;
 pub mod lifecycle;
+pub mod manifest;
 pub mod overlay;
 pub mod overlay_proto;
 pub mod pipes;
 pub mod proto;
 pub mod uplay_aux;
+pub mod verify;
 #[cfg(windows)]
 pub mod webview_login;
 pub mod weblogin;

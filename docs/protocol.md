@@ -552,6 +552,44 @@ Unlike the game-ticket exchange, a list that doesn't decode is an error there.
 `ProductRsp` (UNO sent three `ProductReq`s after `InitReq`) lists only the running product
 (`ProductEntry::base_game(<product id>)`, 3352 for UNO, never Siege's id); its DLC (`OwnedGame.16`) isn't listed.
 
+## Download manifests and `verify`
+Schemas read from upc.exe build 13423 (`proto_download/download.proto`,
+`proto_download_install_state/download_install_state.proto`); Rust in `crates/daisy-daemon/src/manifest.rs`.
+
+**Container** (`<install>/uplay_install.manifest`, and the CDN's `manifests/<id>.manifest`):
+
+```
+u32 LE version = 1 | u32 LE signature_len | u32 LE payload_len | signature (base64, RSA-2048) | payload (zlib)
+```
+
+The lengths must add up to the file size exactly. The payload inflates to `mg.protocol.download.Manifest`. The
+**manifest id** is the upper-case hex SHA1 of the *compressed* payload; `uplay_install.state` field 1
+(`manifest_sha1`) holds it. UNO: `EBF2F9215AEBC10E0247A0BD1E12D00050DD1225` (322,700-byte file, 344-byte
+signature, 322,344-byte payload, 3126 chunks/files, 5390 slices, 5,475,086,195 bytes on disk, 3,735,562,451 to
+download, Zstd (`compressionMethod` 3), 2 MiB slices, no `slicerConfig`).
+
+**Slices.** `File.slices[i]` is the SHA1 of the i-th *uncompressed* slice on disk (`Slice.downloadSha1` hashes the
+compressed CDN blob instead). Sizes come from `File.sliceList[i].size`, offsets from `sliceList[i].fileOffset`
+(content-defined slicing) or else back to back; with no `sliceList`, slices are `sliceSizeDeprecated` bytes, the
+last one shorter.
+
+**Paths.** `File.name` is backslash-separated and relative to the install directory. It comes from the network, so
+daisy rejects `..`/`.`/empty components, rooted and UNC paths, anything with `:` (drive letters, NTFS streams), NUL
+and control characters, `<>"|?*`, names ending in `.` or space, and device names (`CON`, `NUL.txt`, `COM1`, …).
+
+**`daisy-daemon verify <product_id> [--dir <path>] [--json]`** (`verify.rs`) reads the manifest and state from the
+install directory (registry `Installs\<id>\InstallDir` unless `--dir`), re-hashes every listed file's slices on up to
+8 threads, and reports missing files, wrong types, size mismatches, corrupt slices (by index), unreadable files,
+unsafe names and inconsistent slice layouts. Chunks the state marks not downloaded are skipped; files not in the
+manifest are ignored. Read-only. Exit 0 = clean, 3 = problems, 1 = could not verify. On this machine (2026-12-06):
+UNO 3352 clean, 3126/3126 files and 5390/5390 slices, the state names the same manifest.
+
+**Not yet known** (needs the 10-second `download_service` capture; the sniffer now keeps `manifests/…` and
+`slices*/…` paths and CDN scheme/host/path, dropping queries): what `download_service.InitializeReq` carries
+(signature vs ownership token, `network_id`), which product id `UrlReq` uses, the exact slice path layout
+(`slices_v3/<x>/<id>`), the CDN host and `ttl_seconds`, and whether a slice blob is a bare Zstd frame
+(magic `28 b5 2f fd`, `SHA1(blob) == downloadSha1`).
+
 ## Needs dmx?
 - Ticket (`InitRsp.8`): UbiServices session from the Steam ticket — **no dmx**.
 - Account info (`InitRsp.2`): UbiServices profile — **no dmx**.

@@ -39,6 +39,7 @@ pub enum CommandError {
     ExecutableMissing(PathBuf),
     /// Signed in, but Ubisoft gave no remember-me ticket, so there is nothing to keep for later launches.
     NoRememberMe { account: String },
+    Verify(crate::verify::VerifyError),
 }
 
 impl fmt::Display for CommandError {
@@ -65,6 +66,7 @@ impl fmt::Display for CommandError {
                 "signed in as {account}, but Ubisoft returned no remember-me ticket, so the account was not saved; \
                  tick \"Keep me signed in\" on the login page and try again, or use `daisy-daemon login --cli`"
             ),
+            CommandError::Verify(e) => write!(f, "{e}"),
         }
     }
 }
@@ -423,6 +425,30 @@ pub async fn prepare_run<S: SecretStore>(
         install_dir,
         game_args: args.game_args.clone(),
     })
+}
+
+/// `verify <product_id> [--dir <path>]`: the install directory (`--dir`, else the one the launcher registered for the
+/// product), checked against its `uplay_install.manifest`.
+pub fn verify(
+    product_id: u32,
+    dir: Option<PathBuf>,
+    registry: &dyn InstallRegistry,
+    opts: &crate::verify::VerifyOptions<'_>,
+) -> Result<crate::verify::VerifyReport, CommandError> {
+    let dir = match dir {
+        Some(d) => d,
+        None => {
+            games::find(registry, product_id)?
+                .ok_or_else(|| {
+                    CommandError::Input(format!(
+                        "product {product_id} is not installed (see `daisy-daemon games`); pass --dir <path> to verify a directory"
+                    ))
+                })?
+                .install_dir
+        }
+    };
+    let opts = crate::verify::VerifyOptions { product_id: Some(product_id), threads: opts.threads, progress: opts.progress };
+    crate::verify::verify_install(&dir, &opts).map_err(CommandError::Verify)
 }
 
 /// The Ubisoft launcher's game starter. The real `upc.exe` never starts a game's exe itself: it starts this with the

@@ -1,6 +1,7 @@
 //! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
 //! control pipe. Run directly, it also signs in Ubisoft accounts, lists their games and starts installed non-Steam
-//! games (`login`, `accounts`, `games`, `library`, `run`; see [`daisy_daemon::cli::USAGE`]).
+//! games, and verifies installed games' files (`login`, `accounts`, `games`, `library`, `run`, `verify`; see
+//! [`daisy_daemon::cli::USAGE`]).
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -22,6 +23,7 @@ use daisy_daemon::console::{ensure_console, StdioPrompter};
 use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider};
 use daisy_daemon::games::{self, WindowsInstallRegistry};
 use daisy_daemon::library;
+use daisy_daemon::verify;
 use daisy_daemon::{weblogin, webview_login};
 use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
 use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
@@ -477,6 +479,39 @@ fn direct(cmd: Command) -> ExitCode {
                 })
                 .is_some())
         }
+        Command::Verify { product_id, dir, json } => {
+            ensure_console(false);
+            // A status line on stderr (text mode only), at most a few times a second.
+            let last = Mutex::new(std::time::Instant::now());
+            let status = |p: verify::Progress| {
+                let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                if last.elapsed() >= Duration::from_millis(250) || p.files_done == p.files_total {
+                    *last = std::time::Instant::now();
+                    let pct = if p.bytes_total > 0 { p.bytes_hashed as f64 * 100.0 / p.bytes_total as f64 } else { 100.0 };
+                    eprint!("\rverifying: {}/{} files, {pct:5.1}%   ", p.files_done, p.files_total);
+                }
+            };
+            let opts = verify::VerifyOptions { progress: (!json).then_some(&status as &(dyn Fn(verify::Progress) + Sync)), ..Default::default() };
+            let r = commands::verify(product_id, dir, &WindowsInstallRegistry, &opts);
+            if !json {
+                eprint!("\r{:60}\r", "");
+            }
+            let Some(report) = report(r) else { return ExitCode::FAILURE };
+            tracing::info!(
+                product_id,
+                manifest = %report.manifest_id,
+                files = report.files_total,
+                problems = report.problems.len(),
+                elapsed_ms = report.elapsed_ms,
+                "verify finished"
+            );
+            if json {
+                println!("{}", commands::ascii_json(&report));
+            } else {
+                print!("{}", verify::format_report(&report));
+            }
+            if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::from(3) }
+        }
         Command::Run(args) => {
             let sid = match pipes::current_session_id() {
                 Ok(sid) => sid,
@@ -560,6 +595,7 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Games { .. } => write!(f, "games"),
             Command::Library { .. } => write!(f, "library"),
             Command::Run(r) => write!(f, "run {}", r.product_id),
+            Command::Verify { product_id, .. } => write!(f, "verify {product_id}"),
             Command::Help => write!(f, "help"),
         }
     }

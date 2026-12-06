@@ -1,8 +1,9 @@
 // Frida agent: forwards the plaintext of UbiServices HTTP exchanges (Host `*ubiservices.ubi.com` or a
 // `/profiles/sessions` path) made by the process it is loaded into (upc.exe only — enforced by sniff_http.py),
 // records the demux (dmx.upc.ubisoft.com) stream both ways, and reports where a game ticket (`{"enc":"A128CBC"…` JWE) shows up in any decrypted TLS stream (UbiServices
-// or not, e.g. demux). Nothing is logged here: raw bytes go to sniff_http.py, which redacts them before anything
-// is written or printed.
+// or not, e.g. demux), and follows the first CDN_MAX download GETs (`/manifests/`, `/slices*/` paths, any host)
+// far enough to see their status, headers and first body bytes. Nothing is logged here: raw bytes go to
+// sniff_http.py, which redacts them before anything is written or printed.
 //
 // Overhead matters: upc.exe has a start-up race (`FATAL Cannot switch modes after logging in` when its sign-in
 // finishes before its start-up thread, which also makes HTTPS requests). Slowing that thread's TLS calls with heavy
@@ -30,6 +31,13 @@ const TICKET_SCAN = 4096;     // max ticket length measured
 const DMX = (typeof DMX_HOSTS !== 'undefined' ? DMX_HOSTS : ['dmx.upc.ubisoft.com']).map((h) => h.toLowerCase());
 const DMX_RECORD_CAP = 65536;         // per record
 const DMX_TOTAL_CAP = 4 * 1024 * 1024; // per connection and direction; past this (a download?) stop forwarding
+// CDN downloads (manifest / slice GETs, any host): the request head and the first bytes of the answer (status,
+// headers, body magic) for the first CDN_MAX requests only, so a running download isn't slowed for long.
+const CDN_NEEDLES = ['/manifests/', '/slices_v3/', '/slices_v2/', '/slices/'].map(hex);
+const CDN_SCAN = 512;          // the request line is at the start of the record
+const CDN_MAX = 40;            // requests followed per process
+const CDN_IN_CAP = 2048;       // bytes forwarded from each answer: enough for the head and 4 body bytes
+let cdnSeen = 0;
 
 function now() { return Date.now() / 1000; }
 function hex(s) { return Array.from(s).map((c) => ('0' + c.charCodeAt(0).toString(16)).slice(-2)).join(' '); }
@@ -44,6 +52,14 @@ function scan(p, n, pattern) {
 function matches(p, n) {
   const len = Math.min(n, HEAD_SCAN);
   return NEEDLES.some((pat) => scan(p, len, pat).length > 0);
+}
+function isCdnRequest(p, n) {
+  if (cdnSeen >= CDN_MAX) return false;
+  const len = Math.min(n, CDN_SCAN);
+  return CDN_NEEDLES.some((pat) => scan(p, len, pat).length > 0);
+}
+function isCdnPath(s) {
+  return cdnSeen < CDN_MAX && !!s && /\/(manifests|slices(_v2|_v3)?)\//.test(s);
 }
 
 // ───────────────────────────── Schannel ─────────────────────────────
@@ -96,13 +112,20 @@ function onEncrypt(ctx, desc) {
   for (const b of dataBuffers(desc)) {
     if (isDmx) forwardDmx(ctx, 'out', b);
     let f = follow.get(ctx);
-    if (matches(b.p, b.n)) {
+    const ubi = matches(b.p, b.n);
+    const cdn = !ubi && !isDmx && isCdnRequest(b.p, b.n);
+    if (ubi || cdn) {
       const line = firstLine(b.p, b.n);
       const isGet = line.startsWith('GET ') || line.startsWith('HEAD ');
-      f = { out: FOLLOW_OUT, in: isGet ? 0 : FOLLOW_IN, inBytes: 0 };
+      if (cdn) {
+        cdnSeen++;
+        f = { out: 0, in: 1, inBytes: 0, cap: CDN_IN_CAP };
+      } else {
+        f = { out: FOLLOW_OUT, in: isGet ? 0 : FOLLOW_IN, inBytes: 0, cap: IN_CAP };
+      }
       follow.set(ctx, f);
       lastReq.set(ctx, line);
-      send({ ev: 'tls', t: now(), ctx, host: hosts.get(ctx) || null, dir: 'out', start: true },
+      send({ ev: 'tls', t: now(), ctx, host: hosts.get(ctx) || null, dir: 'out', start: true, cdn },
         b.p.readByteArray(Math.min(b.n, OUT_CAP)));
     } else if (f && f.out > 0) {
       f.out--;
@@ -136,9 +159,9 @@ function onDecrypt(ctx, desc) {
         offset: off, record_len: b.n, length: measureTicket(m.address, Math.min(b.n - off, TICKET_SCAN)) },
         before > 0 ? m.address.sub(before).readByteArray(before) : null);
     }
-    if (f && f.in > 0 && f.inBytes < IN_CAP) {
+    if (f && f.in > 0 && f.inBytes < f.cap) {
       f.in--;
-      const n = Math.min(b.n, IN_CAP - f.inBytes);
+      const n = Math.min(b.n, f.cap - f.inBytes);
       f.inBytes += n;
       send({ ev: 'tls', t: now(), ctx, dir: 'in' }, b.p.readByteArray(n));
     }
@@ -209,11 +232,30 @@ function hookWinHttp(m) {
     onEnter(args) { this.c = args[0].toString(); this.verb = wstr(args[1]) || 'GET'; this.path = wstr(args[2]) || '/'; this.flags = args[6].toUInt32(); },
     onLeave(r) {
       const c = connects.get(this.c) || {};
-      if (r.isNull() || !(matchesText(this.path) || matchesText(c.host))) return;
+      if (r.isNull()) return;
+      const ubi = matchesText(this.path) || matchesText(c.host);
+      const cdn = !ubi && isCdnPath(this.path);
+      if (!ubi && !cdn) return;
+      if (cdn) cdnSeen++;
       requests.set(r.toString(), {
         verb: this.verb, path: this.path, host: c.host || null, port: c.port || null, ua: c.ua || null,
-        secure: (this.flags & 0x00800000) !== 0, headers: [],
+        secure: (this.flags & 0x00800000) !== 0, headers: [], cdn, sawBody: false,
       });
+    },
+  });
+  // CDN answers: the first 4 body bytes (synchronous reads only; async WinHTTP has no byte count here).
+  at('WinHttpReadData', {
+    onEnter(args) {
+      const q = requests.get(args[0].toString());
+      this.q = q && q.cdn && !q.sawBody ? q : null;
+      if (this.q) { this.req = args[0].toString(); this.buf = args[1]; this.nread = args[3]; }
+    },
+    onLeave(r) {
+      if (!this.q || r.toInt32() === 0 || this.nread.isNull()) return;
+      const n = this.nread.readU32();
+      if (n === 0) return;
+      this.q.sawBody = true;
+      send({ ev: 'winhttp-cdn-body', t: now(), req: this.req, read: n }, this.buf.readByteArray(Math.min(n, 4)));
     },
   });
   at('WinHttpAddRequestHeaders', {

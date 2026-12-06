@@ -231,6 +231,67 @@ class Demux(unittest.TestCase):
         self.assertEqual(sniff_http.redact_str(b"\x00\x00\x00\x0cABCDEFGHIJKL"), "<bytes len=16>")
         self.assertIsNone(sniff_http.decode_framed(b"\x00\x00\x00\x0cABCDEFGHIJKL"))  # tiles, but not protobuf
 
+    def test_download_service_paths_are_kept(self):
+        # download_service UrlReq.relative_file_path values: content hashes, kept verbatim.
+        for path in ("manifests/EBF2F9215AEBC10E0247A0BD1E12D00050DD1225.manifest",
+                     "manifests/EBF2F9215AEBC10E0247A0BD1E12D00050DD1225.metadata",
+                     "slices_v3/A/0123456789ABCDEF0123456789ABCDEF01234567",
+                     "slices_v2/0123456789abcdef0123456789abcdef01234567", "slices/x/y"):
+            self.assertEqual(sniff_http.redact_str(path.encode()), path)
+        # Not those: traversal, other roots, and secrets still go the usual way.
+        self.assertEqual(sniff_http.redact_str(b"manifests/../SECRET"), "<str len=19>")
+        self.assertEqual(sniff_http.redact_str(b"slices_v4/ABC"), "<str len=13>")
+        self.assertEqual(sniff_http.redact_str(GAME_TICKET.encode()), f"<jwe len={len(GAME_TICKET)}>")
+        self.assertEqual(sniff_http.redact_str(b"EBF2F9215AEBC10E0247A0BD1E12D00050DD1225"), "<hex len=40>")
+
+    def test_cdn_urls_keep_host_and_path_but_not_the_token(self):
+        token = "exp=1765000000~acl=%2f*~hmac=" + "ab12" * 16
+        url = (f"https://UPLAYPC-S-UBISOFT.cdn.example.com:8443/uplaypc/downloads/3352/"
+               f"manifests/EBF2F9215AEBC10E0247A0BD1E12D00050DD1225.manifest?__token__={token}&sig=SECRETQUERY")
+        r = sniff_http.redact_str(url.encode())
+        self.assertEqual(r, "https://uplaypc-s-ubisoft.cdn.example.com:8443/uplaypc/downloads/3352/manifests/"
+                            f"EBF2F9215AEBC10E0247A0BD1E12D00050DD1225.manifest<query len={len(url) - url.index('?')}>")
+        self.assertNotIn("SECRETQUERY", r)
+        self.assertNotIn("hmac", r)
+        # A token in the path is reduced to its length; UUIDs are hidden; long hex hashes and short names stay.
+        r = sniff_http.redact_str(f"http://cdn.example/{token}/{FAKE_UUID}/slices_v3/b/{'c' * 40}".encode())
+        self.assertEqual(r, f"http://cdn.example/<seg len={len(token)}>/<uuid>/slices_v3/b/{'c' * 40}")
+        self.assertEqual(sniff_http.redact_str(b"https://cdn.example"), "https://cdn.example")
+        # Not URLs: userinfo is not kept.
+        self.assertEqual(sniff_http.redact_str(b"https://user:pw@cdn.example/x"), "<email len=29>")
+
+    def test_download_url_response_in_a_channel_frame(self):
+        # UrlRsp {1 url_responses {1 result 0, 2 download_urls {1 urls ...}}, 2 ttl_seconds}
+        url = "https://cdn.example/dl/manifests/" + "A" * 40 + ".manifest?t=" + TICKET
+        rsp = pb((1, 9), (3, pb((1, pb((2, pb((1, url), (1, url))))), (2, 3600))))
+        tree = sniff_http.decode_frame(pb((1, rsp)))
+        text = json.dumps(tree)
+        self.assertIn("https://cdn.example/dl/manifests/" + "A" * 40 + ".manifest<query len=", text)
+        self.assertIn("3600", text)
+        assert_no_secrets(self, text)
+
+    def test_cdn_request_and_response(self):
+        req = (f"GET /dl/3352/slices_v3/1/{'D' * 40}?sig={TICKET} HTTP/1.1\r\nHost: cdn.example\r\n"
+               f"Cookie: SESSIONSECRET\r\n\r\n").encode()
+        r = sniff_http.redact_request(req)
+        self.assertEqual((r["path"], r["query_keys"], r["download"]), (f"/dl/3352/slices_v3/1/{'D' * 40}", ["sig"], True))
+        assert_no_secrets(self, json.dumps(r))
+        # The answer is emitted as soon as its head is in (the agent forwards only its start), with the body magic.
+        out = []
+        a = sniff_http.Assembler(out.append)
+        a.feed("c", "out", req, start=True)
+        a.feed("c", "in", b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nContent-Type: application/octet-stream\r\n\r\n"
+                          b"\x28\xb5\x2f\xfd\x00\x58" + b"\x00" * 100)
+        self.assertEqual([m["kind"] for m in out], ["request", "response"])
+        resp = out[1]
+        self.assertEqual((resp["status"], resp["headers"]["Content-Length"], resp["download"]), (200, "1048576", True))
+        self.assertEqual(resp["body"], {"length": 106, "magic": "28b52ffd"})
+        # A following UbiServices request on the same connection is no longer a download.
+        a.feed("c", "out", request(), start=True)
+        a.feed("c", "in", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+        self.assertNotIn("download", out[-1])
+        self.assertEqual(out[-1]["body"]["json"], {})
+
     def test_agent_source_sets_hosts(self):
         src = sniff_http.agent_source(["dmx.example"])
         self.assertTrue(src.startswith('const DMX_HOSTS = ["dmx.example"];\n'))

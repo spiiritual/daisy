@@ -15,7 +15,14 @@ never the game. The agent (http_agent.js) forwards only exchanges with a `*ubise
   JSON key / protobuf field holding it. Never the ticket itself;
 - dmx: every u32-BE framed protobuf message on TLS connections to dmx.upc.ubisoft.com (Ubisoft's demux), both ways,
   decoded schema-less with only small integers and identifier-like names (service names, versions) kept; tickets,
-  ids, emails, keys and any other string or blob are reduced to their length.
+  ids, emails, keys and any other string or blob are reduced to their length. download_service paths
+  (`manifests/<SHA1>.manifest`, `slices_v3/...`: content hashes) are kept as-is, and URLs keep scheme, host and path
+  with the query (the signed token) reduced to its length;
+- downloads: the first CDN manifest/slice GETs (path redacted like those URLs, query keys only), their response
+  status and headers, and the first 4 bytes of the body (`magic`: how slices are stored).
+
+  10-second download_service capture: start this with --wait, start a UNO install or "Verify files" in Ubisoft
+  Connect, stop after ~10 s.
 
   python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --wait    # attach to each upc.exe as it starts
   python -I tools/sniffer/sniff_http.py --out captures/http.jsonl --pid N   # attach to one running upc.exe
@@ -177,8 +184,11 @@ def redact_request(data):
     target, _, version = rest.rpartition(" ")
     path, _, query = target.partition("?")
     names, shown, auth, raw = _headers(head[1:])
-    out = {"kind": "request", "method": method, "path": redact_path(path), "version": version, "header_names": names,
-           "headers": shown}
+    download = bool(DOWNLOAD_REQUEST.search(path))
+    out = {"kind": "request", "method": method, "path": redact_url_path(path) if download else redact_path(path),
+           "version": version, "header_names": names, "headers": shown}
+    if download:
+        out["download"] = True
     if query:
         out["query_keys"] = [p.split("=", 1)[0] for p in query.split("&") if p]
     if auth is not None:
@@ -189,7 +199,9 @@ def redact_request(data):
     return out
 
 
-def redact_response(data):
+def redact_response(data, download=False):
+    """`download`: the answer to a CDN manifest/slice GET; its body is game content, so its first 4 bytes are kept
+    (`magic`: zstd frames start 28b52ffd, zlib 78xx) to show how slices are stored."""
     parts = split_message(data)
     if parts is None:
         return {"kind": "response", "incomplete": True, "bytes": len(data)}
@@ -199,7 +211,10 @@ def redact_response(data):
     names, shown, _, raw = _headers(head[1:])
     out = {"kind": "response", "status": int(code) if code.isdigit() else code, "reason": reason,
            "header_names": names, "headers": shown}
-    if raw.get("content-encoding", "identity").lower() not in ("identity", ""):
+    if download:
+        out["download"] = True
+        out["body"] = {"length": len(body), "magic": body[:4].hex()}
+    elif raw.get("content-encoding", "identity").lower() not in ("identity", ""):
         out["body"] = {"length": len(body), "encoded": raw["content-encoding"]}
     else:
         out["body"] = summarize_body(body, raw.get("content-type"))
@@ -282,6 +297,33 @@ PLAIN_NAMES = {"ubiservices", "ownership", "friends", "utility", "party", "store
 CDKEY = re.compile(r"[A-Z0-9]{4,5}(-[A-Z0-9]{4,5}){2,}")
 HEXISH = re.compile(r"[0-9a-fA-F]{16,}")
 
+# ───────────────────────────── download service / CDN ─────────────────────────────
+# download_service UrlReq paths are content hashes (`manifests/<SHA1>.manifest`, `slices_v3/<x>/<SLICEID>`), not
+# secrets: kept as-is so a capture shows the exact layout. The signed part of a CDN URL is its query (dropped, only
+# its length kept); path segments that don't look like names or hashes are reduced to their length too, in case a
+# CDN puts a token in the path.
+DOWNLOAD_PATH = re.compile(r"(manifests|slices(_v2|_v3)?)/[0-9A-Za-z/._-]{1,120}")
+URL = re.compile(r"(https?)://([A-Za-z0-9.-]{1,253})(:[0-9]{1,5})?(/[^?#\s]*)?([?#].*)?", re.S)
+SAFE_SEGMENT = re.compile(r"[0-9A-Za-z._-]{1,32}|[0-9a-fA-F]{32,64}(\.[a-z]{1,12})?")
+DOWNLOAD_REQUEST = re.compile(r"/(manifests|slices(_v2|_v3)?)/")
+
+
+def redact_url_path(path):
+    """A CDN path with non-public UUIDs hidden and any segment that isn't a short name or a hex hash -> `<seg len=N>`."""
+    segs = redact_path(path).split("/")
+    return "/".join(s if s in ("", "<uuid>") or SAFE_SEGMENT.fullmatch(s) and s not in (".", "..") else f"<seg len={len(s)}>"
+                    for s in segs)
+
+
+def redact_url(s):
+    """`https://host/path?signed-query` -> scheme, host, port and redacted path; the query/fragment as its length."""
+    m = URL.fullmatch(s)
+    scheme, host, port, path, query = m.groups()
+    out = f"{scheme}://{host.lower()}{port or ''}{redact_url_path(path or '')}"
+    if query:
+        out += f"<query len={len(query)}>"
+    return out
+
 
 def redact_str(b):
     """A protobuf string/bytes value -> itself only if it is a short identifier-like name, else a description."""
@@ -292,6 +334,10 @@ def redact_str(b):
         return f"<bytes len={n}>"
     if not s.isprintable():  # NULs and control bytes are ASCII too: binary, not a string
         return f"<bytes len={n}>"
+    if DOWNLOAD_PATH.fullmatch(s) and ".." not in s.split("/"):
+        return s  # e.g. "manifests/EBF2F9215AEBC10E0247A0BD1E12D00050DD1225.manifest"
+    if URL.fullmatch(s):
+        return redact_url(s)  # e.g. "https://cdn.example/x/manifests/EBF2….manifest<query len=180>"
     if s.startswith(("eyJ", "ewog")) or s.count(".") >= 2 and n >= 100:
         return f"<jwe len={n}>"
     if UUID.fullmatch(s):
@@ -412,6 +458,7 @@ class Assembler:
         self.bufs = {}
         self.done = set()
         self.hosts = {}
+        self.download = set()  # ctxs whose last request was a CDN manifest/slice GET
 
     def feed(self, ctx, direction, data, start=False):
         k = (ctx, direction)
@@ -421,6 +468,7 @@ class Assembler:
             if direction == "out":
                 self.bufs.pop((ctx, "in"), None)
                 self.done.discard((ctx, "in"))
+                self.download.discard(ctx)
         if k in self.done:
             return
         buf = self.bufs.get(k, b"") + data
@@ -429,13 +477,19 @@ class Assembler:
         buf = buf[:MAX_BUF]
         self.bufs[k] = buf
         parts = split_message(buf)
-        if parts is not None and parts[2]:
+        # A download response is emitted as soon as its head is in: the agent forwards only its first bytes.
+        if parts is not None and (parts[2] or direction == "in" and ctx in self.download):
             self._emit(ctx, direction, buf)
             self.done.add(k)
 
     def _emit(self, ctx, direction, buf):
         self.bufs.pop((ctx, direction), None)
-        msg = redact_request(buf) if direction == "out" else redact_response(buf)
+        if direction == "out":
+            msg = redact_request(buf)
+            if msg.get("download"):
+                self.download.add(ctx)
+        else:
+            msg = redact_response(buf, download=ctx in self.download)
         msg.update({"via": "tls", "ctx": ctx, "tls_host": self.hosts.get(ctx)})
         self.emit(msg)
 
@@ -496,6 +550,8 @@ class Recorder:
             self.write({"ev": "http", **winhttp_request(ev, data), "pid": ev.get("pid")})
         elif kind == "winhttp-data":
             self.write({"ev": "http-data", "req": ev.get("req"), "body": summarize_body(data, None)})
+        elif kind == "winhttp-cdn-body":  # first bytes of a CDN manifest/slice body (game content, not a secret)
+            self.write({"ev": "http-cdn-body", "req": ev.get("req"), "read": ev.get("read"), "magic": data[:4].hex()})
         else:  # hooked / agent-ready / http2: metadata only
             self.write(ev)
 

@@ -55,6 +55,9 @@ pub enum Command {
     /// merged with the installed ones.
     Library { account: Option<String>, json: bool },
     Run(RunArgs),
+    /// `verify <product_id> [--dir <path>] [--json]`: re-hash an installed game's files against its
+    /// `uplay_install.manifest` (offline; nothing is changed).
+    Verify { product_id: u32, dir: Option<std::path::PathBuf>, json: bool },
     /// `help`, `-h`, `--help`.
     Help,
 }
@@ -108,6 +111,9 @@ Direct use:
                                                 merged with the installed ones
   daisy-daemon run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]
                                                 start an installed game signed in with a stored account
+  daisy-daemon verify <product_id> [--dir <path>] [--json]
+                                                check an installed game's files against its uplay_install.manifest
+                                                (offline, read-only); exit 0 = OK, 3 = problems found, 1 = error
 ";
 
 /// Remove every `flag` from `args`; whether there was one.
@@ -204,6 +210,22 @@ impl Command {
                 run.product_id = product.ok_or_else(|| UsageError("run: which product id?".into()))?;
                 Ok(Command::Run(run))
             }
+            "verify" => {
+                let (mut product, mut dir, mut json) = (None, None, false);
+                while let Some(a) = rest.next() {
+                    match a.as_str() {
+                        "--json" => json = true,
+                        "--dir" => dir = Some(value("--dir", &mut rest)?.into()),
+                        p if product.is_none() && !p.starts_with('-') => {
+                            product =
+                                Some(p.parse::<u32>().map_err(|_| UsageError(format!("verify: {p:?} is not a product id")))?)
+                        }
+                        other => return Err(UsageError(format!("verify: unexpected argument {other:?}"))),
+                    }
+                }
+                let product_id = product.ok_or_else(|| UsageError("verify: which product id?".into()))?;
+                Ok(Command::Verify { product_id, dir, json })
+            }
             _ => Ok(Command::Serve(Cli::parse(args))),
         }
     }
@@ -280,5 +302,19 @@ mod tests {
         assert!(parse(&["run", "uno"]).is_err());
         assert!(parse(&["run", "3352", "--account"]).is_err());
         assert!(parse(&["run", "3352", "4000"]).is_err());
+    }
+
+    #[test]
+    fn verify_args() {
+        assert_eq!(parse(&["verify", "3352"]).unwrap(), Command::Verify { product_id: 3352, dir: None, json: false });
+        assert_eq!(
+            parse(&["verify", "--json", "3352", "--dir", r"D:\Games\UNO"]).unwrap(),
+            Command::Verify { product_id: 3352, dir: Some(r"D:\Games\UNO".into()), json: true }
+        );
+        assert!(parse(&["verify"]).is_err());
+        assert!(parse(&["verify", "uno"]).is_err());
+        assert!(parse(&["verify", "3352", "--dir"]).is_err());
+        assert!(parse(&["verify", "3352", "4000"]).is_err());
+        assert!(parse(&["verify", "3352", "--repair"]).is_err());
     }
 }
