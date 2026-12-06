@@ -12,7 +12,8 @@
 //!   Presets (like the prototype's URL params): `--panels friends,chat,...`, `--picker`, `--popover`, `--closed`,
 //!   `--toasts`.
 //! - `--screenshot <path.png>`: after `--screenshot-delay-ms <ms>` (default 1500) save a PNG of the overlay window
-//!   as it appears on screen, then exit.
+//!   as it appears on screen, then exit. Live mode too (with `--open`), e.g. against
+//!   `cargo run -p daisy-app --example fake_friends_daemon`.
 //!
 //! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `RUST_LOG` the log filter (default `daisy_app=info`).
 
@@ -168,6 +169,7 @@ fn main() {
                     while let Some(msg) = rx.recv().await {
                         let alive = this.update_in(cx, |this, window, cx| {
                             let intent = this.model_mut().apply_control(msg);
+                            this.sync_live();
                             this.handle_intent(intent, window, cx);
                             cx.notify();
                         });
@@ -212,11 +214,15 @@ fn main() {
         // Style the HWND outside of any GPUI update (SetWindowPos re-enters the window procedure).
         cx.spawn(async move |cx| {
             let _ = handle.update(cx, |view, _window, _cx| view.hwnd()).map(win32::make_overlay_window);
-            if !args.preview {
+            if !args.preview && args.screenshot.is_none() {
                 return;
             }
-            // Preview: open with the requested preset, like the prototype's screenshot URL params.
+            // Preview: open with the requested preset, like the prototype's screenshot URL params. (Live mode with
+            // `--screenshot` just waits for the daemon's data: pair it with `--open`.)
             let _ = handle.update(cx, |view, window, cx| {
+                if !args.preview {
+                    return;
+                }
                 view.open(TriggerSource::Hotkey, None, window, cx);
                 if let Some(panels) = &args.panels {
                     view.preview_set_panels(panels, cx);

@@ -10,6 +10,7 @@ pub mod commands;
 pub mod console;
 pub mod dmx;
 pub mod framing;
+pub mod friends;
 pub mod games;
 pub mod handler;
 #[cfg(windows)]

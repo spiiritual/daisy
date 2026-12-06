@@ -147,7 +147,15 @@ async fn overlay_show_req_replies_and_notifies_the_ui() {
     let (mut ui, snap) = Ui::connect(&st).await;
     assert_eq!(
         snap,
-        DaemonEvent::Snapshot { session: None, active_game_pids: vec![], product_id: 1843, overlay_open: false }
+        DaemonEvent::Snapshot {
+            session: None,
+            active_game_pids: vec![],
+            product_id: 1843,
+            overlay_open: false,
+            friends: vec![],
+            requests: vec![],
+            presence: daisy_ipc::PresenceStatus::Online,
+        }
     );
 
     let mut game = Game::connect(&st);

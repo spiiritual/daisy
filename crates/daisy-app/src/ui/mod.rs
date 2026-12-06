@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use daisy_app::data::OverlayData;
 use daisy_app::hotkey::{Hotkey, HotkeyReject, HotkeySpec, Mods};
 use daisy_app::model::{Intent, OverlayModel, TriggerSource};
-use daisy_app::state::{self, Panel, Rect, Toast, ToastKind, UiState, Vec2};
+use daisy_app::state::{self, AddFriendError, Panel, Rect, Toast, ToastKind, UiState, Vec2};
 use daisy_app::win32::{self, Hwnd};
 use daisy_ipc::UiCommand;
 use gpui::{
@@ -101,6 +101,10 @@ pub struct Overlay {
     vp: (f32, f32),
     fps_seed: u32,
     chat_scroll: ScrollHandle,
+    /// The `OverlayModel::friends_rev` last copied into `ui` (live mode only).
+    friends_rev: u64,
+    /// The user picked a presence in this run: from then on it is ours, not the daemon's snapshot.
+    presence_picked: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -193,6 +197,8 @@ impl Overlay {
             vp,
             fps_seed: 0x2545_f491,
             chat_scroll: ScrollHandle::new(),
+            friends_rev: 0,
+            presence_picked: false,
             _subs: subs,
         }
     }
@@ -533,6 +539,28 @@ impl Overlay {
 
     // ----- friends / chat / misc actions -----
 
+    /// Copy the daemon's friends, requests and presence (from the control pipe) into what the panels show. Not in
+    /// preview: that keeps its placeholder friends.
+    pub fn sync_live(&mut self) {
+        if self.preview || self.model.friends_rev == self.friends_rev {
+            return;
+        }
+        self.friends_rev = self.model.friends_rev;
+        daisy_app::live::apply_friends(&mut self.ui, &self.model.friends, &self.model.requests);
+        if let Some(p) = self.model.presence.filter(|_| !self.presence_picked) {
+            self.ui.presence = daisy_app::live::presence_from_ipc(p);
+        }
+    }
+
+    /// The presence popover: show it at once, and have the daemon tell Ubisoft.
+    fn set_presence(&mut self, p: daisy_app::data::Presence, cx: &mut Context<Self>) {
+        self.ui.presence = p;
+        self.ui.popover = false;
+        self.presence_picked = true;
+        self.send(UiCommand::SetPresence { status: daisy_app::live::presence_to_ipc(p) });
+        cx.notify();
+    }
+
     fn set_add_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.ui.add_open = open;
         if open {
@@ -545,10 +573,41 @@ impl Overlay {
         cx.notify();
     }
 
+    /// Live mode: a friends action that isn't sent to Ubisoft yet. Says so instead of pretending.
+    fn not_wired(&mut self, what: &str, cx: &mut Context<Self>) {
+        let t = Toast::new(ToastKind::Info, "Not wired yet", format!("{what} isn't sent to Ubisoft yet"));
+        self.push_toast(t, true, cx);
+    }
+
+    fn accept_request(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.ui.accept_request(id).is_err() {
+            self.not_wired("Accepting a friend request", cx);
+        }
+        cx.notify();
+    }
+
+    fn decline_request(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.ui.decline_request(id).is_err() {
+            self.not_wired("Declining a friend request", cx);
+        }
+        cx.notify();
+    }
+
+    fn invite_friend(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.ui.invite_friend(id).is_err() {
+            self.not_wired("Inviting a friend", cx);
+        }
+        cx.notify();
+    }
+
     fn submit_add_friend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.inputs.add_friend.read(cx).text().to_string();
         match self.ui.add_friend(&name) {
             Ok(()) => self.set_add_open(false, window, cx),
+            Err(AddFriendError::NotWired) => {
+                self.set_add_open(false, window, cx);
+                self.not_wired("Sending a friend request", cx);
+            }
             Err(e) => {
                 tracing::debug!(?e, "add friend rejected");
                 self.inputs.add_friend.update(cx, |i, cx| i.select_all_text(cx));

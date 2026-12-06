@@ -1,6 +1,6 @@
 //! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
 //! control pipe. Run directly, it also signs in Ubisoft accounts, lists their games and starts installed non-Steam
-//! games, and verifies installed games' files (`login`, `accounts`, `games`, `library`, `run`, `verify`; see
+//! games, and verifies installed games' files (`login`, `accounts`, `games`, `library`, `friends`, `run`, `verify`; see
 //! [`daisy_daemon::cli::USAGE`]).
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
@@ -21,6 +21,7 @@ use daisy_daemon::cli::{AccountsCommand, Cli, Command, RunArgs, USAGE};
 use daisy_daemon::commands;
 use daisy_daemon::console::{ensure_console, StdioPrompter};
 use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider};
+use daisy_daemon::friends::{self, DmxFriendsProvider};
 use daisy_daemon::games::{self, WindowsInstallRegistry};
 use daisy_daemon::library;
 use daisy_daemon::verify;
@@ -125,6 +126,23 @@ fn with_denuvo_from_env(state: AppState) -> AppState {
     }
 }
 
+/// `friends`: how long to wait for more status pushes after the last one before listing…
+const FRIENDS_SETTLE: Duration = Duration::from_secs(3);
+/// …and at most this long in all.
+const FRIENDS_LIMIT: Duration = Duration::from_secs(15);
+
+/// Live friends and presence for the overlay (demux's `friends_service`, held open for the session), unless demux is
+/// disabled or `DAISY_FRIENDS=off`.
+fn spawn_friends(state: &Arc<AppState>) {
+    if env_var("FRIENDS").as_deref() == Some("off") {
+        tracing::warn!("friends disabled (DAISY_FRIENDS / UPC_LITE_FRIENDS = off): the overlay shows no friends");
+        return;
+    }
+    if let Some(dmx) = dmx_from_env() {
+        friends::spawn(state.clone(), Arc::new(DmxFriendsProvider::new(dmx)));
+    }
+}
+
 /// UbiServices under the configured base URL and application id (`DAISY_UBI_URL`, `DAISY_UBI_APP_ID`).
 fn ubiservices(product_id: u32) -> Arc<UbiServicesAuth> {
     let base = env_var("UBI_URL").unwrap_or_else(|| UBISERVICES_URL.into());
@@ -164,6 +182,7 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
         state = state.with_game_tickets(p);
     }
     let state = Arc::new(with_denuvo_from_env(state));
+    spawn_friends(&state);
 
     let (stop, stop_rx) = watch::channel(false);
     let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, cli.bind_stub_pipes));
@@ -236,6 +255,7 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
         prepared.product_id,
     );
     let state = Arc::new(with_denuvo_from_env(app_state(auth, prepared.product_id, save_root)).with_session(prepared.session.clone()));
+    spawn_friends(&state);
 
     let (stop, stop_rx) = watch::channel(false);
     let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, args.bind_stub_pipes));
@@ -405,6 +425,34 @@ fn direct(cmd: Command) -> ExitCode {
                 for e in &lib.errors {
                     eprintln!("warning: {} ({}): {}", e.display_name, e.profile_id, e.error);
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        Command::Friends { account, json } => {
+            ensure_console(false);
+            let store = match account_store() {
+                Ok(s) => s,
+                Err(code) => return code,
+            };
+            let Some(dmx) = dmx_from_env() else {
+                eprintln!("error: demux is disabled (DAISY_DMX_ADDR=off)");
+                return ExitCode::FAILURE;
+            };
+            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let auth = ubiservices(0);
+            let r = rt.block_on(async {
+                let acct = store.resolve(account.as_deref()).map_err(|e| e.to_string())?;
+                let session = commands::sign_in(&store, auth.as_ref(), &acct).await.map_err(|e| e.to_string())?;
+                let provider = DmxFriendsProvider::new(dmx);
+                friends::fetch_once(&provider, &session, FRIENDS_SETTLE, FRIENDS_LIMIT).await.map_err(|e| e.to_string())
+            });
+            let Some((list, requests)) = report(r) else { return ExitCode::FAILURE };
+            // Names stay on stdout; the log only gets counts.
+            tracing::info!(friends = list.len(), requests = requests.len(), "friends listed");
+            if json {
+                println!("{}", commands::ascii_json(&serde_json::json!({ "friends": list, "requests": requests })));
+            } else {
+                print!("{}", friends::format_friends(&list, &requests));
             }
             ExitCode::SUCCESS
         }
@@ -594,6 +642,7 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Accounts(AccountsCommand::Remove(_)) => write!(f, "accounts remove"),
             Command::Games { .. } => write!(f, "games"),
             Command::Library { .. } => write!(f, "library"),
+            Command::Friends { .. } => write!(f, "friends"),
             Command::Run(r) => write!(f, "run {}", r.product_id),
             Command::Verify { product_id, .. } => write!(f, "verify {product_id}"),
             Command::Help => write!(f, "help"),

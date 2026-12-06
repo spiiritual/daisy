@@ -481,7 +481,7 @@ async fn control_pipe_serves_snapshot_and_overlay_pushes() {
     let mut lines = BufReader::new(r).lines();
     let line = timeout(Duration::from_secs(10), lines.next_line()).await.unwrap().unwrap().unwrap();
     match daisy_ipc::from_line::<DaemonEvent>(&line).unwrap() {
-        DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open } => {
+        DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open, .. } => {
             assert_eq!(session.unwrap().profile_id, "prof-1");
             assert_eq!((active_game_pids, product_id, overlay_open), (vec![31337], 1843, false));
         }

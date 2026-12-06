@@ -1,8 +1,9 @@
 //! What the overlay shows: the social / progression data behind every panel.
 //!
-//! Only the session (`profile_id`, `display_name`, `product_id`, game pids) is live today, via `daisy-ipc` (see
-//! [`crate::model`]). Friends, chat, challenges, rewards and achievements are not wired on `dmx` yet, so they come
-//! from [`OverlayData::placeholder`]; each service plugs in by filling its struct here instead.
+//! Live via `daisy-ipc` (see [`crate::model`]): the session (`profile_id`, `display_name`, `product_id`, game pids),
+//! and friends, friend requests and our presence ([`crate::live`]). Chat, challenges, rewards and achievements are not
+//! wired on `dmx` yet, so only the preview shows them ([`OverlayData::placeholder`]); each service plugs in by filling
+//! its struct here.
 
 /// A friend's (or our own) presence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -73,6 +74,8 @@ pub struct Friend {
     pub presence: Presence,
     /// "In Siege · lobby 2/5", "Away · 12m", "Last seen 2h ago".
     pub status: String,
+    /// Set (to the game's name, possibly empty) while they play something: listed under "In game".
+    pub game: Option<String>,
 }
 
 /// A pending game/squad invite from a friend.
@@ -296,7 +299,8 @@ impl OverlayData {
     /// Placeholder data for the services `dmx` does not serve yet (and the full `--preview` demo).
     pub fn placeholder() -> Self {
         fn f(id: &str, name: &str, tint: AvatarTint, presence: Presence, status: &str) -> Friend {
-            Friend { id: id.into(), name: name.into(), tint, presence, status: status.into() }
+            // No `game`: the preview keeps the prototype's Online / Away / Offline grouping.
+            Friend { id: id.into(), name: name.into(), tint, presence, status: status.into(), game: None }
         }
         fn msg(from: Sender, time: &str, text: &str) -> ChatEntry {
             ChatEntry::Message { from, time: time.into(), text: text.into() }

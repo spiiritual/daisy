@@ -400,7 +400,14 @@ pub enum PinResult {
 pub enum AddFriendError {
     Empty,
     AlreadyFriends(String),
+    /// Live mode: friend requests aren't sent to Ubisoft yet, so nothing changed.
+    NotWired,
 }
+
+/// Live mode: this friends action isn't sent to Ubisoft yet, so nothing changed (the daemon's list is the truth and
+/// a local change would only be overwritten by the next `FriendsUpdated`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotWired;
 
 /// Settings panel state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,6 +429,9 @@ impl Default for Settings {
 #[derive(Clone, Debug)]
 pub struct UiState {
     pub data: OverlayData,
+    /// The `--preview` demo: friends actions (accept, decline, invite, add) change the placeholder data locally.
+    /// Live, they aren't wired to Ubisoft yet and change nothing ([`NotWired`]).
+    pub demo: bool,
     pub layout: Layout,
     pub settings: Settings,
     pub presence: Presence,
@@ -455,6 +465,7 @@ impl UiState {
         let active_thread = data.threads.first().map(|t| t.id.clone()).unwrap_or_default();
         UiState {
             data,
+            demo: false,
             layout: Layout::default(),
             settings: Settings::default(),
             presence: Presence::Online,
@@ -480,6 +491,7 @@ impl UiState {
     pub fn preview() -> Self {
         let mut s = UiState::new(OverlayData::placeholder());
         s.pins = vec!["w1".into()];
+        s.demo = true;
         s
     }
 
@@ -540,40 +552,64 @@ impl UiState {
         if let Some(f) = self.data.friends.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
             return Err(AddFriendError::AlreadyFriends(f.name.clone()));
         }
+        if !self.demo {
+            return Err(AddFriendError::NotWired);
+        }
         self.data.sent_requests.insert(0, name.to_string());
         self.data.sent_requests.truncate(3);
         self.add_open = false;
         Ok(())
     }
 
-    pub fn accept_request(&mut self, id: &str) {
+    pub fn accept_request(&mut self, id: &str) -> Result<(), NotWired> {
+        if !self.demo {
+            return Err(NotWired);
+        }
         if let Some(i) = self.data.requests.iter().position(|r| r.id == id) {
             let r = self.data.requests.remove(i);
             let at = self.data.friends.iter().filter(|f| f.presence == Presence::Online).count();
             self.data.friends.insert(
                 at.min(self.data.friends.len()),
-                Friend { id: r.id, name: r.name, tint: r.tint, presence: Presence::Online, status: "Online · new friend".into() },
+                Friend {
+                    id: r.id,
+                    name: r.name,
+                    tint: r.tint,
+                    presence: Presence::Online,
+                    status: "Online · new friend".into(),
+                    game: None,
+                },
             );
         }
+        Ok(())
     }
 
-    pub fn decline_request(&mut self, id: &str) {
+    pub fn decline_request(&mut self, id: &str) -> Result<(), NotWired> {
+        if !self.demo {
+            return Err(NotWired);
+        }
         self.data.requests.retain(|r| r.id != id);
+        Ok(())
     }
 
-    pub fn invite_friend(&mut self, id: &str) {
+    pub fn invite_friend(&mut self, id: &str) -> Result<(), NotWired> {
+        if !self.demo {
+            return Err(NotWired);
+        }
         self.invited.insert(id.to_string());
+        Ok(())
     }
 
-    /// Friends grouped for the list, filtered by `query` (case-insensitive substring).
-    pub fn friend_groups(&self, query: &str) -> [(&'static str, Vec<&Friend>); 3] {
+    /// Friends grouped for the list (Online, In game, Away, Offline; empty groups are not drawn), filtered by `query`
+    /// (case-insensitive substring). Order within a group is the data's.
+    pub fn friend_groups(&self, query: &str) -> [(&'static str, Vec<&Friend>); 4] {
         let q = query.trim().to_lowercase();
         let matches = |f: &&Friend| q.is_empty() || f.name.to_lowercase().contains(&q);
-        let by = |pred: fn(Presence) -> bool| self.data.friends.iter().filter(|f| pred(f.presence)).filter(matches).collect();
+        let by = |pred: fn(&Friend) -> bool| self.data.friends.iter().filter(|f| pred(f)).filter(matches).collect();
         [
-            ("Online", by(|p| matches!(p, Presence::Online | Presence::DoNotDisturb))),
-            ("Away", by(|p| p == Presence::Away)),
-            ("Offline", by(|p| matches!(p, Presence::Offline | Presence::Invisible))),
+            ("Online", by(|f| matches!(f.presence, Presence::Online | Presence::DoNotDisturb) && f.game.is_none())),
+            ("In game", by(|f| matches!(f.presence, Presence::Online | Presence::DoNotDisturb) && f.game.is_some())),
+            ("Away", by(|f| f.presence == Presence::Away)),
+            ("Offline", by(|f| matches!(f.presence, Presence::Offline | Presence::Invisible))),
         ]
     }
 
@@ -842,9 +878,9 @@ mod tests {
     #[test]
     fn friends_requests_and_add() {
         let mut s = ui();
-        s.accept_request("c");
+        s.accept_request("c").unwrap();
         assert!(s.data.friend("c").is_some_and(|f| f.presence == Presence::Online));
-        s.decline_request("h");
+        s.decline_request("h").unwrap();
         assert!(s.data.requests.is_empty());
         assert_eq!(s.add_friend("  "), Err(AddFriendError::Empty));
         assert_eq!(s.add_friend("vireo"), Err(AddFriendError::AlreadyFriends("Vireo".into())));
@@ -852,10 +888,32 @@ mod tests {
             s.add_friend(n).unwrap();
         }
         assert_eq!(s.data.sent_requests, ["d", "c2", "b"]);
-        let [on, away, off] = s.friend_groups("o");
+        let [on, in_game, away, off] = s.friend_groups("o");
         assert_eq!(on.1.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Moth.exe", "Vireo", "lowtide", "Corvid"]);
-        assert!(away.1.is_empty());
+        assert!(in_game.1.is_empty() && away.1.is_empty(), "the preview has no in-game friends");
         assert_eq!(off.1.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Oaken"]);
+    }
+
+    #[test]
+    fn live_friends_actions_change_nothing() {
+        // The placeholder data, but live: what the daemon sent must stay exactly as it is.
+        let mut s = UiState::new(OverlayData::placeholder());
+        let before = s.data.clone();
+        assert_eq!(s.accept_request("c"), Err(NotWired));
+        assert_eq!(s.decline_request("h"), Err(NotWired));
+        assert_eq!(s.invite_friend("v"), Err(NotWired));
+        assert_eq!(s.add_friend("someone_new"), Err(AddFriendError::NotWired));
+        // Validation still answers first.
+        assert_eq!(s.add_friend(" "), Err(AddFriendError::Empty));
+        assert_eq!(s.add_friend("vireo"), Err(AddFriendError::AlreadyFriends("Vireo".into())));
+        assert_eq!(s.data, before);
+        assert!(s.invited.is_empty());
+
+        // The preview demo still plays along.
+        let mut p = ui();
+        assert_eq!(p.invite_friend("v"), Ok(()));
+        assert!(p.invited.contains("v"));
+        assert_eq!(p.add_friend("someone_new"), Ok(()));
     }
 
     #[test]

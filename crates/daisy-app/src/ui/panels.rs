@@ -214,10 +214,7 @@ impl Overlay {
                 .px(px(11.))
                 .text_size(px(12.))
                 .child("Invite")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ui.invite_friend(&id);
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.invite_friend(&id, cx)))
                 .into_any_element()
         }
     }
@@ -367,19 +364,16 @@ impl Overlay {
                     .child(avatar(&r.name, r.tint, 30., None, hex(CARD)))
                     .child(two_lines(r.name.clone(), r.sub.clone()))
                     .child(spacer())
-                    .child(icon_btn(sid("req-decline", &r.id), Icon::X, 13., 26.).bg(wa(0.05)).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.ui.decline_request(&a);
-                            cx.notify();
-                        },
-                    )))
                     .child(
-                        icon_btn(sid("req-accept", &r.id), Icon::Check, 13., 26.).bg(wa(0.05)).text_color(hex(0xffffff)).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.ui.accept_request(&b);
-                                cx.notify();
-                            }),
-                        ),
+                        icon_btn(sid("req-decline", &r.id), Icon::X, 13., 26.)
+                            .bg(wa(0.05))
+                            .on_click(cx.listener(move |this, _, _, cx| this.decline_request(&a, cx))),
+                    )
+                    .child(
+                        icon_btn(sid("req-accept", &r.id), Icon::Check, 13., 26.)
+                            .bg(wa(0.05))
+                            .text_color(hex(0xffffff))
+                            .on_click(cx.listener(move |this, _, _, cx| this.accept_request(&b, cx))),
                     )
             });
             div().flex().flex_col().flex_none().child(toggle).children(rows)

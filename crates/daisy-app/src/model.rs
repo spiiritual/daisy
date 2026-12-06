@@ -1,6 +1,6 @@
 //! The overlay's state, independent of GPUI and Win32.
 
-use daisy_ipc::{DaemonEvent, SessionSummary};
+use daisy_ipc::{DaemonEvent, FriendInfo, FriendRequestInfo, PresenceStatus, SessionSummary};
 
 use crate::control::ControlMsg;
 
@@ -41,6 +41,13 @@ pub struct OverlayModel {
     /// Whether the overlay window is currently shown (owned by the UI; set via [`OverlayModel::set_open`]).
     pub open: bool,
     pub last_trigger: Option<TriggerSource>,
+    /// The account's friends (sorted by the daemon) and pending incoming friend requests.
+    pub friends: Vec<FriendInfo>,
+    pub requests: Vec<FriendRequestInfo>,
+    /// The presence the daemon shows us as; `None` until the first snapshot.
+    pub presence: Option<PresenceStatus>,
+    /// Bumped whenever `friends` / `requests` / `presence` change, so the view knows to re-apply them.
+    pub friends_rev: u64,
 }
 
 impl OverlayModel {
@@ -61,12 +68,18 @@ impl OverlayModel {
 
     fn apply_event(&mut self, ev: DaemonEvent) -> Intent {
         match ev {
-            DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open: _ } => {
+            DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open: _, friends, requests, presence } => {
                 // `overlay_open` is the daemon's view; the UI is the authority (the control client re-asserts
                 // `SetOverlayOpen { open: true }` after a reconnect if the overlay is still up).
                 self.session = session;
                 self.active_game_pids = active_game_pids;
                 self.product_id = Some(product_id);
+                self.set_friends(friends, requests);
+                self.presence = Some(presence);
+                Intent::None
+            }
+            DaemonEvent::FriendsUpdated { friends, requests } => {
+                self.set_friends(friends, requests);
                 Intent::None
             }
             DaemonEvent::OverlayShowRequested { section, game_pid } => {
@@ -90,6 +103,12 @@ impl OverlayModel {
             // UI stays the authority on whether its window is shown (as for `Snapshot.overlay_open`).
             DaemonEvent::OverlayStateChanged { .. } => Intent::None,
         }
+    }
+
+    fn set_friends(&mut self, friends: Vec<FriendInfo>, requests: Vec<FriendRequestInfo>) {
+        self.friends = friends;
+        self.requests = requests;
+        self.friends_rev += 1;
     }
 
     /// `Shift+F2`: toggle.
@@ -165,11 +184,21 @@ mod tests {
             active_game_pids: vec![7084],
             product_id: 1843,
             overlay_open: false,
+            friends: vec![],
+            requests: vec![],
+            presence: PresenceStatus::Away,
         };
         assert_eq!(m.apply_control(ControlMsg::Event(snap)), Intent::None);
         assert_eq!(m.user_label(), "Daisy (daisy_ubi)");
         assert_eq!(m.pids_label(), "7084");
         assert_eq!(m.product_label(), "1843");
+        assert_eq!((m.presence, m.friends_rev), (Some(PresenceStatus::Away), 1));
+
+        let friend = FriendInfo { profile_id: "f".into(), display_name: "Vireo".into(), ..Default::default() };
+        let req = FriendRequestInfo { profile_id: "r".into(), display_name: "Corvid".into() };
+        let ev = DaemonEvent::FriendsUpdated { friends: vec![friend.clone()], requests: vec![req.clone()] };
+        assert_eq!(m.apply_control(ControlMsg::Event(ev)), Intent::None);
+        assert_eq!((m.friends.as_slice(), m.requests.as_slice(), m.friends_rev), ([friend].as_slice(), [req].as_slice(), 2));
 
         m.apply_control(ControlMsg::Event(DaemonEvent::GamePidsUpdated { active_game_pids: vec![] }));
         assert_eq!(m.pids_label(), "No game connected");
