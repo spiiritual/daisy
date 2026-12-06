@@ -281,11 +281,7 @@ impl Overlay {
                             .child(icon(Icon::Check, 14.)),
                     )
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ui.presence = p;
-                    this.ui.popover = false;
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_presence(p, cx)))
         });
 
         div()

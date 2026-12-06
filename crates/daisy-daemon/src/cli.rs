@@ -54,6 +54,9 @@ pub enum Command {
     /// `library [--account <id_or_name>] [--json]`: the games the stored accounts own (playable base games only),
     /// merged with the installed ones.
     Library { account: Option<String>, json: bool },
+    /// `friends [--account <id_or_name>] [--json]`: one look at an account's friends and incoming friend requests
+    /// (signs in; connects to demux's friends service showing the account as invisible).
+    Friends { account: Option<String>, json: bool },
     Run(RunArgs),
     /// `verify <product_id> [--dir <path>] [--json]`: re-hash an installed game's files against its
     /// `uplay_install.manifest` (offline; nothing is changed).
@@ -145,6 +148,9 @@ Direct use:
   daisy-daemon library [--account <id_or_name>] [--json]
                                                 list the games the stored accounts own (signs in; asks demux),
                                                 merged with the installed ones
+  daisy-daemon friends [--account <id_or_name>] [--json]
+                                                list an account's friends and friend requests (signs in; asks
+                                                demux, appearing invisible)
   daisy-daemon run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]
                                                 start an installed game signed in with a stored account
   daisy-daemon verify <product_id> [--dir <path>] [--json]
@@ -223,16 +229,16 @@ impl Command {
                 }
                 Ok(Command::Games { json })
             }
-            "library" => {
+            cmd @ ("library" | "friends") => {
                 let (mut account, mut json) = (None, false);
                 while let Some(a) = rest.next() {
                     match a.as_str() {
                         "--json" => json = true,
                         "--account" => account = Some(value("--account", &mut rest)?),
-                        other => return Err(UsageError(format!("library: unexpected argument {other:?}"))),
+                        other => return Err(UsageError(format!("{cmd}: unexpected argument {other:?}"))),
                     }
                 }
-                Ok(Command::Library { account, json })
+                Ok(if cmd == "library" { Command::Library { account, json } } else { Command::Friends { account, json } })
             }
             "run" => {
                 let mut run = RunArgs::default();
@@ -331,6 +337,12 @@ mod tests {
         );
         assert!(parse(&["library", "--account"]).is_err());
         assert!(parse(&["library", "3352"]).is_err());
+        assert_eq!(parse(&["friends"]).unwrap(), Command::Friends { account: None, json: false });
+        assert_eq!(
+            parse(&["friends", "--account", "Bob", "--json"]).unwrap(),
+            Command::Friends { account: Some("Bob".into()), json: true }
+        );
+        assert!(parse(&["friends", "--online"]).is_err());
         assert_eq!(parse(&["--help"]).unwrap(), Command::Help);
     }
 

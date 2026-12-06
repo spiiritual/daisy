@@ -33,9 +33,12 @@ pub fn resolve_pipe_name() -> String {
 ///
 /// The last `SetOverlayOpen` the UI asked for is remembered: the daemon forgets it when we disconnect (and tells the
 /// game the overlay is hidden), so after a reconnect we re-send `SetOverlayOpen { open: true }` if it is still up.
-/// Commands sent while disconnected are otherwise dropped (`RequestSnapshot` is moot: every connect gets one).
+/// Likewise the last `SetPresence` is re-sent on every connect (a restarted daemon starts out `Online`). Commands
+/// sent while disconnected are otherwise dropped (`RequestSnapshot` / `RefreshFriends` are moot: every connect gets a
+/// snapshot).
 pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut commands: UnboundedReceiver<UiCommand>) {
     let mut overlay_open = false;
+    let mut presence = None;
     let mut waiting_logged = false;
     loop {
         let pipe = match ClientOptions::new().open(&pipe_name) {
@@ -50,7 +53,8 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                 loop {
                     match commands.try_recv() {
                         Ok(UiCommand::SetOverlayOpen { open }) => overlay_open = open,
-                        Ok(UiCommand::RequestSnapshot) => {}
+                        Ok(UiCommand::SetPresence { status }) => presence = Some(status),
+                        Ok(UiCommand::RequestSnapshot | UiCommand::RefreshFriends) => {}
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return,
                     }
@@ -71,6 +75,9 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
         if overlay_open {
             connected = send(&mut write_half, &UiCommand::SetOverlayOpen { open: true }).await;
         }
+        if let (true, Some(status)) = (connected, presence) {
+            connected = send(&mut write_half, &UiCommand::SetPresence { status }).await;
+        }
 
         while connected {
             tokio::select! {
@@ -81,12 +88,19 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                         }
                         match daisy_ipc::from_line::<DaemonEvent>(&line) {
                             Ok(ev) => {
-                                tracing::debug!(?ev, "daemon event");
+                                // Friends' names and ids stay out of the log: counts only.
+                                match &ev {
+                                    DaemonEvent::Snapshot { friends, requests, .. } | DaemonEvent::FriendsUpdated { friends, requests } => {
+                                        tracing::debug!(friends = friends.len(), requests = requests.len(), "daemon event (friends)")
+                                    }
+                                    _ => tracing::debug!(?ev, "daemon event"),
+                                }
                                 if events.send(ControlMsg::Event(ev)).is_err() {
                                     return;
                                 }
                             }
-                            Err(e) => tracing::warn!(error = %e, line = %line, "unparseable daemon event"),
+                            // Length only: the line may hold friends' names and ids.
+                            Err(e) => tracing::warn!(error = %e, len = line.len(), "unparseable daemon event"),
                         }
                     }
                     Ok(None) => connected = false,
@@ -97,8 +111,10 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                 },
                 cmd = commands.recv() => {
                     let Some(cmd) = cmd else { return };
-                    if let UiCommand::SetOverlayOpen { open } = cmd {
-                        overlay_open = open;
+                    match cmd {
+                        UiCommand::SetOverlayOpen { open } => overlay_open = open,
+                        UiCommand::SetPresence { status } => presence = Some(status),
+                        _ => {}
                     }
                     connected = send(&mut write_half, &cmd).await;
                 }

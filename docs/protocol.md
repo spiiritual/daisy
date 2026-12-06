@@ -310,6 +310,71 @@ and length of the credential, JSON body keys, and the response status, error mes
 ## Where friends come from
 **Not from the launcher.** Siege never asked upc for a friend list; it gets friends from Ubisoft itself using the ticket from InitRsp, and only asks upc for the friends' **avatars** (`10 → 7`).
 
+The launcher itself (for its friends list and Daisy's overlay) gets them from demux's `friends_service`, below.
+
+## Friends and presence (demux `friends_service`)
+Schema: `proto_friends/friends.proto`, package `mg.protocol.friends`. Read from the `FileDescriptorProto` in a running
+`upc.exe` (build 13423; the file on disk is packed). Exact, not inferred. Capture: `captures/uno-denuvo.jsonl`
+L33–L90 (the real launcher, UNO started from it). daisy-daemon: `crates/daisy-daemon/src/friends.rs`.
+
+**Messages used** (all fields proto2 `optional`/`required`; names in brackets are ours):
+- `Upstream {1: Req}`, `Downstream {1: Rsp, 2: Push}`. `Req`/`Rsp` share tags: `1 request_id`, `4` accept
+  friendship, `7` decline, `9` request friendship, `10` find, `13` SetGame, `18` SetActivityStatus, `22` Initialize
+  (others exist: blacklist, nicknames, favourites, join invites, `UbiTicketRefreshReq`).
+- `InitializeReq {1: proto_version, 2?: Game, 4: activity_status, 5: ubi_ticket, 6: localization, 7: is_staging,
+  8: sessiond_id}` (sic) → `InitializeRsp {1: success, 2: [Relationship]}`.
+- `Relationship {1: blacklisted, 2: Friend, 3: relation, 4: deprecated_change_id, 5: change_date}`;
+  `relation`: `0` NoRelationship, `1` PendingSentInvite, `2` PendingReceivedInvite, `3` Friends.
+- `Friend {1: account_id (profile UUID), 2: name_on_platform, 3: nickname, 4: isFavorite}`.
+- `Status {1: Friend, 2: online_status, 3: Game, 5: voip, 6: activity_status, 7: localized_rich_presence}`;
+  `online_status`: `0` Offline, `1` Online, `2` InGame; `activity_status`: `0` Normal, `1` Away, `2` Busy, `3` Invisible.
+- `Game {1: uplay_id, 2: game_session, 3: product_name}`.
+- `Push {1: PushUpdatedRelationship {1: Relationship}, 2: PushUpdatedStatus {1: Status, 2: is_initial_status},
+  3: join_game_invitation, …}`.
+- `SetGameReq {1?: Game}` → `{1: success}`; `SetActivityStatusReq {1: activity_status}` → `{1: success}`.
+
+**Captured exchange** (inner payloads, inside demux's `2 {1 {1: <conn>, 2: <u32-BE framed>}}`):
+1. demux open `friends_service` (the launcher opens it first, as demux request 1);
+2. L36: `Req {1: 2, 22 {1: 1, 4: 0, 5: <ticket>, 6: "en-US", 7: 0, 8: <session id>}}`, 3596 bytes on demux;
+3. L42: `InitializeRsp {1: 1, 2: [...]}`: 13 friends (`relation 3`, with names) and 2 blocked players (`blacklisted`,
+   `Friend` with the id only);
+4. L43–46: one `PushUpdatedStatus` per online friend (e.g. `InGame`, `Game {1: 635, 3: <32-byte name>}`; `Offline`);
+5. L47: `SetGameReq {}` (18 bytes on demux: not in a game); L77: `SetGameReq {Game {1: 3352, 3: "UNO"}}` (28 bytes) once
+   UNO ran; L85: `SetGameReq {}` again after it quit.
+
+The real launcher's `GET /v3/profiles/<id>/friends` (UbiServices REST) was only seen as a request line; its response
+was not captured, so it isn't used.
+
+**Keep-alive:** the connection is what keeps us online to friends and is held open. The client sends demux's
+`KeepAlivePush`, `Upstream {2: Push {3: {}}}` = `12 02 1a 00` (`captures/dl.jsonl` L76, about 100 s after open);
+daisy-daemon sends one every 60 s. Demux's `ConnectionClosedPush` (`Downstream {2: Push {2: {1: reason}}}`, e.g.
+`MultipleLogin`) ends the connection.
+
+**daisy-daemon:** once it has a session (launcher mode: after the Steam sign-in; `run`: at once) it connects, sends
+`InitializeReq` showing the presence the overlay picked (default `Online`), `SetGameReq {}`, and folds the list and
+every status push into `FriendsUpdated` events on the control pipe. A drop reconnects after 5 s, doubling up to 5 min;
+the back-off only starts over after a connection stayed up 30 s, so a server that keeps kicking us (`MultipleLogin`)
+isn't retried every 5 s. A new session or `RefreshFriends` reconnects at once (a fresh `InitializeRsp`); the old socket
+is closed first. `SetPresence` sends
+`SetActivityStatusReq` at once (or initializes with it on the next connection). Logs carry counts, lengths and result
+codes only: never a ticket, session id or friend name. `DAISY_FRIENDS=off` disables it (as does `DAISY_DMX_ADDR=off`).
+
+- **Ours** (`SetPresence` → `activity_status`): `Online` → `0` Normal, `Away` → `1` Away, `DoNotDisturb` → `2` Busy,
+  `Invisible` (and `Offline`) → `3` Invisible.
+- **A friend's** (`Status` → `PresenceStatus`): `online_status 0` or `activity_status 3` → `Offline`; else `1` → `Away`,
+  `2` → `DoNotDisturb`, `0` → `Online`. `online_status 2` (InGame) adds `game {product_id, name}` unless offline.
+
+`daisy-daemon friends [--account <id_or_name>] [--json]` takes one look: it signs in, connects **as Invisible** (so
+friends don't see the account come online), waits 3 s after the last status push (15 s at most in all), prints the
+list on stdout, and disconnects. Only counts go to the log.
+
+**Open:** `SetActivityStatusReq` is from the schema and not yet captured on the wire. `UbiTicketRefreshReq` is not sent,
+so a connection that outlives its ticket relies on reconnecting with a refreshed session. Accept/decline/request
+friendship (`Req.4/7/9`) and game invites are not wired: live, the overlay's buttons say "Not wired yet" and change
+nothing (only `--preview` plays them out). `SetGameReq` with the running
+game is not sent yet. A second demux connection next to a running Ubisoft Connect for the same account may be closed
+with `MultipleLogin`; not tested.
+
 ## Avatars
 - **Request** `10 {1 {1: req_id, 2: profile id (UUID string), 3: size}}`. Siege sent 13 of these on start-up, all size `2`.
 - **Size enum:** `2` = 128×128 (65,536 bytes, confirmed). `1` = 64×64 and `3` = 256×256 are inferred from the UPC SDK's
@@ -388,16 +453,23 @@ No tickets, emails, CD keys or other secrets cross it. It is optional: if daisy-
 taken) or its accept loop fails, that is logged and the game pipes keep running without it.
 
 - **Daemon → app (`DaemonEvent`):**
-  - `Snapshot {session, active_game_pids, product_id, overlay_open}`: first line on every connection, and the answer
-    to `RequestSnapshot` (also sent if the client falls behind, see below). `session` is
-    `{profile_id, display_name, username}` or `null` before sign-in.
+  - `Snapshot {session, active_game_pids, product_id, overlay_open, friends, requests, presence}`: first line on every
+    connection, and the answer to `RequestSnapshot` (also sent if the client falls behind, see below). `session` is
+    `{profile_id, display_name, username}` or `null` before sign-in. `friends`, `requests` and `presence` default to
+    `[]`, `[]` and `"Online"` when missing (older daemons).
+  - `FriendsUpdated {friends, requests}`: the friends list or a friend's status changed (only when something did).
+    `friends`: `[{profile_id, display_name, presence, game?: {product_id, name?}, favorite?}]`, sorted online, in game,
+    away, offline (favourites first, then by name); `presence` is `Online`, `Away`, `DoNotDisturb` or `Offline` (an
+    invisible friend is `Offline`). `requests`: incoming friend requests, `[{profile_id, display_name}]`.
   - `OverlayShowRequested {section, game_pid}`: the game sent `IpcReq.9`. `game_pid` is `null` if that connection had
     not sent `InitReq`.
   - `SessionUpdated {session}`: UbiServices sign-in succeeded.
   - `GamePidsUpdated {active_game_pids}`: the pids of `uplay_ipc` connections that sent `InitReq` changed (sorted).
   - `OverlayStateChanged {open}`: the overlay state changed, by a `SetOverlayOpen` or by the daemon's own close when
     the last client left. Not sent when a command changes nothing.
-- **App → daemon (`UiCommand`):** `SetOverlayOpen {open}` (push `2`/`3` to the game) and `RequestSnapshot`. Lines that
+- **App → daemon (`UiCommand`):** `SetOverlayOpen {open}` (push `2`/`3` to the game), `RequestSnapshot`,
+  `SetPresence {status}` (`Online`, `Away`, `DoNotDisturb` or `Invisible`; `Offline` means `Invisible`; re-sent by
+  `daisy-app` on every reconnect) and `RefreshFriends` (reconnect `friends_service` for a fresh list). Lines that
   don't parse are logged (length only) and ignored; invalid UTF-8 is replaced, and lines over 64 KiB are dropped
   unbuffered. None of these disconnects the client.
 - A client that falls behind (more than 64 queued events) loses the queued events and gets a fresh `Snapshot` instead.

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use daisy_ipc::{DaemonEvent, SessionSummary, UiCommand};
+use daisy_ipc::{DaemonEvent, FriendInfo, FriendRequestInfo, SessionSummary, UiCommand};
 use prost::Message;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::auth::{game_app_id, AccountSession, AuthProvider, SteamTickets};
 use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
+use crate::friends::FriendsState;
 use crate::overlay::OverlayRegistry;
 use crate::proto::*;
 use crate::uplay_aux::{AuxState, DenuvoProvider};
@@ -85,6 +86,8 @@ pub struct AppState {
     overlays: OverlayRegistry,
     /// Denuvo activation for `uplay_aux_ipc_pipe_` (`uplay_aux_r1(64).dll` in the game).
     aux: AuxState,
+    /// Friends, requests and our presence (`crate::friends`).
+    friends: FriendsState,
 }
 
 /// One open `uplay_ipc` connection, as the rest of the daemon sees it.
@@ -138,6 +141,7 @@ impl AppState {
             control_clients: Mutex::new(0),
             overlays: OverlayRegistry::default(),
             aux: AuxState::default(),
+            friends: FriendsState::default(),
         }
     }
 
@@ -183,7 +187,28 @@ impl AppState {
             active_game_pids: self.active_game_pids(),
             product_id: self.product_id,
             overlay_open: self.overlay_open(),
+            friends: self.friends.friends(),
+            requests: self.friends.requests(),
+            presence: self.friends.presence(),
         }
+    }
+
+    /// Friends, requests and our presence (fed by `crate::friends::spawn`).
+    pub fn friends(&self) -> &FriendsState {
+        &self.friends
+    }
+
+    /// A new friends list: kept for snapshots and, if it changed, sent to UI clients as
+    /// [`DaemonEvent::FriendsUpdated`].
+    pub fn publish_friends(&self, friends: Vec<FriendInfo>, requests: Vec<FriendRequestInfo>) {
+        if self.friends.replace(friends.clone(), requests.clone()) {
+            self.emit(DaemonEvent::FriendsUpdated { friends, requests });
+        }
+    }
+
+    /// The current session and every later one (`None` until the first sign-in).
+    pub fn subscribe_session(&self) -> watch::Receiver<Option<AccountSession>> {
+        self.session.subscribe()
     }
 
     pub fn overlay_open(&self) -> bool {
@@ -786,6 +811,12 @@ where
                         state.set_overlay_open(open);
                     }
                     Ok(UiCommand::RequestSnapshot) => send_event(&mut w, &state.snapshot()).await?,
+                    Ok(UiCommand::SetPresence { status }) => state.friends().set_presence(status),
+                    Ok(UiCommand::RefreshFriends) => {
+                        if !state.friends().refresh() {
+                            tracing::info!("RefreshFriends: no friends service running");
+                        }
+                    }
                     Err(e) => tracing::warn!(len = line.len(), error = %e, "unreadable control command; ignored"),
                 },
             },

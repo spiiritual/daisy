@@ -13,6 +13,7 @@ pub mod dmx;
 pub mod download_service;
 pub mod events;
 pub mod framing;
+pub mod friends;
 pub mod games;
 pub mod handler;
 pub mod install;

@@ -38,3 +38,6 @@ features = [
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+# End-to-end tests: the real daemon state + control pipe handler (with fake Ubisoft providers) → this crate's client.
+daisy-daemon = { path = "../daisy-daemon" }
+async-trait = "0.1"

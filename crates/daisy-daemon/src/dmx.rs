@@ -747,18 +747,18 @@ pub fn service_push<M: Message>(conn: u32, m: &M) -> Upstream {
 }
 
 /// One demux connection: the stream (owned, or `&mut` borrowed) and the per-service receive buffers.
-struct Session<S> {
+pub(crate) struct Session<S> {
     stream: S,
     /// Per opened service connection: received bytes that don't yet make a whole service frame.
-    inboxes: HashMap<u32, Vec<u8>>,
+    pub(crate) inboxes: HashMap<u32, Vec<u8>>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
-    fn new(stream: S) -> Self {
+    pub(crate) fn new(stream: S) -> Self {
         Self { stream, inboxes: HashMap::new() }
     }
 
-    async fn send<M: Message>(&mut self, m: &M) -> Result<(), DmxError> {
+    pub(crate) async fn send<M: Message>(&mut self, m: &M) -> Result<(), DmxError> {
         // `write_frame` flushes, so nothing sits in a TLS buffer while we wait for the answer.
         Ok(write_frame(&mut self.stream, &m.encode_to_vec()).await?)
     }
@@ -779,7 +779,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 
     /// Client version push, then authenticate with the UbiServices ticket (request id 0).
-    async fn handshake(&mut self, session: &AccountSession, progress: &Progress) -> Result<(), DmxError> {
+    pub(crate) async fn handshake(&mut self, session: &AccountSession, progress: &Progress) -> Result<(), DmxError> {
         self.send(&Upstream {
             request: None,
             push: Some(Push { data: None, client_version: Some(ClientVersion { version: Some(CLIENT_VERSION) }) }),
@@ -802,7 +802,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 
     /// Open `service` (demux request `req_id`) and return its connection id.
-    async fn open(&mut self, req_id: u32, service: &'static str, done: &'static str, progress: &Progress) -> Result<u32, DmxError> {
+    pub(crate) async fn open(&mut self, req_id: u32, service: &'static str, done: &'static str, progress: &Progress) -> Result<u32, DmxError> {
         let open = OpenConnectionReq { service_name: Some(service.into()) };
         self.send(&Upstream { request: Some(Req { request_id: Some(req_id), authenticate: None, open_connection: Some(open) }), push: None })
             .await?;
@@ -836,7 +836,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     /// The first service frame on `conn` that `pick` accepts, skipping everything else. Data for the other opened
     /// connections is kept for later.
-    async fn service_recv<T>(&mut self, conn: u32, mut pick: impl FnMut(&[u8]) -> Option<T>) -> Result<T, DmxError> {
+    pub(crate) async fn service_recv<T>(&mut self, conn: u32, mut pick: impl FnMut(&[u8]) -> Option<T>) -> Result<T, DmxError> {
         loop {
             while let Some(frame) = self.take_service_frame(conn)? {
                 match pick(&frame) {
@@ -1031,7 +1031,7 @@ where
 }
 
 /// Any demux transport: TLS in production, plain TCP against a local mock in tests.
-trait DmxStream: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(crate) trait DmxStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> DmxStream for T {}
 
 /// The production provider: a fresh TLS connection to demux per sign-in, closed as soon as the ticket arrives.
@@ -1076,8 +1076,13 @@ impl DmxClient {
         self
     }
 
+    /// How long one exchange (or, for the friends service, connecting and initializing) may take.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// TCP (and TLS, unless this is a test client) to demux.
-    async fn connect(&self, progress: &Progress) -> Result<Box<dyn DmxStream>, DmxError> {
+    pub(crate) async fn connect(&self, progress: &Progress) -> Result<Box<dyn DmxStream>, DmxError> {
         let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
         tcp.set_nodelay(true).ok();
         let peer = tcp.peer_addr().map(|a| a.to_string()).unwrap_or_default();
