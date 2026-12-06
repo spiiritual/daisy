@@ -1,0 +1,10 @@
+{
+  "$schema": "https://raw.githubusercontent.com/SteamClientHomebrew/Millennium/main/src/sys/plugin-schema.json",
+  "name": "daisy",
+  "common_name": "Daisy",
+  "description": "Ubisoft games in your Steam library as native entries, launched through Daisy (daisy-daemon).",
+  "version": "0.1.0",
+  "backendType": "lua",
+  "useBackend": true,
+  "include": ["backend", ".millennium"]
+}
