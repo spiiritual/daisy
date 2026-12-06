@@ -1,7 +1,7 @@
 //! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
 //! control pipe. Run directly, it also signs in Ubisoft accounts, lists their games and starts installed non-Steam
-//! games, and verifies installed games' files (`login`, `accounts`, `games`, `library`, `run`, `verify`; see
-//! [`daisy_daemon::cli::USAGE`]).
+//! games, verifies installed games' files, and installs, updates and uninstalls games from the CDN (`login`,
+//! `accounts`, `games`, `library`, `run`, `verify`, `install`, `update`, `uninstall`; see [`daisy_daemon::cli::USAGE`]).
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -17,7 +17,10 @@ use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
 use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
-use daisy_daemon::cli::{AccountsCommand, Cli, Command, RunArgs, USAGE};
+use daisy_daemon::cdn::CdnClient;
+use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, RunArgs, USAGE};
+use daisy_daemon::events::{Event, EventSink, NdjsonSink, TextSink};
+use daisy_daemon::launcher_registry::WindowsLauncherRegistry;
 use daisy_daemon::commands;
 use daisy_daemon::console::{ensure_console, StdioPrompter};
 use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider};
@@ -366,6 +369,107 @@ fn new_runtime() -> Option<tokio::runtime::Runtime> {
     }
 }
 
+/// NDJSON on stdout with `--json`, a status line on stderr otherwise.
+fn event_sink(json: bool) -> Box<dyn EventSink> {
+    if json {
+        Box::new(NdjsonSink::new(std::io::stdout()))
+    } else {
+        Box::new(TextSink)
+    }
+}
+
+/// `install` / `update`.
+fn install_command(args: InstallArgs, update: bool) -> ExitCode {
+    ensure_console(false);
+    let pid = args.product_id;
+    let sink = event_sink(args.json);
+    let fail = |e: &dyn std::fmt::Display, info: daisy_daemon::events::ErrorInfo| {
+        tracing::error!(error = %e, "install failed");
+        sink.emit(Event::InstallFinished { product_id: pid, ok: false, manifest: None, install_dir: None, up_to_date: false, downloaded: 0, error: Some(info) });
+        if !args.json {
+            eprintln!("error: {e}");
+        }
+        ExitCode::FAILURE
+    };
+    let store = match account_store() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let Some(dmx) = dmx_from_env() else {
+        let e = commands::CommandError::Input("demux is disabled (DAISY_DMX_ADDR=off); installing needs it".into());
+        return fail(&e, e.event_error());
+    };
+    let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+    let auth = ubiservices(0);
+    let uninstall_command = std::env::current_exe().ok().map(|exe| format!("\"{}\" uninstall {pid}", exe.display()));
+    let env = commands::InstallEnv {
+        store: &store,
+        auth: auth.as_ref(),
+        dmx,
+        cdn: CdnClient::new(),
+        installs: &WindowsInstallRegistry,
+        launcher: &WindowsLauncherRegistry,
+        default_root: daisy_daemon::data_dir().map(|d| d.join("games")),
+        uninstall_command,
+        events: sink.as_ref(),
+    };
+    let r = rt.block_on(commands::install_game(&args, update, &env));
+    rt.shutdown_timeout(Duration::from_secs(1));
+    match r {
+        Ok(commands::InstallOutcome::UpToDate { manifest_id, install_dir }) => {
+            sink.emit(Event::InstallFinished {
+                product_id: pid,
+                ok: true,
+                manifest: Some(manifest_id.clone()),
+                install_dir: Some(install_dir.display().to_string()),
+                up_to_date: true,
+                downloaded: 0,
+                error: None,
+            });
+            if !args.json {
+                println!("Product {pid} is up to date ({manifest_id}) in {}.", install_dir.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(commands::InstallOutcome::Installed { report, install_dir }) => {
+            tracing::info!(
+                product_id = pid,
+                manifest = %report.manifest_id,
+                files = report.files_total,
+                unchanged = report.files_unchanged,
+                downloaded = report.slices_downloaded,
+                copied = report.slices_copied,
+                resumed = report.slices_resumed,
+                bytes = report.bytes_downloaded,
+                "install finished"
+            );
+            sink.emit(Event::InstallFinished {
+                product_id: pid,
+                ok: true,
+                manifest: Some(report.manifest_id.clone()),
+                install_dir: Some(install_dir.display().to_string()),
+                up_to_date: false,
+                downloaded: report.bytes_downloaded,
+                error: None,
+            });
+            if !args.json {
+                println!(
+                    "Installed {} in {}: {} files ({} already right), {} slices downloaded ({:.1} MiB), {} reused from disk.",
+                    report.manifest_id,
+                    install_dir.display(),
+                    report.files_total,
+                    report.files_unchanged,
+                    report.slices_downloaded,
+                    report.bytes_downloaded as f64 / (1024.0 * 1024.0),
+                    report.slices_copied + report.slices_resumed
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e, e.event_error()),
+    }
+}
+
 /// The direct-use subcommands. Everything printed for the person goes to stdout/stderr; the log gets no emails,
 /// passwords or tickets.
 fn direct(cmd: Command) -> ExitCode {
@@ -512,6 +616,54 @@ fn direct(cmd: Command) -> ExitCode {
             }
             if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::from(3) }
         }
+        Command::Install(args) => install_command(args, false),
+        Command::Update(args) => install_command(args, true),
+        Command::Uninstall { product_id, dir, json } => {
+            ensure_console(false);
+            let sink = event_sink(json);
+            let daisy_root = daisy_daemon::data_dir().map(|d| d.join("games"));
+            let r = commands::uninstall_game(
+                product_id,
+                dir,
+                &WindowsInstallRegistry,
+                daisy_root.as_deref(),
+                &WindowsLauncherRegistry,
+                sink.as_ref(),
+            );
+            let finished = match &r {
+                Ok(rep) => Event::UninstallFinished {
+                    product_id,
+                    ok: true,
+                    removed_files: rep.removed_files,
+                    kept_files: rep.kept_files,
+                    error: None,
+                },
+                Err(e) => Event::UninstallFinished { product_id, ok: false, removed_files: 0, kept_files: 0, error: Some(e.event_error()) },
+            };
+            sink.emit(finished);
+            match r {
+                Ok(rep) => {
+                    tracing::info!(product_id, removed = rep.removed_files, kept = rep.kept_files, "uninstall finished");
+                    if !json {
+                        println!(
+                            "Removed {} files and {} folders{}; {} other files kept.",
+                            rep.removed_files,
+                            rep.removed_dirs,
+                            if rep.removed_shortcuts > 0 { format!(", {} shortcuts", rep.removed_shortcuts) } else { String::new() },
+                            rep.kept_files
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "uninstall failed");
+                    if !json {
+                        eprintln!("error: {e}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Run(args) => {
             let sid = match pipes::current_session_id() {
                 Ok(sid) => sid,
@@ -596,6 +748,9 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Library { .. } => write!(f, "library"),
             Command::Run(r) => write!(f, "run {}", r.product_id),
             Command::Verify { product_id, .. } => write!(f, "verify {product_id}"),
+            Command::Install(a) => write!(f, "install {}", a.product_id),
+            Command::Update(a) => write!(f, "update {}", a.product_id),
+            Command::Uninstall { product_id, .. } => write!(f, "uninstall {product_id}"),
             Command::Help => write!(f, "help"),
         }
     }

@@ -584,11 +584,132 @@ unsafe names and inconsistent slice layouts. Chunks the state marks not download
 manifest are ignored. Read-only. Exit 0 = clean, 3 = problems, 1 = could not verify. On this machine (2026-12-06):
 UNO 3352 clean, 3126/3126 files and 5390/5390 slices, the state names the same manifest.
 
-**Not yet known** (needs the 10-second `download_service` capture; the sniffer now keeps `manifests/…` and
-`slices*/…` paths and CDN scheme/host/path, dropping queries): what `download_service.InitializeReq` carries
-(signature vs ownership token, `network_id`), which product id `UrlReq` uses, the exact slice path layout
-(`slices_v3/<x>/<id>`), the CDN host and `ttl_seconds`, and whether a slice blob is a bare Zstd frame
-(magic `28 b5 2f fd`, `SHA1(blob) == downloadSha1`).
+## `download_service` and the CDN (captured + confirmed live)
+Captured from upc.exe build 13423 (`captures/dl.jsonl` L63–L70), then checked live against the real service for UNO
+(December 2026, read-only). Rust in `download_service.rs` (client), `cdn.rs` (HTTP + checks), `install.rs` /
+`uninstall.rs`.
+
+**Handshake**, all on one demux connection (u32-BE framed protobuf in `Push.DataMessage`, like every service):
+
+| # | direction | service | message |
+|---|---|---|---|
+| L63/64 | ↑/↓ | `ownership_service` | `GetOwnershipToken 28 {1: product}` → `27 {1: 1, 2: <token, 957-char JWE>, 3: <expiry, unix s>}` |
+| L65/66 | ↑/↓ | demux | `OpenConnectionReq "download_service"` → connection id |
+| L67/68 | ↑/↓ | `download_service` | `Upstream {1: Req {1: 1, 2: InitializeReq {5: <ownership token>, 6: <network id>}}}` → `Downstream {1: Rsp {1: 1, 2: InitializeRsp {1: true}}}` |
+| L69/70 | ↑/↓ | `download_service` | `Req {1: 2, 3: UrlReq {1: [{1: product, 2: [<relative path>, …]}]}}` → `Rsp {1: 2, 3: UrlRsp {1: [{2: [{1: [<url>, …]}, …]}], 2: 3600}}` |
+
+- `InitializeReq` fields 1–4 (`product_id`, `branch_id`, `expiration`, `signature`: the older SignOwnership variant)
+  are not sent. **`network_id` (6) is optional**: initializing with none, the UbiServices user id, profile id or
+  session id all succeed. daisy sends the user id.
+- Request ids count from 1 per `download_service` connection (`InitializeReq` = 1, then the `UrlReq`s).
+- `GetOwnershipToken` names the owned product id. `UrlReq.product_id` (and the CDN path) is
+  `OwnedGame.download_id` (field 5). The two are equal for UNO, and daisy keeps them apart.
+- `UrlRsp`: one `UrlResponse` per `UrlReq.Request`. Its `download_urls` has **one entry per relative path, in
+  order**, and each entry's `urls` is that path's mirror list (one mirror for every path asked for live). `result` is
+  proto3 and omitted on success; `1` = not owned. `ttl_seconds` = 3600.
+- **Batch size:** 20 paths per `UrlReq` always answered. One request for ~70 paths, sent first on a fresh
+  connection, got no answer within 15 s. daisy keeps batches at 20.
+- **The ownership token lasts ~15 minutes** (expiry = issue + 902 s). Before it runs out daisy asks
+  `ownership_service` for a fresh token and sends a new `InitializeReq` on the same connection (2 minutes of margin).
+  URLs are cached for `ttl_seconds` − 5 min. A 401/403/404/410 from the CDN invalidates that path's URL, which is
+  asked for again (twice at most). A demux connection that drops or stops answering (timeout) is reopened once.
+
+**CDN.** Plain `http://uplaypc-s-ubisoft.cdn.ubi.com/uplaypc/downloads/<download_id>/<relative path>?<signed query>`.
+The query (~230 chars) is the authorization: it is never logged or printed. Relative paths:
+
+- `manifests/<ID>.manifest` (also `.metadata` and `.licenses`): UNO's is 322,700 bytes, and SHA1(payload) = the
+  id, as `OwnedGame.latest_manifest` (field 21) says.
+- **Slices, manifest version 3:** `slices_v3/<c>/<HEX>`, where `HEX` = upper-case hex of `Slice.downloadSha1` and
+  `c` = `"0123456789abcdefghijklmnopqrstuv"[downloadSha1[0] & 31]`. Confirmed on six slices whose first bytes give
+  `n r 9 6 v 3`. Example: `slices_v3/n/37691B3C5E4F348977A774E00714C5A0008375B0` is UNO's
+  `Executables\Exe\baselib.dll` slice 0 (190,173-byte blob → 418,840 bytes).
+- Every blob is a **bare Zstd frame** (`28 b5 2f fd`) with SHA1(blob) = `downloadSha1` and size = `downloadSize`.
+- Versions 2 and 1 (`slices_v2/<c>/<HEX>` and `slices/<HEX>` in upc.exe's strings) are **unconfirmed**. Without a
+  `downloadSha1`, daisy names the blob by the slice SHA1.
+
+**Checks on every slice** (`cdn::check_slice`): blob size against `downloadSize`, then SHA1 against
+`downloadSha1`, then decompression (Zstd, zlib or raw deflate, per `compressionMethod`; Lzham is refused), bounded
+to exactly `Slice.size` bytes. Last, SHA1 of the data against `File.slices[i]`. A blob that fails is fetched again,
+3 rounds over the mirrors with backoff. Bodies are capped at `downloadSize` (32 MiB without one).
+
+**`daisy-daemon install <id> [--dir <path>] [--account <a>] [--json]` / `update <id> …`** (`commands::install_game`):
+1. sign in and open one demux session;
+2. check the product is owned (`owned = 1`), not `locked_by_subscription`, and has a `latest_manifest`;
+3. `update` stops here (`InstallFinished {up_to_date: true}`) when the state's `manifest_sha1` already is the latest
+   manifest and no `downloading_sha1` is pending;
+4. the same session becomes the `download_service` connection;
+5. fetch the manifest and check its id;
+6. install (`install.rs`):
+   - **plan**: a file whose size matches and whose slices all hash right is left alone. Any other file is rebuilt in
+     `uplay_download\<name>.part` from the first source with the right SHA1: a valid range of the `.part` from an
+     interrupted run, the same range of the current file, any slice of the previously installed manifest's files
+     (moved or renamed data), else the CDN;
+   - **download**: at most 8 blobs in flight, written into every `.part` that needs them;
+   - **finalize**: fsync and rename each `.part` over its file, delete files only the old manifest lists, write
+     `uplay_install.manifest` (the CDN container byte for byte) and `uplay_install.state`, remove `uplay_download`.
+
+   At the start, `downloading_sha1` = target id is written into the state, so an interrupted run is recognisable and
+   resumes. A directory whose state names another product (`uplay_id`) is refused (`WrongProduct`), so its files are
+   never treated as obsolete. A URL answer shorter than the batch, or a file with missing slices at finalize, fails
+   the install: no zero-filled `.part` is ever renamed into place.
+
+   Directory: `--dir`, else the registered `InstallDir`, else `%LOCALAPPDATA%\daisy\games\<id>`. For `update` and
+   `uninstall` that last one counts only if it holds a `uplay_install.state`, so installs made without admin rights
+   (no registry entry) are still found.
+   `install` over a complete install re-checks it and repairs it. Only chunks that are required and either
+   language-neutral or in the chosen language (`en-US`) are installed, plus optional chunks in that language.
+
+**`uplay_install.state` as daisy writes it** (fields match UNO's real one):
+- `manifest_sha1`, `version` = 4, `selected_language`;
+- `chunks` (`chunk_id`, `is_required`, `is_downloaded`, `language`, `uplay_id`, `tags`, `uplay_ids`);
+- `languages` (from the manifest), `installed_languages`, `game_name`, `readme_files` / `manual_files`,
+  `game_version`, `uplay_id`, `patch_required` = false;
+- `install_date` (Windows FILETIME, kept across updates).
+
+Licences, installers, shortcuts and registry entries already in an old state are kept as they are. daisy doesn't
+accept licences, run `installRuns` (DirectX…), write `installRegistry` values or firewall rules. It warns, and the
+Ubisoft launcher does them the next time it sees the game.
+
+**Registry** (`launcher_registry.rs`, behind the `LauncherRegistry` trait; tests use an in-memory one). HKLM, 32-bit
+view, as upc.exe writes them (read from UNO's):
+- `SOFTWARE\Ubisoft\Launcher\Installs\<id>`: `InstallDir` = `C:/…/UNO/` (forward slashes, trailing slash), and
+  `Language`;
+- `…\Uninstall\Uplay Install <id>`:
+  - `DisplayName`, `InstallLocation` (same form), `UninstallString`;
+  - `Publisher` = Ubisoft, `HelpLink`, `URLInfoAbout`, `DisplayVersion`, `NoModify` = 1, `NoRepair` = 1;
+  - upc.exe writes `UninstallString` as `"…\upc.exe" uplay://uninstall/<id>`; daisy writes
+    `"<daisy-daemon.exe>" uninstall <id>`.
+
+  Writing HKLM needs elevation: a refusal is a warning (`Warning` event), not a failure.
+
+**`daisy-daemon uninstall <id> [--dir <path>] [--json]`** deletes exactly the files `uplay_install.manifest` lists:
+- an unsafe name, or a path through a symlink or junction (any reparse point below the install directory), is skipped
+  and reported;
+- directories go only once empty, deepest first, so saves and configs the manifest doesn't list stay (`kept_files`),
+  and so does the install directory unless it ends up empty;
+- `uplay_download`, the manifest and state, and the registry keys are removed;
+- so are the `.url` shortcuts the state names, on the desktops and in the Start menu, but only those whose content
+  launches `uplay://launch/<id>/`;
+- if a listed file can't be deleted (in use), the manifest, state, shortcuts and registry entries all stay, and the
+  command fails, so `uninstall` can simply be run again once the game is closed;
+- a directory whose state names another product is refused.
+
+**`--json` events** (NDJSON on stdout, ASCII-only, one object per line, `type` tag; `events.rs`):
+- `InstallStarted {product_id, manifest, install_dir, bytes_total, download_total, files_total, update}`;
+- `Phase {product_id, phase}`, where `phase` is one of `ownership`, `manifest`, `planning`, `downloading`,
+  `finalizing`, `post_install`, `uninstalling` or `done`;
+- `Progress {product_id, downloaded, download_total, written, bytes_total, files_done, files_total, bps}`, at most
+  4 per second;
+- `FileFailed {product_id, path, error}` and `Warning {product_id, message}`;
+- `InstallFinished {product_id, ok, manifest?, install_dir?, up_to_date?, downloaded, error?: {kind, message}}`;
+- `UninstallFinished {product_id, ok, removed_files, kept_files, error?}`.
+
+`error.kind` is one of `NotOwned`, `NotInstalled`, `Auth`, `Network`, `Disk`, `Integrity`, `Manifest`,
+`UnsafePath`, `Unsupported` or `WrongProduct`. Exit code: 0 on success, 1 on failure, 2 on bad arguments.
+
+**Live check (2026-12-06, read-only for UNO's install):** through `download_service` and `cdn.rs`, UNO's manifest
+(id matches), `baselib.dll` slice 0 (all checks pass), and a partial `install::install` of `UNO_Data\app.info`
+(14 bytes) into a temporary directory, whose hashes match the manifest.
 
 ## Needs dmx?
 - Ticket (`InitRsp.8`): UbiServices session from the Steam ticket — **no dmx**.

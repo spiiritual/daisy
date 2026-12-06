@@ -58,6 +58,14 @@ pub enum Command {
     /// `verify <product_id> [--dir <path>] [--json]`: re-hash an installed game's files against its
     /// `uplay_install.manifest` (offline; nothing is changed).
     Verify { product_id: u32, dir: Option<std::path::PathBuf>, json: bool },
+    /// `install <product_id> [--dir <path>] [--account <id_or_name>] [--json]`: download the product's latest manifest
+    /// from the CDN (resuming / reusing what is on disk).
+    Install(InstallArgs),
+    /// `update <product_id> [--dir <path>] [--account <id_or_name>] [--json]`: bring an existing install to the latest
+    /// manifest (only changed slices are downloaded); nothing to do when it already has it.
+    Update(InstallArgs),
+    /// `uninstall <product_id> [--dir <path>] [--json]`: delete exactly the files the install's manifest lists.
+    Uninstall { product_id: u32, dir: Option<std::path::PathBuf>, json: bool },
     /// `help`, `-h`, `--help`.
     Help,
 }
@@ -79,6 +87,34 @@ pub struct RunArgs {
     pub bind_stub_pipes: bool,
     /// Everything after `--`, passed to the game as is.
     pub game_args: Vec<String>,
+}
+
+/// `install` / `update` arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InstallArgs {
+    pub product_id: u32,
+    pub dir: Option<std::path::PathBuf>,
+    pub account: Option<String>,
+    pub json: bool,
+}
+
+/// `<cmd> <product_id> [--dir <path>] [--json]`, plus `--account <id_or_name>` when `account` is allowed.
+fn product_args(cmd: &str, rest: impl Iterator<Item = String>, allow_account: bool) -> Result<InstallArgs, UsageError> {
+    let mut rest = rest;
+    let (mut product, mut out) = (None, InstallArgs::default());
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--json" => out.json = true,
+            "--dir" => out.dir = Some(value("--dir", &mut rest)?.into()),
+            "--account" if allow_account => out.account = Some(value("--account", &mut rest)?),
+            p if product.is_none() && !p.starts_with('-') => {
+                product = Some(p.parse::<u32>().map_err(|_| UsageError(format!("{cmd}: {p:?} is not a product id")))?)
+            }
+            other => return Err(UsageError(format!("{cmd}: unexpected argument {other:?}"))),
+        }
+    }
+    out.product_id = product.ok_or_else(|| UsageError(format!("{cmd}: which product id?")))?;
+    Ok(out)
 }
 
 /// A subcommand's arguments didn't make sense; the message says why.
@@ -114,6 +150,14 @@ Direct use:
   daisy-daemon verify <product_id> [--dir <path>] [--json]
                                                 check an installed game's files against its uplay_install.manifest
                                                 (offline, read-only); exit 0 = OK, 3 = problems found, 1 = error
+  daisy-daemon install <product_id> [--dir <path>] [--account <id_or_name>] [--json]
+                                                download and install an owned game (default directory:
+                                                %LOCALAPPDATA%\\daisy\\games\\<product_id>); resumes, reuses what is on disk
+  daisy-daemon update <product_id> [--dir <path>] [--account <id_or_name>] [--json]
+                                                update an installed game to its latest version (changed slices only)
+  daisy-daemon uninstall <product_id> [--dir <path>] [--json]
+                                                delete the files the game's manifest lists (saves and other files stay)
+  --json on install/update/uninstall prints one event per line (NDJSON) for the Millennium plugin
 ";
 
 /// Remove every `flag` from `args`; whether there was one.
@@ -226,6 +270,12 @@ impl Command {
                 let product_id = product.ok_or_else(|| UsageError("verify: which product id?".into()))?;
                 Ok(Command::Verify { product_id, dir, json })
             }
+            "install" => Ok(Command::Install(product_args("install", rest, true)?)),
+            "update" => Ok(Command::Update(product_args("update", rest, true)?)),
+            "uninstall" => {
+                let a = product_args("uninstall", rest, false)?;
+                Ok(Command::Uninstall { product_id: a.product_id, dir: a.dir, json: a.json })
+            }
             _ => Ok(Command::Serve(Cli::parse(args))),
         }
     }
@@ -316,5 +366,38 @@ mod tests {
         assert!(parse(&["verify", "3352", "--dir"]).is_err());
         assert!(parse(&["verify", "3352", "4000"]).is_err());
         assert!(parse(&["verify", "3352", "--repair"]).is_err());
+    }
+
+    #[test]
+    fn install_update_uninstall_args() {
+        let base = InstallArgs { product_id: 3352, ..Default::default() };
+        assert_eq!(parse(&["install", "3352"]).unwrap(), Command::Install(base.clone()));
+        assert_eq!(
+            parse(&["install", "--json", "3352", "--dir", r"D:\Games\UNO", "--account", "Bob"]).unwrap(),
+            Command::Install(InstallArgs {
+                product_id: 3352,
+                dir: Some(r"D:\Games\UNO".into()),
+                account: Some("Bob".into()),
+                json: true
+            })
+        );
+        assert_eq!(parse(&["update", "3352", "--json"]).unwrap(), Command::Update(InstallArgs { json: true, ..base }));
+        assert_eq!(
+            parse(&["uninstall", "3352", "--dir", r"D:\Games\UNO", "--json"]).unwrap(),
+            Command::Uninstall { product_id: 3352, dir: Some(r"D:\Games\UNO".into()), json: true }
+        );
+        for bad in [
+            &["install"][..],
+            &["install", "uno"],
+            &["install", "3352", "--dir"],
+            &["install", "3352", "--account"],
+            &["install", "3352", "4000"],
+            &["update"],
+            &["update", "3352", "--force"],
+            &["uninstall", "3352", "--account", "Bob"],
+            &["uninstall"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 }

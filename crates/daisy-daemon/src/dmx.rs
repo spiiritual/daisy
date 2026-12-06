@@ -48,6 +48,7 @@ pub const CLIENT_VERSION: u32 = 13423;
 pub const CLIENT_ID: &str = "uplay_pc";
 pub const OWNERSHIP_SERVICE: &str = "ownership_service";
 pub const DENUVO_SERVICE: &str = "denuvo_service";
+pub const DOWNLOAD_SERVICE: &str = "download_service";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 // ───────────────────────────── outer demux messages ─────────────────────────────
@@ -430,6 +431,18 @@ pub struct OwnedGames {
 pub struct OwnedGame {
     #[prost(uint32, optional, tag = "1")]
     pub product_id: Option<u32>,
+    /// `download_id`: the product id the download service and CDN paths use (equal to `product_id` for UNO).
+    #[prost(uint32, optional, tag = "5")]
+    pub download_id: Option<u32>,
+    /// `latest_manifest`: the id (upper-case hex SHA1, 40 chars) of the current build's manifest.
+    #[prost(bytes = "vec", optional, tag = "21")]
+    pub latest_manifest: Option<Vec<u8>>,
+    /// `active_branch_id`.
+    #[prost(uint32, optional, tag = "25")]
+    pub active_branch_id: Option<u32>,
+    /// `locked_by_subscription` (a bool on the wire).
+    #[prost(uint32, optional, tag = "37")]
+    pub locked_by_subscription: Option<u32>,
     /// `3` for the products a third party activates: Steam copies (Siege's 1843, Watch_Dogs 2's 3619), whose
     /// configuration names `third_party_platform: Steam`; `0` otherwise. Inferred from the capture and a live list.
     #[prost(uint32, optional, tag = "7")]
@@ -491,6 +504,17 @@ pub enum AppIdSource {
 }
 
 impl OwnedGame {
+    /// `latest_manifest` as an upper-case 40-hex id, if it is one.
+    pub fn latest_manifest_id(&self) -> Option<String> {
+        let s = String::from_utf8_lossy(self.latest_manifest.as_deref()?).trim().to_ascii_uppercase();
+        (s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+    }
+
+    /// The id the download service and the CDN use for this product: `download_id`, else `product_id`.
+    pub fn download_product_id(&self) -> Option<u32> {
+        self.download_id.filter(|&d| d != 0).or(self.product_id)
+    }
+
     /// The game's UbiServices app id: the configuration's `app_id:`, else field 31.
     pub fn app_id(&self) -> Option<(String, AppIdSource)> {
         let config = self.configuration.as_deref().map(String::from_utf8_lossy);
@@ -666,6 +690,10 @@ pub mod step {
     pub const DENUVO_OPEN: &str = "opened denuvo_service";
     pub const OWNERSHIP_TOKEN: &str = "got ownership token";
     pub const GAME_TOKEN: &str = "got denuvo game token";
+    pub const DOWNLOAD_OPEN: &str = "opened download_service";
+    pub const DOWNLOAD_INIT: &str = "download_service initialized";
+    pub const DOWNLOAD_URLS: &str = "got download urls";
+    pub const SERVICE_OPEN: &str = "opened a demux service";
 }
 
 /// Records the last completed [`step`], so a timeout can say where the exchange stalled.
@@ -718,24 +746,25 @@ pub fn service_push<M: Message>(conn: u32, m: &M) -> Upstream {
     Upstream { request: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None }) }
 }
 
-struct Session<'a, S> {
-    stream: &'a mut S,
+/// One demux connection: the stream (owned, or `&mut` borrowed) and the per-service receive buffers.
+struct Session<S> {
+    stream: S,
     /// Per opened service connection: received bytes that don't yet make a whole service frame.
     inboxes: HashMap<u32, Vec<u8>>,
 }
 
-impl<'a, S: AsyncRead + AsyncWrite + Unpin> Session<'a, S> {
-    fn new(stream: &'a mut S) -> Self {
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
+    fn new(stream: S) -> Self {
         Self { stream, inboxes: HashMap::new() }
     }
 
     async fn send<M: Message>(&mut self, m: &M) -> Result<(), DmxError> {
         // `write_frame` flushes, so nothing sits in a TLS buffer while we wait for the answer.
-        Ok(write_frame(self.stream, &m.encode_to_vec()).await?)
+        Ok(write_frame(&mut self.stream, &m.encode_to_vec()).await?)
     }
 
     async fn next(&mut self) -> Result<Downstream, DmxError> {
-        let frame = read_frame(self.stream).await?.ok_or(DmxError::Closed)?;
+        let frame = read_frame(&mut self.stream).await?.ok_or(DmxError::Closed)?;
         Downstream::decode(frame.as_slice()).map_err(|e| DmxError::Protocol(format!("bad demux frame: {e}")))
     }
 
@@ -1071,6 +1100,22 @@ impl DmxClient {
         r
     }
 
+    /// A long-lived, authenticated demux connection (for the download service), within the timeout.
+    pub async fn session(&self, account: &AccountSession) -> Result<DmxSession, DmxError> {
+        let progress = Progress::new();
+        let run = async {
+            let stream = self.connect(&progress).await?;
+            let mut s = Session::new(stream);
+            s.handshake(account, &progress).await?;
+            Ok::<_, DmxError>(s)
+        };
+        let s = match tokio::time::timeout(self.timeout, run).await {
+            Ok(r) => r?,
+            Err(_) => return Err(DmxError::TimedOut(progress.last())),
+        };
+        Ok(DmxSession { s, account: account.clone(), next_req: 1, ownership: None, timeout: self.timeout, progress })
+    }
+
     /// Denuvo's game token for `request_token` ([`fetch_denuvo_token`] on a fresh connection), within the timeout.
     pub async fn denuvo_token(&self, session: &AccountSession, product_id: u32, request_token: &[u8]) -> Result<Vec<u8>, DmxError> {
         let progress = Progress::new();
@@ -1084,6 +1129,137 @@ impl DmxClient {
             Ok(r) => r,
             Err(_) => Err(DmxError::TimedOut(progress.last())),
         }
+    }
+}
+
+/// An ownership token (`GetOwnershipToken`, `ownership_service` 28 → 27): what `download_service` and
+/// `denuvo_service` take as proof of ownership. Valid for about 15 minutes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OwnershipToken {
+    pub token: String,
+    /// Unix seconds.
+    pub expiration: Option<u64>,
+}
+
+impl fmt::Debug for OwnershipToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnershipToken").field("token_len", &self.token.len()).field("expiration", &self.expiration).finish()
+    }
+}
+
+/// An authenticated demux connection kept open across several exchanges ([`DmxClient::session`]): services are
+/// opened on demand and stay open. Request ids count up from 1 per connection, as the real launcher's do; every
+/// call is bounded by the client's timeout.
+pub struct DmxSession {
+    s: Session<Box<dyn DmxStream>>,
+    account: AccountSession,
+    next_req: u32,
+    /// `ownership_service`: connection id, the next ownership request id, and the owned games from its `Initialize`.
+    ownership: Option<(u32, u32, OwnedGames)>,
+    timeout: Duration,
+    progress: Progress,
+}
+
+impl DmxSession {
+    /// Open `service` and return its connection id.
+    pub async fn open(&mut self, service: &'static str) -> Result<u32, DmxError> {
+        let id = self.next_req;
+        self.next_req += 1;
+        let done = match service {
+            OWNERSHIP_SERVICE => step::OPEN,
+            DENUVO_SERVICE => step::DENUVO_OPEN,
+            DOWNLOAD_SERVICE => step::DOWNLOAD_OPEN,
+            _ => step::SERVICE_OPEN,
+        };
+        let timeout = self.timeout;
+        let progress = self.progress.clone();
+        match tokio::time::timeout(timeout, self.s.open(id, service, done, &progress)).await {
+            Ok(r) => r,
+            Err(_) => Err(DmxError::TimedOut(progress.last())),
+        }
+    }
+
+    /// Open and initialize `ownership_service` once; later calls reuse it.
+    async fn ownership(&mut self) -> Result<u32, DmxError> {
+        if let Some((conn, ..)) = self.ownership {
+            return Ok(conn);
+        }
+        let conn = self.open(OWNERSHIP_SERVICE).await?;
+        let progress = self.progress.clone();
+        let timeout = self.timeout;
+        let init = match tokio::time::timeout(timeout, self.s.initialize(conn, 1, &progress)).await {
+            Ok(r) => r?,
+            Err(_) => return Err(DmxError::TimedOut(progress.last())),
+        };
+        if init.result != Some(1) {
+            return Err(DmxError::Protocol(format!("InitializeRsp result = {:?}", init.result)));
+        }
+        let raw = init.owned_games.unwrap_or_default();
+        let games = OwnedGames::decode(raw.as_slice())
+            .map_err(|e| DmxError::Protocol(format!("owned games list ({} bytes) does not decode: {e}", raw.len())))?;
+        self.ownership = Some((conn, 2, games));
+        Ok(conn)
+    }
+
+    /// The account's owned products (`ownership_service` `InitializeRsp`), fetched once per session.
+    pub async fn owned_games(&mut self) -> Result<&OwnedGames, DmxError> {
+        self.ownership().await?;
+        Ok(&self.ownership.as_ref().expect("ownership is initialized").2)
+    }
+
+    /// `GetOwnershipToken` for `product_id` (`28 {1: product}` with the UbiServices ticket and session id).
+    pub async fn ownership_token(&mut self, product_id: u32) -> Result<OwnershipToken, DmxError> {
+        let conn = self.ownership().await?;
+        let id = {
+            let o = self.ownership.as_mut().expect("ownership is initialized");
+            o.1 += 1;
+            o.1 - 1
+        };
+        let req = with_ubi(&self.account, OwnershipReq { ownership_token: Some(OwnershipTokenReq { product_id: Some(product_id) }), ..Default::default() });
+        let call = self.s.service_call(conn, id, req);
+        let rsp = match tokio::time::timeout(self.timeout, call).await {
+            Ok(r) => r?,
+            Err(_) => return Err(DmxError::TimedOut(self.progress.last())),
+        }
+        .ownership_token
+        .unwrap_or_default();
+        match (rsp.result, rsp.token) {
+            (Some(1), Some(token)) if !token.is_empty() => {
+                let ms = self.progress.done(step::OWNERSHIP_TOKEN);
+                tracing::info!(product_id, token_len = token.len(), expiration = ?rsp.expiration, ms, "demux: {}", step::OWNERSHIP_TOKEN);
+                Ok(OwnershipToken { token, expiration: rsp.expiration })
+            }
+            (result, _) => Err(DmxError::OwnershipTokenRefused { result }),
+        }
+    }
+
+    /// Send `m` (u32-BE framed) as service data on connection `conn`.
+    pub async fn send_service<M: Message>(&mut self, conn: u32, m: &M) -> Result<(), DmxError> {
+        let push = service_push(conn, m);
+        let timeout = self.timeout;
+        match tokio::time::timeout(timeout, self.s.send(&push)).await {
+            Ok(r) => r,
+            Err(_) => Err(DmxError::TimedOut(self.progress.last())),
+        }
+    }
+
+    /// The first service frame on `conn` that `pick` accepts (others are skipped), within the timeout.
+    pub async fn recv_service<T>(&mut self, conn: u32, pick: impl FnMut(&[u8]) -> Option<T>) -> Result<T, DmxError> {
+        let progress = self.progress.clone();
+        match tokio::time::timeout(self.timeout, self.s.service_recv(conn, pick)).await {
+            Ok(r) => r,
+            Err(_) => Err(DmxError::TimedOut(progress.last())),
+        }
+    }
+
+    /// Mark a step done for timeout reporting and return the milliseconds since the session started.
+    pub fn step_done(&self, step: &'static str) -> u64 {
+        self.progress.done(step)
+    }
+
+    /// Close the connection.
+    pub async fn close(mut self) {
+        self.s.stream.shutdown().await.ok();
     }
 }
 

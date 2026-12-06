@@ -40,6 +40,12 @@ pub enum CommandError {
     /// Signed in, but Ubisoft gave no remember-me ticket, so there is nothing to keep for later launches.
     NoRememberMe { account: String },
     Verify(crate::verify::VerifyError),
+    Dmx(crate::dmx::DmxError),
+    /// The account doesn't own the product (or demux doesn't list it).
+    NotOwned { product_id: u32, account: String },
+    /// Owned, but demux gives no manifest to download (not a downloadable game, or locked).
+    NotDownloadable { product_id: u32, reason: String },
+    Install(crate::install::InstallError),
 }
 
 impl fmt::Display for CommandError {
@@ -67,7 +73,44 @@ impl fmt::Display for CommandError {
                  tick \"Keep me signed in\" on the login page and try again, or use `daisy-daemon login --cli`"
             ),
             CommandError::Verify(e) => write!(f, "{e}"),
+            CommandError::Dmx(e) => write!(f, "{e}"),
+            CommandError::NotOwned { product_id, account } => write!(f, "{account} does not own product {product_id}"),
+            CommandError::NotDownloadable { product_id, reason } => write!(f, "product {product_id} cannot be downloaded: {reason}"),
+            CommandError::Install(e) => write!(f, "{e}"),
         }
+    }
+}
+
+impl CommandError {
+    /// The `error.kind` of an `InstallFinished` / `UninstallFinished` event.
+    pub fn event_kind(&self) -> crate::events::ErrorKind {
+        use crate::events::ErrorKind as K;
+        match self {
+            CommandError::Auth(_) | CommandError::Account(_) | CommandError::SignInExpired { .. } | CommandError::NoRememberMe { .. } => K::Auth,
+            CommandError::Dmx(_) => K::Network,
+            CommandError::NotOwned { .. } => K::NotOwned,
+            CommandError::NotDownloadable { .. } => K::Unsupported,
+            CommandError::Install(e) => e.kind(),
+            CommandError::GameNotInstalled(_) => K::NotInstalled,
+            CommandError::Io(_) | CommandError::NoExecutable { .. } | CommandError::ExecutableMissing(_) => K::Disk,
+            CommandError::Input(_) => K::NotInstalled,
+            CommandError::Verify(_) => K::Manifest,
+        }
+    }
+
+    pub fn event_error(&self) -> crate::events::ErrorInfo {
+        crate::events::ErrorInfo { kind: self.event_kind(), message: self.to_string() }
+    }
+}
+
+impl From<crate::install::InstallError> for CommandError {
+    fn from(e: crate::install::InstallError) -> Self {
+        CommandError::Install(e)
+    }
+}
+impl From<crate::dmx::DmxError> for CommandError {
+    fn from(e: crate::dmx::DmxError) -> Self {
+        CommandError::Dmx(e)
     }
 }
 
@@ -449,6 +492,172 @@ pub fn verify(
     };
     let opts = crate::verify::VerifyOptions { product_id: Some(product_id), threads: opts.threads, progress: opts.progress };
     crate::verify::verify_install(&dir, &opts).map_err(CommandError::Verify)
+}
+
+// ───────────────────────────── install / update / uninstall ─────────────────────────────
+
+/// What demux says about a product to download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadInfo {
+    pub product_id: u32,
+    /// The id `download_service` and the CDN paths use (`OwnedGame.download_id`).
+    pub download_id: u32,
+    /// The latest manifest's id.
+    pub manifest_id: String,
+    pub name: Option<String>,
+}
+
+/// Find `product_id` in `owned` and check it can be downloaded.
+pub fn select_download(owned: &crate::dmx::OwnedGames, product_id: u32, account: &str) -> Result<DownloadInfo, CommandError> {
+    let game = owned
+        .games
+        .iter()
+        .find(|g| g.product_id == Some(product_id) && g.owned == Some(1))
+        .ok_or_else(|| CommandError::NotOwned { product_id, account: account.to_string() })?;
+    if game.locked_by_subscription.unwrap_or(0) != 0 {
+        return Err(CommandError::NotDownloadable { product_id, reason: "locked by an expired subscription".into() });
+    }
+    let manifest_id = game
+        .latest_manifest_id()
+        .ok_or_else(|| CommandError::NotDownloadable { product_id, reason: "demux lists no manifest for it".into() })?;
+    let name = game
+        .configuration
+        .as_deref()
+        .and_then(|c| crate::library::ProductConfig::from_bytes(c).localized("root.name"))
+        .filter(|n| !n.trim().is_empty());
+    Ok(DownloadInfo { product_id, download_id: game.download_product_id().unwrap_or(product_id), manifest_id, name })
+}
+
+/// The manifest an install directory holds completely: `uplay_install.state`'s `manifest_sha1`, unless a download
+/// (`downloading_sha1`) is still in progress there.
+pub fn installed_manifest_id(dir: &std::path::Path) -> Option<String> {
+    let s = crate::manifest::read_install_state(&dir.join(crate::manifest::INSTALL_STATE)).ok()?;
+    if s.downloading_sha1.as_deref().is_some_and(|d| !d.is_empty()) {
+        return None;
+    }
+    s.manifest_sha1.filter(|m| !m.is_empty()).map(|m| m.to_ascii_uppercase())
+}
+
+/// Where `install` / `update` / `uninstall` work: `--dir`; else the directory the launcher registered for the product;
+/// else daisy's own `daisy_root\<product_id>` if an install is there (it has a `uplay_install.state`: installs made
+/// without admin rights have no registry entry); else, for a fresh install (`fresh`), `daisy_root\<product_id>`.
+pub fn resolve_install_dir(
+    product_id: u32,
+    dir: Option<PathBuf>,
+    installs: &dyn InstallRegistry,
+    daisy_root: Option<&std::path::Path>,
+    fresh: bool,
+) -> Result<Option<PathBuf>, CommandError> {
+    if let Some(d) = dir {
+        return Ok(Some(d));
+    }
+    if let Some(g) = games::find(installs, product_id)? {
+        return Ok(Some(g.install_dir));
+    }
+    let own = daisy_root.map(|r| r.join(product_id.to_string()));
+    Ok(own.filter(|d| fresh || d.join(crate::manifest::INSTALL_STATE).is_file()))
+}
+
+fn not_installed(product_id: u32) -> CommandError {
+    CommandError::Input(format!("product {product_id} is not installed (see `daisy-daemon games`); pass --dir <path>"))
+}
+
+/// How `install` / `update` ended.
+#[derive(Debug)]
+pub enum InstallOutcome {
+    /// `update`: the install already has the latest manifest.
+    UpToDate { manifest_id: String, install_dir: PathBuf },
+    Installed { report: crate::install::InstallReport, install_dir: PathBuf },
+}
+
+/// Everything `install` / `update` talk to.
+pub struct InstallEnv<'a, S: SecretStore> {
+    pub store: &'a AccountStore<S>,
+    pub auth: &'a dyn DirectAuth,
+    pub dmx: crate::dmx::DmxClient,
+    pub cdn: crate::cdn::CdnClient,
+    pub installs: &'a dyn InstallRegistry,
+    pub launcher: &'a dyn crate::launcher_registry::LauncherRegistry,
+    /// Where fresh installs go without `--dir` (`<data dir>\games`).
+    pub default_root: Option<PathBuf>,
+    /// `UninstallString` for the "Apps" entry.
+    pub uninstall_command: Option<String>,
+    pub events: &'a dyn crate::events::EventSink,
+}
+
+/// `install` (`update = false`) and `update`: sign in, check ownership and find the latest manifest on demux, fetch
+/// it from the CDN through `download_service`, and install it ([`crate::install::install`]). `update` needs an existing
+/// install and stops early when it already has the latest manifest; `install` over an existing install repairs it.
+pub async fn install_game<S: SecretStore>(
+    args: &crate::cli::InstallArgs,
+    update: bool,
+    env: &InstallEnv<'_, S>,
+) -> Result<InstallOutcome, CommandError> {
+    use crate::events::{Event, Phase};
+    let pid = args.product_id;
+    let install_dir =
+        resolve_install_dir(pid, args.dir.clone(), env.installs, env.default_root.as_deref(), !update)?.ok_or_else(|| not_installed(pid))?;
+    let current = installed_manifest_id(&install_dir);
+    if update && current.is_none() && !install_dir.join(crate::manifest::INSTALL_STATE).is_file() {
+        return Err(CommandError::Install(crate::install::InstallError::NotInstalled(install_dir)));
+    }
+
+    env.events.emit(Event::Phase { product_id: pid, phase: Phase::Ownership });
+    let account = env.store.resolve(args.account.as_deref())?;
+    let session = sign_in(env.store, env.auth, &account).await?;
+    let mut dmx = env.dmx.session(&session).await?;
+    let info = match dmx.owned_games().await {
+        Ok(owned) => select_download(owned, pid, &account.display_name),
+        Err(e) => Err(e.into()),
+    };
+    let info = match info {
+        Ok(i) => i,
+        Err(e) => {
+            dmx.close().await;
+            return Err(e);
+        }
+    };
+    if update && current.as_deref() == Some(info.manifest_id.as_str()) {
+        dmx.close().await;
+        return Ok(InstallOutcome::UpToDate { manifest_id: info.manifest_id, install_dir });
+    }
+
+    env.events.emit(Event::Phase { product_id: pid, phase: Phase::Manifest });
+    let mut urls = crate::download_service::DownloadServiceClient::new(env.dmx.clone(), session, pid)
+        .with_download_id(info.download_id)
+        .with_session(dmx);
+    let result = async {
+        use crate::download_service::UrlSource;
+        let manifest_path = crate::manifest::manifest_path(&info.manifest_id, "manifest");
+        let mirrors = urls.urls(std::slice::from_ref(&manifest_path)).await.map_err(crate::install::InstallError::Urls)?;
+        let (bytes, manifest) = env
+            .cdn
+            .fetch_manifest(&mirrors[0], &info.manifest_id)
+            .await
+            .map_err(|error| crate::install::InstallError::Cdn { file: manifest_path.clone(), error })?;
+        let target = crate::install::InstallTarget { bytes, manifest };
+        let mut opts = crate::install::InstallOptions::new(pid, install_dir.clone());
+        opts.game_name = info.name.clone();
+        opts.uninstall_command = env.uninstall_command.clone();
+        crate::install::install(&opts, &target, &mut urls, &env.cdn, env.launcher, env.events).await
+    }
+    .await;
+    urls.close().await;
+    Ok(InstallOutcome::Installed { report: result?, install_dir })
+}
+
+/// `uninstall <product_id> [--dir <path>]`.
+pub fn uninstall_game(
+    product_id: u32,
+    dir: Option<PathBuf>,
+    installs: &dyn InstallRegistry,
+    daisy_root: Option<&std::path::Path>,
+    launcher: &dyn crate::launcher_registry::LauncherRegistry,
+    events: &dyn crate::events::EventSink,
+) -> Result<crate::uninstall::UninstallReport, CommandError> {
+    let dir = resolve_install_dir(product_id, dir, installs, daisy_root, false)?.ok_or_else(|| not_installed(product_id))?;
+    let opts = crate::uninstall::UninstallOptions::new(product_id, dir);
+    Ok(crate::uninstall::uninstall(&opts, launcher, events)?)
 }
 
 /// The Ubisoft launcher's game starter. The real `upc.exe` never starts a game's exe itself: it starts this with the

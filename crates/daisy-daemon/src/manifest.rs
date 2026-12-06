@@ -360,12 +360,11 @@ impl Manifest {
     /// The compression of the CDN slice blobs: `Ok(None)` when the manifest says they aren't compressed,
     /// `Err(raw)` for a method this build doesn't know.
     pub fn compression(&self) -> Result<Option<CompressionMethod>, i32> {
-        if self.is_compressed == Some(false) {
-            return Ok(None);
-        }
-        match self.compression_method {
-            None => Ok(None),
-            Some(raw) => CompressionMethod::try_from(raw).map(Some).map_err(|_| raw),
+        match (self.is_compressed, self.compression_method) {
+            (Some(false), _) | (None, None) => Ok(None),
+            // proto2: an unset enum reads as its first value, Deflate.
+            (Some(true), None) => Ok(Some(CompressionMethod::Deflate)),
+            (_, Some(raw)) => CompressionMethod::try_from(raw).map(Some).map_err(|_| raw),
         }
     }
 
@@ -731,6 +730,33 @@ pub fn slice_layout(file: &File, slice_size: u32) -> Result<Vec<SliceRange>, Lay
         return Err(LayoutError::Coverage { covered: cursor, size: file.size });
     }
     Ok(out)
+}
+
+// ───────────────────────────── CDN paths ─────────────────────────────
+
+/// `manifests/<ID>.manifest` (and `.metadata`, `.licenses`), relative to the product's CDN root.
+pub fn manifest_path(manifest_id: &str, ext: &str) -> String {
+    format!("manifests/{}.{ext}", manifest_id.to_ascii_uppercase())
+}
+
+/// Where a slice's CDN blob lives, relative to the product's CDN root, for manifest `version`.
+///
+/// Version 3 (confirmed live for UNO, December 2026, on six slices with different first bytes):
+/// `slices_v3/<c>/<HEX(downloadSha1)>`, where `c` is `0123456789abcdefghijklmnopqrstuv[downloadSha1[0] & 31]`.
+/// Versions 2 and 1 (`slices_v2/`, `slices/` in upc.exe) are not confirmed: the same layout under `slices_v2/`, and
+/// a flat `slices/<HEX>`.
+pub fn slice_path(manifest_version: Option<u32>, download_sha1: &[u8]) -> Option<String> {
+    const DIRS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
+    if download_sha1.len() != 20 {
+        return None;
+    }
+    let id = hex_upper(download_sha1);
+    let c = DIRS[(download_sha1[0] & 31) as usize] as char;
+    Some(match manifest_version.unwrap_or(0) {
+        v if v >= 3 => format!("slices_v3/{c}/{id}"),
+        2 => format!("slices_v2/{c}/{id}"),
+        _ => format!("slices/{id}"),
+    })
 }
 
 // ───────────────────────────── mg.protocol.download_install_state ─────────────────────────────
