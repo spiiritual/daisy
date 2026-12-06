@@ -136,6 +136,10 @@ fn keeps_only_playable_owned_base_games() {
     assert_eq!(uno.icon_image.as_deref(), Some(&*format!("{ASSET_CDN}582992d92699fe3425e2c8b3d08d1541.ico")));
     assert_eq!(uno.thumb_image.as_deref(), Some(&*format!("{ASSET_CDN}7cbe1f127624922cd5d3025974ed00c1.jpg")));
     assert_eq!((uno.install_dir.as_deref(), uno.exe.as_deref()), (None, None));
+    // Not installed, but the start executable is known, so an `install --dir` copy can be launched.
+    assert_eq!(uno.start_exe.as_deref(), Some(r"Executables\Exe\uno.exe"));
+    let json = serde_json::to_value(uno).unwrap();
+    assert_eq!(json["start_exe"], r"Executables\Exe\uno.exe");
 }
 
 #[test]

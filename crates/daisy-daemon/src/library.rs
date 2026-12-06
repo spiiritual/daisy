@@ -262,6 +262,10 @@ pub struct LibraryGame {
     pub install_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exe: Option<String>,
+    /// The configuration's executable relative to the install folder (`Executables\Exe\uno.exe`): where the game
+    /// starts once installed somewhere the registry doesn't know about (`install --dir`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_exe: Option<String>,
     /// The UbiServices app id (configuration `app_id`, else `OwnedGame.31`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
@@ -302,7 +306,6 @@ struct Candidate {
     game: LibraryGame,
     /// For a Steam copy: the Ubisoft edition it stands for.
     steam_copy_of: Option<u32>,
-    relative_exe: Option<String>,
 }
 
 fn candidate(owned: &OwnedGame, cfg: &ProductConfig, product_id: u32) -> Candidate {
@@ -317,6 +320,7 @@ fn candidate(owned: &OwnedGame, cfg: &ProductConfig, product_id: u32) -> Candida
             installed: false,
             install_dir: None,
             exe: None,
+            start_exe: cfg.relative_executable().map(|r| r.replace('/', "\\")),
             app_id: owned.app_id().map(|(id, _)| id),
             steam_app_id: cfg.steam_app_id().or_else(|| fallback_steam_app_id(product_id)),
             platform: if steam_copy { "steam" } else { "ubisoft" },
@@ -329,7 +333,6 @@ fn candidate(owned: &OwnedGame, cfg: &ProductConfig, product_id: u32) -> Candida
             background_image: image_url(cfg, "root.background_image"),
         },
         steam_copy_of,
-        relative_exe: cfg.relative_executable().map(str::to_owned),
     }
 }
 
@@ -355,7 +358,7 @@ pub fn account_games(owned: &OwnedGames) -> Vec<(OwnedGame, ProductConfig)> {
 /// The executable for an installed game: the configuration's, if that file exists, else what discovery found.
 fn installed_exe(install_dir: &Path, relative: Option<&str>, discovered: Option<&PathBuf>) -> Option<PathBuf> {
     relative
-        .map(|r| install_dir.join(r.replace('/', "\\")))
+        .map(|r| install_dir.join(r))
         .filter(|p| p.is_file())
         .or_else(|| discovered.cloned())
 }
@@ -404,6 +407,7 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
                 installed: false,
                 install_dir: None,
                 exe: None,
+                start_exe: None,
                 app_id: None,
                 steam_app_id: fallback_steam_app_id(id),
                 platform: "ubisoft",
@@ -416,14 +420,13 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
                 background_image: None,
             },
             steam_copy_of: None,
-            relative_exe: None,
         });
         if c.game.installed {
             continue;
         }
         c.game.installed = true;
         c.game.install_dir = Some(inst.install_dir.display().to_string());
-        c.game.exe = installed_exe(&inst.install_dir, c.relative_exe.as_deref(), inst.executable.as_ref())
+        c.game.exe = installed_exe(&inst.install_dir, c.game.start_exe.as_deref(), inst.executable.as_ref())
             .map(|p| p.display().to_string());
     }
 

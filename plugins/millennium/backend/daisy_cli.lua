@@ -77,9 +77,20 @@ function M.installed_as_library(installed)
     return out
 end
 
---- `s` as a PowerShell single-quoted string literal.
+-- Every character PowerShell accepts as a single quote: ' and U+2018..U+201B (‘ ’ ‚ ‛), as UTF-8.
+local PS_SINGLE_QUOTES = { "'", "\226\128\152", "\226\128\153", "\226\128\154", "\226\128\155" }
+
+--- `s` as a PowerShell single-quoted string literal. PowerShell ends a '…' string at any of its single-quote
+--- characters, curly ones included, so each of them is doubled (a doubled quote is a literal quote).
 function M.ps_quote(s)
-    return "'" .. tostring(s):gsub("'", "''") .. "'"
+    s = tostring(s)
+    for _, q in ipairs(PS_SINGLE_QUOTES) do s = s:gsub(q, q .. q) end
+    return "'" .. s .. "'"
+end
+
+--- Whether `s` contains one of PowerShell's curly single quotes (U+2018..U+201B).
+function M.has_curly_quote(s)
+    return tostring(s):find("\226\128[\152-\155]") ~= nil
 end
 
 --- `s` as a cmd.exe double-quoted argument (paths can't contain `"` on Windows; reject them anyway).
@@ -133,6 +144,221 @@ end
 
 function M.taskkill_command(pid)
     return "taskkill /PID " .. math.floor(tonumber(pid)) .. " /T /F"
+end
+
+-- ── Background jobs (install / uninstall) ───────────────────────────────────────────────────────────────────────
+
+--- `s` (UTF-8) as UTF-16LE bytes, what PowerShell's `-EncodedCommand` expects. Invalid bytes become U+FFFD.
+function M.utf16le(s)
+    local out, i, n = {}, 1, #s
+    local function unit(u) out[#out + 1] = string.char(u % 256, math.floor(u / 256)) end
+    while i <= n do
+        local c = s:byte(i)
+        local cp, len = 0xFFFD, 1
+        if c < 0x80 then cp = c
+        elseif c >= 0xC2 and c < 0xE0 and i + 1 <= n then cp, len = (c - 0xC0) * 64 + (s:byte(i + 1) - 0x80), 2
+        elseif c >= 0xE0 and c < 0xF0 and i + 2 <= n then
+            cp, len = ((c - 0xE0) * 64 + (s:byte(i + 1) - 0x80)) * 64 + (s:byte(i + 2) - 0x80), 3
+        elseif c >= 0xF0 and c < 0xF5 and i + 3 <= n then
+            cp, len = (((c - 0xF0) * 64 + (s:byte(i + 1) - 0x80)) * 64 + (s:byte(i + 2) - 0x80)) * 64 + (s:byte(i + 3) - 0x80), 4
+        end
+        if cp >= 0x10000 then
+            cp = cp - 0x10000
+            unit(0xD800 + math.floor(cp / 1024)); unit(0xDC00 + cp % 1024)
+        else
+            unit(cp)
+        end
+        i = i + len
+    end
+    return table.concat(out)
+end
+
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function M.base64(bytes)
+    local out = {}
+    for i = 1, #bytes, 3 do
+        local a, b, c = bytes:byte(i, i + 2)
+        local v = a * 65536 + (b or 0) * 256 + (c or 0)
+        local q = {}
+        for k = 4, 1, -1 do q[k] = v % 64; v = math.floor(v / 64) end
+        out[#out + 1] = B64:sub(q[1] + 1, q[1] + 1) .. B64:sub(q[2] + 1, q[2] + 1)
+            .. (b and B64:sub(q[3] + 1, q[3] + 1) or "=") .. (c and B64:sub(q[4] + 1, q[4] + 1) or "=")
+    end
+    return table.concat(out)
+end
+
+--- A cmd.exe command line running the PowerShell `script`, passed as `-EncodedCommand` so no quoting can break it.
+function M.encoded_powershell(script)
+    return "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand "
+        .. M.base64(M.utf16le(script))
+end
+
+--- Whether `s` can be a double-quoted cmd.exe argument: no `"`, no `%` (cmd expands variables even inside quotes),
+--- no control characters.
+function M.cmd_arg_ok(s)
+    s = tostring(s)
+    return s ~= "" and not s:find('["%%%c]')
+end
+
+--- A cmd.exe command line that starts `"exe" args... > out_file 2> err_file` in the background (hidden, detached,
+--- ShellExecute so no handle is inherited) and prints "<pid> <start>": the PID of the `cmd.exe` that runs it and that
+--- process's start time (`StartTime.ToFileTimeUtc()`, which tells it apart from a later process reusing the PID).
+--- Killing that PID's tree stops the job; the process is alive exactly as long as the job.
+function M.job_spawn_command(exe, args, out_file, err_file)
+    local parts = { M.cmd_quote(exe) }
+    for _, a in ipairs(args or {}) do
+        assert(M.cmd_arg_ok(a), "argument not allowed: " .. tostring(a))
+        parts[#parts + 1] = M.cmd_quote(a)
+    end
+    assert(M.cmd_arg_ok(exe) and M.cmd_arg_ok(out_file) and M.cmd_arg_ok(err_file), "path not allowed")
+    -- `/s /c "<line>"`: cmd strips exactly the outer quotes, keeping every inner quoted path intact. `/v:off`: no
+    -- delayed expansion, so a `!` in a path stays a `!`. `/d`: no AutoRun commands.
+    local line = '/d /s /v:off /c "' .. table.concat(parts, " ") .. " > " .. M.cmd_quote(out_file) .. " 2> " .. M.cmd_quote(err_file) .. '"'
+    local script = "$p = Start-Process -FilePath $env:ComSpec -ArgumentList " .. M.ps_quote(line)
+        .. " -WorkingDirectory " .. M.ps_quote(M.dirname(exe) ~= "" and M.dirname(exe) or ".")
+        .. " -WindowStyle Hidden -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()"
+    return M.encoded_powershell(script)
+end
+
+--- The "<pid> <start>" job_spawn_command printed: the PID (a number) and the start time (a string: a FILETIME is
+--- ~1.3e17, past what a Lua number holds exactly). nil if there is none.
+function M.parse_pid_start(text)
+    for _, line in ipairs(lines(text or "")) do
+        local pid, start = line:match("^%s*(%d+)%s+(%d+)%s*$")
+        if pid then return tonumber(pid), start end
+    end
+    return nil
+end
+
+--- A command printing "<process name> <StartTime.ToFileTimeUtc()>" for `pid`, or nothing when there is no such
+--- process (or its start time can't be read).
+function M.process_check_command(pid)
+    return M.encoded_powershell("$p = Get-Process -Id " .. math.floor(tonumber(pid))
+        .. " -ErrorAction SilentlyContinue; if ($p) { $p.ProcessName + ' ' + $p.StartTime.ToFileTimeUtc() }")
+end
+
+--- Whether `process_check_command` output shows a process named `name` (case-insensitive, without .exe) that started
+--- at exactly `start`: the process we spawned, not another one that got its PID later.
+function M.process_is(text, name, start)
+    if start == nil or start == "" then return false end
+    for _, line in ipairs(lines(text or "")) do
+        local n, s = line:match("^%s*(%S+)%s+(%d+)%s*$")
+        if n then return n:lower() == tostring(name):lower() and s == tostring(start) end
+    end
+    return false
+end
+
+--- A job file's text for job_summary, reading at most `head_bytes` from the start (for InstallStarted) and
+--- `tail_bytes` from the end (the newest events), so a long download's file isn't read whole every second. The tail's
+--- first, partial line is dropped. nil when the file can't be opened.
+function M.read_job_window(path, head_bytes, tail_bytes)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local size = f:seek("end") or 0
+    head_bytes, tail_bytes = head_bytes or 4096, tail_bytes or 65536
+    local text
+    if size <= head_bytes + tail_bytes then
+        f:seek("set", 0)
+        text = f:read("*a") or ""
+    else
+        f:seek("set", 0)
+        local head = (f:read(head_bytes) or ""):match("^(.*\n)") or ""
+        f:seek("set", size - tail_bytes)
+        local tail = (f:read(tail_bytes) or ""):match("\n(.*)$") or ""
+        text = head .. tail
+    end
+    f:close()
+    return text
+end
+
+--- The background job's events: daisy-daemon's NDJSON (`install`/`uninstall --json`) summarised for the frontend.
+---
+--- `decode` is a JSON decoder (Millennium's `json.decode`). The file can hold thousands of `Progress` lines, so lines
+--- are only classified by their leading `"type"` and just the newest of each kind is decoded. A torn last line (still
+--- being written) is skipped in favour of the one before it.
+---
+--- Returns { started, phase, progress, finished, warnings (newest 3 messages), warning_count, failures (newest 3
+--- {path, error}), failed_files, percent (0-100) }; each of started/phase/progress/finished is nil until seen.
+function M.job_summary(text, decode)
+    local by_type = {}
+    for _, line in ipairs(lines(text or "")) do
+        local t = line:match('^%s*{%s*"type"%s*:%s*"(%a+)"')
+        if t then
+            by_type[t] = by_type[t] or {}
+            local l = by_type[t]
+            l[#l + 1] = line
+        end
+    end
+    local function newest(t, want)
+        local l, got = by_type[t] or {}, {}
+        for i = #l, 1, -1 do
+            local okd, v = pcall(decode, l[i])
+            if okd and type(v) == "table" then
+                got[#got + 1] = v
+                if #got >= (want or 1) then break end
+            end
+        end
+        return got
+    end
+    local s = {
+        started = newest("InstallStarted")[1],
+        phase = (newest("Phase")[1] or {}).phase,
+        progress = newest("Progress")[1],
+        finished = newest("InstallFinished")[1] or newest("UninstallFinished")[1],
+        warning_count = #(by_type.Warning or {}),
+        failed_files = #(by_type.FileFailed or {}),
+        warnings = {},
+        failures = {},
+    }
+    for i, w in ipairs(newest("Warning", 3)) do s.warnings[i] = tostring(w.message) end
+    for i, f in ipairs(newest("FileFailed", 3)) do s.failures[i] = { path = f.path, error = f.error } end
+    local p, st = s.progress or {}, s.started or {}
+    local function num(v) return tonumber(v) or 0 end
+    local dl_total = num(p.download_total ~= nil and p.download_total or st.download_total)
+    local bytes_total = num(p.bytes_total ~= nil and p.bytes_total or st.bytes_total)
+    local pct = 0
+    if s.finished and s.finished.ok then pct = 100
+    elseif dl_total > 0 then pct = num(p.downloaded) * 100 / dl_total
+    elseif bytes_total > 0 then pct = num(p.written) * 100 / bytes_total end
+    s.percent = math.max(0, math.min(100, pct))
+    return s
+end
+
+local RESERVED = { CON = 1, PRN = 1, AUX = 1, NUL = 1, COM1 = 1, COM2 = 1, COM3 = 1, COM4 = 1, COM5 = 1, COM6 = 1,
+    COM7 = 1, COM8 = 1, COM9 = 1, LPT1 = 1, LPT2 = 1, LPT3 = 1, LPT4 = 1, LPT5 = 1, LPT6 = 1, LPT7 = 1, LPT8 = 1, LPT9 = 1 }
+
+--- A folder name for a game: ASCII letters, digits and a few punctuation marks (`Tom Clancy's Rainbow Six Siege`),
+--- nothing Windows or cmd.exe treats specially, at most 64 characters; `fallback` when nothing is left.
+function M.safe_game_name(name, fallback)
+    local s = tostring(name or ""):gsub("[^%w %-_%.,'()&!+]", " ")
+    s = s:gsub("%s+", " "):gsub("^[%s%.]+", ""):sub(1, 64):gsub("[%s%.]+$", "")
+    if s == "" then s = tostring(fallback or "Game") end
+    if RESERVED[s:upper()] then s = s .. "_" end
+    return s
+end
+
+--- `dir` cleaned up as an install folder (`D:\Games\UNO`, no trailing slash), or nil and why not: an absolute local or
+--- UNC path, not a drive root, no `..`, nothing cmd.exe or Windows would choke on.
+function M.install_dir(dir)
+    dir = tostring(dir or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/", "\\")
+    if dir == "" then return nil, "Choose a folder to install into." end
+    if not M.cmd_arg_ok(dir) or dir:find('[<>|?*]') or M.has_curly_quote(dir) then
+        return nil, 'The folder name can\'t contain " % < > | ? * \226\128\152 \226\128\153 \226\128\154 \226\128\155 or control characters.'
+    end
+    local drive_rest = dir:match("^%a:(\\.*)$")
+    local unc_rest = dir:match("^\\\\[^\\]+\\[^\\]+(.*)$")
+    local rest = drive_rest or unc_rest
+    if not rest then return nil, "Use a full path, such as C:\\Games\\UNO." end
+    if rest:find(":", 1, true) then return nil, "The folder name can't contain ':'." end
+    dir = dir:gsub("\\+$", "")
+    if dir:match("^%a:$") or (unc_rest and not unc_rest:find("[^\\]")) then
+        return nil, "Choose a folder, not the root of a drive."
+    end
+    for seg in (dir .. "\\"):gmatch("([^\\]*)\\") do
+        if seg == ".." or seg == "." then return nil, "The path can't contain '.' or '..' folders." end
+    end
+    return dir
 end
 
 --- File name part of a Windows path.

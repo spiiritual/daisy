@@ -16,6 +16,13 @@ const MILLENNIUM_IS_CLIENT_MODULE=!0,pluginName="daisy";(window.PLUGIN_LIST||={}
 //   * Actions: Steam's own buttons call SteamClient.Apps.RunGame / TerminateApp and SteamClient.Installs.
 //     OpenInstallWizard / OpenUninstallWizard. Every SteamClient call whose first argument is a synthetic id is
 //     routed here and never reaches the native client (which would otherwise start "removing" the unknown app).
+//   * Install / uninstall: INSTALL opens Steam's confirm dialog with an install-folder field; the backend runs
+//     `daisy-daemon install|uninstall --json` in the background and GetJobStatus is polled every second. While it
+//     runs, the game shows Steam's own DOWNLOADING (7) / INSTALLING (3) / UNINSTALLING (2) state with
+//     `status_percentage` ("<name> - 42%" in the list), and the details page's status block (its class patched for
+//     Daisy apps only) shows Steam's own "42% Complete" with Steam's progress bar. Its PAUSE button
+//     (Downloads.EnableAllDownloads(false)) offers to stop the Daisy download instead of pausing Steam's.
+//     Steam's bottom Downloads bar and Downloads page are left alone: they show the native client's download queue.
 //   * Artwork: the URL builder every library image goes through (B7.BuildLibraryAssetURL) maps synthetic ids to
 //     catalog art (or to a Steam app's art via `steam_app_id`); icons come from the community icon hash.
 //   * Library: the backend's GetLibrary is `daisy-daemon library --json`: the games the Ubisoft accounts own plus the
@@ -30,7 +37,10 @@ const PLUGIN = 'daisy';
 const TAG = '[daisy]';
 const ID_BASE = 0x7a000000; // 2046820352: far above real app ids, below the 2^31 shortcut range
 const ID_SPAN = 0x01000000;
-const DS = { Launching: 1, Running: 4, ReadyToInstall: 9, ReadyToLaunch: 11 }; // EDisplayStatus
+// EDisplayStatus values as Steam's library renders them (checked one by one against the client: 2 "UNINSTALLING",
+// 3 "INSTALLING", 7 "DOWNLOADING" with the PAUSE button and "<name> - NN%" in the game list).
+const DS = { Launching: 1, Uninstalling: 2, Installing: 3, Running: 4, Downloading: 7, ReadyToInstall: 9, ReadyToLaunch: 11 };
+const JOB_POLL_MS = 1000;
 const APP_TYPE_GAME = 1;
 // SteamClient namespaces whose calls take an app/game id first; synthetic ids must never reach them natively.
 const NAMESPACES = ['Apps', 'Installs', 'Screenshots', 'Downloads', 'Stats', 'GameRecording', 'Cloud'];
@@ -137,6 +147,49 @@ function log(...a) {
   console.log(`%c${TAG}`, 'color:#0af', ...a);
 }
 
+/** Steam's own string for `token` (in the client's language), `%1$s`… filled with `args`; `fallback` is its English. */
+function steamString(token, fallback, ...args) {
+  let s;
+  try {
+    s = window.LocalizationManager?.LocalizeString(token);
+  } catch {}
+  if (typeof s !== 'string' || !s) s = fallback;
+  return args.reduce((acc, a, i) => acc.split(`%${i + 1}$s`).join(String(a)), s);
+}
+
+/** `s` as a sentence: capitalised, ending in a full stop. */
+function sentence(s) {
+  s = String(s || '').trim();
+  if (!s) return s;
+  s = s[0].toUpperCase() + s.slice(1);
+  return /[.!?]$/.test(s) ? s : `${s}.`;
+}
+
+/** A running install/uninstall job (GetJobStatus) of game record `g`, or null. */
+const activeJob = (g) => (g && g.job && g.job.state === 'running' ? g.job : null);
+
+/**
+ * The line under the status on the details page, in Steam's own words, the way its GetDetailsText words a native
+ * download: `#Downloads_State_PercentComplete` ("42% Complete") while downloading, `#Downloads_State_<update state>`
+ * ("Starting Download", "Validating", "Finalizing", "Installing") around it, and nothing for UNINSTALLING (Steam shows
+ * no detail line there).
+ */
+function jobDetailsText(j) {
+  if (j.kind === 'uninstall') return '';
+  switch (j.phase) {
+    case 'downloading':
+      return steamString('#Downloads_State_PercentComplete', '%1$s% Complete', Math.trunc(Number(j.percent) || 0));
+    case 'planning':
+      return steamString('#Downloads_State_Validating', 'Validating');
+    case 'finalizing':
+      return steamString('#Downloads_State_Finalizing', 'Finalizing');
+    case 'post_install':
+      return steamString('#Downloads_State_Installing', 'Installing');
+    default: // ownership, manifest, or no event yet
+      return steamString('#Downloads_State_Starting', 'Starting Download');
+  }
+}
+
 function createDaisy() {
   const games = new Map(); // synthetic appid → game record (from the backend, plus UI state)
   const ours = new WeakSet(); // overviews we created
@@ -146,6 +199,8 @@ function createDaisy() {
   const unknownCalls = new Set();
   let allowDelete = false;
   let pollTimer = null;
+  let jobTimer = null;
+  const handledJobs = new Set(); // "<product id>:<started>" of finished jobs already acted on
   let lastLibrary = []; // GetLibrary's games, re-applied when Steam's own library may have changed
   let recheckTimer = null;
   const deduped = []; // "<name> (<product id> → Steam <app id>)" for games Steam already has
@@ -186,6 +241,11 @@ function createDaisy() {
   }
 
   function statusOf(g) {
+    const j = activeJob(g);
+    if (j) {
+      if (j.kind === 'uninstall') return DS.Uninstalling;
+      return j.phase === 'finalizing' || j.phase === 'post_install' ? DS.Installing : DS.Downloading;
+    }
     if (g.running) return DS.Running;
     if (g.launching) return DS.Launching;
     return g.installed ? DS.ReadyToLaunch : DS.ReadyToInstall;
@@ -225,7 +285,7 @@ function createDaisy() {
           clientid: '0',
           client_name: 'This machine',
           display_status: statusOf(g),
-          status_percentage: 0,
+          status_percentage: activeJob(g) ? Math.floor(activeJob(g).percent || 0) : 0,
           installed: !!g.installed,
           is_available_on_current_platform: true,
         },
@@ -406,7 +466,7 @@ function createDaisy() {
       API.showModal(
         React.createElement(API.ConfirmModal, { strTitle: title, strDescription: text, bAlertDialog: true, strOKButtonText: 'OK' }),
         mainWindow(),
-        { strTitle: title, bHideMainWindowForPopouts: false },
+        { strTitle: title, bHideMainWindowForPopouts: false, popupWidth: 560, popupHeight: 260 },
       );
     } catch (e) {
       console.warn(TAG, title, text, e);
@@ -443,18 +503,203 @@ function createDaisy() {
     await poll();
   }
 
-  async function install(appid) {
-    const g = games.get(appid);
-    if (!g) return;
-    const r = await backend('Install', { product_id: g.product_id });
-    if (!r.ok) notice(`Install ${g.name}`, r.error || 'Installing is not available yet.');
+  /** Steam's confirm dialog with our own body (`description`: text or React nodes). */
+  function confirmDialog({ title, description, okText, cancelText, destructive, onOK, onCancel, width, height }) {
+    try {
+      API.showModal(
+        React.createElement(API.ConfirmModal, {
+          strTitle: title,
+          strDescription: description,
+          strOKButtonText: okText,
+          strCancelButtonText: cancelText || 'Cancel',
+          bDestructiveWarning: !!destructive,
+          onOK,
+          onCancel,
+        }),
+        mainWindow(),
+        { strTitle: title, bHideMainWindowForPopouts: false, ...(width ? { popupWidth: width, popupHeight: height } : {}) },
+      );
+    } catch (e) {
+      console.warn(TAG, title, e);
+    }
   }
 
-  async function uninstall(appid) {
+  /** The install dialog: the game, an editable install folder (remembered by the backend), Install / Cancel. */
+  function InstallBody({ g, initial, resumable, error, onDir }) {
+    const [dir, setDir] = React.useState(initial);
+    const change = (e) => {
+      setDir(e.target.value);
+      onDir(e.target.value);
+    };
+    const note = resumable
+      ? 'An unfinished download is in this folder: Daisy picks up where it stopped.'
+      : "Daisy downloads the game from Ubisoft's servers. If you stop the download, INSTALL resumes it from this folder.";
+    return React.createElement(
+      'div',
+      { className: 'daisy-install-dialog' },
+      React.createElement('div', { style: { marginBottom: 14 } }, `Install ${g.name} with Daisy.`),
+      React.createElement(API.TextField, { label: 'Install folder', value: dir, onChange: change, focusOnMount: true }),
+      error && React.createElement('div', { style: { color: '#e5534b', marginTop: 8 } }, error),
+      React.createElement('div', { style: { marginTop: 10, fontSize: 12, color: '#8b929a' } }, note),
+    );
+  }
+
+  async function install(appid, again = {}) {
+    const g = games.get(appid);
+    if (!g || g.installed || activeJob(g)) return;
+    let d = {};
+    try {
+      d = await backend('GetInstallDefaults', { product_id: g.product_id, name: g.name });
+    } catch {}
+    let dir = again.dir || d.dir || '';
+    confirmDialog({
+      title: `Install ${g.name}`,
+      description: React.createElement(InstallBody, { g, initial: dir, resumable: !!d.resumable && !again.dir, error: again.error, onDir: (v) => (dir = v) }),
+      okText: 'Install',
+      width: 640,
+      height: again.error ? 380 : 350,
+      onOK: () => startInstall(appid, dir),
+    });
+  }
+
+  async function startInstall(appid, dir) {
     const g = games.get(appid);
     if (!g) return;
-    const r = await backend('Uninstall', { product_id: g.product_id });
-    if (!r.ok) notice(`Uninstall ${g.name}`, r.error || 'Uninstalling is not available yet.');
+    let r;
+    try {
+      // The executable comes from the backend's own copy of the library, not from here.
+      r = await backend('StartInstall', { product_id: g.product_id, install_dir: dir });
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) {
+      install(appid, { dir, error: r.error || 'daisy-daemon did not start.' }); // the dialog again, with the reason
+      return;
+    }
+    log('install', g.product_id, 'into', r.install_dir || dir, 'pid', r.pid);
+    update(appid, { job: { kind: 'install', state: 'running', started: r.started, phase: 'ownership', percent: 0, install_dir: r.install_dir || dir } });
+    startJobPolling();
+  }
+
+  function uninstall(appid) {
+    const g = games.get(appid);
+    if (!g || activeJob(g)) return;
+    const where = g.install_dir || 'its install folder';
+    confirmDialog({
+      title: `Uninstall ${g.name}`,
+      description: `Uninstall ${g.name}? This will remove the game files from ${where}. Your saves will be kept.`,
+      okText: 'Uninstall',
+      destructive: true,
+      width: 600,
+      height: 260,
+      onOK: async () => {
+        let r;
+        try {
+          r = await backend('StartUninstall', { product_id: g.product_id });
+        } catch (e) {
+          r = { ok: false, error: String(e) };
+        }
+        if (!r.ok) {
+          notice(`Couldn't uninstall ${g.name}`, r.error || 'daisy-daemon did not start.');
+          return;
+        }
+        log('uninstall', g.product_id, 'pid', r.pid);
+        update(appid, { job: { kind: 'uninstall', state: 'running', started: r.started, phase: 'uninstalling', percent: 0 } });
+        startJobPolling();
+      },
+    });
+  }
+
+  /** Steam's PAUSE on a Daisy download: offer to stop it (the downloaded data stays; INSTALL resumes). */
+  function cancelDownload(appid) {
+    const g = games.get(appid);
+    const j = activeJob(g);
+    if (!j || j.kind !== 'install') return;
+    confirmDialog({
+      title: `Stop downloading ${g.name}?`,
+      description: `What is already downloaded stays in ${j.install_dir || 'the install folder'}. Click INSTALL to resume.`,
+      okText: 'Stop download',
+      cancelText: 'Keep downloading',
+      width: 560,
+      height: 250,
+      onOK: async () => {
+        const r = await backend('CancelJob', { product_id: g.product_id });
+        log('cancel', g.product_id, r);
+        await pollJobs();
+      },
+    });
+  }
+
+  /** A job update from GetJobStatus: progress while it runs; once it is over, flip the game's state (once). */
+  function applyJob(appid, job) {
+    const g = games.get(appid);
+    if (!g || !job) return;
+    const prev = g.job;
+    if (job.state === 'running') {
+      if (!prev || prev.percent !== job.percent || prev.phase !== job.phase || prev.downloaded !== job.downloaded || prev.state !== 'running') {
+        update(appid, { job });
+      }
+      return;
+    }
+    const key = `${job.product_id}:${job.started}`;
+    if (handledJobs.has(key)) return;
+    handledJobs.add(key);
+    // Only a job this session saw running is acted on (a restarted Steam gets the outcome from GetLibrary).
+    if (!prev || prev.state !== 'running' || (prev.started != null && prev.started !== job.started)) return;
+    const err = sentence((job.error && job.error.message) || 'daisy-daemon stopped unexpectedly');
+    log(job.kind, g.product_id, job.state, job.error || '');
+    if (job.kind === 'install') {
+      if (job.state === 'finished') {
+        update(appid, { job: null, installed: true, install_dir: job.install_dir || g.install_dir, exe: job.exe || g.exe });
+      } else {
+        update(appid, { job: null });
+        if (job.state === 'failed') notice(`Couldn't install ${g.name}`, `${err} Click INSTALL to try again: the download resumes where it stopped.`);
+      }
+    } else if (job.state === 'finished') {
+      update(appid, { job: null, installed: false, install_dir: '', exe: null, running: false });
+    } else {
+      update(appid, { job: null });
+      // daisy-daemon's locked-files error already says what to do; others get the hint.
+      const hint = /again/i.test(err) ? '' : ' Close the game and anything using its files, then uninstall again.';
+      notice(`Couldn't uninstall ${g.name}`, err + hint);
+    }
+  }
+
+  async function pollJobs() {
+    let r;
+    try {
+      r = await backend('GetJobStatus');
+    } catch {
+      return;
+    }
+    const seen = new Set();
+    for (const job of asList(r.jobs)) {
+      const appid = appIdFor(job.product_id);
+      seen.add(appid);
+      applyJob(appid, job);
+    }
+    // A job the backend no longer reports (state reset, plugin reinstalled): stop showing it.
+    for (const [appid, g] of games) if (activeJob(g) && !seen.has(appid)) update(appid, { job: null });
+    if (![...games.values()].some(activeJob)) stopJobPolling();
+  }
+
+  function startJobPolling() {
+    if (!jobTimer) jobTimer = setInterval(pollJobs, JOB_POLL_MS);
+  }
+  function stopJobPolling() {
+    if (jobTimer) clearInterval(jobTimer);
+    jobTimer = null;
+  }
+
+  /** The Daisy app whose page the main window shows (/library/app/<id>), or null. */
+  function shownDaisyApp() {
+    try {
+      for (const w of SteamUIStore.WindowStore.SteamUIWindows) {
+        const m = /\/library\/app\/(\d+)/.exec(w.m_history?.location?.pathname || '');
+        if (m && games.has(Number(m[1]))) return Number(m[1]);
+      }
+    } catch {}
+    return null;
   }
 
   async function poll() {
@@ -537,6 +782,54 @@ function createDaisy() {
           },
         );
       }
+    }
+
+    // PAUSE on a details page calls Downloads.EnableAllDownloads(false, …): that would pause every Steam download,
+    // and Daisy's isn't one of them. On the page of a game Daisy is downloading, it offers to stop that download.
+    if (SteamClient.Downloads && typeof SteamClient.Downloads.EnableAllDownloads === 'function') {
+      patch(SteamClient.Downloads, 'EnableAllDownloads', (orig) =>
+        function (enable, ...rest) {
+          const appid = enable === false ? shownDaisyApp() : null;
+          if (appid !== null && activeJob(games.get(appid))?.kind === 'install') {
+            cancelDownload(appid);
+            return Promise.resolve();
+          }
+          return orig.call(this, enable, ...rest);
+        },
+      );
+    }
+
+    // The details page's status block (DOWNLOADING + "NN% Complete" + progress bar) reads Steam's own download
+    // overview; for a Daisy job it shows the job's progress instead, and doesn't jump to Steam's Downloads page.
+    const StatusPanel = API.findModuleExport(
+      (e) => typeof e === 'function' && e.prototype && typeof e.prototype.GetProgressBarPct === 'function' && typeof e.prototype.GetDetailsText === 'function',
+    );
+    if (StatusPanel) {
+      const jobOf = (self) => activeJob(games.get(self?.props?.overview?.appid));
+      const proto = StatusPanel.prototype;
+      patch(proto, 'GetDetailsText', (orig) =>
+        function () {
+          const j = jobOf(this);
+          return j ? jobDetailsText(j) : orig.apply(this, arguments);
+        },
+      );
+      patch(proto, 'GetProgressBarPct', (orig) =>
+        function () {
+          const j = jobOf(this);
+          if (!j) return orig.apply(this, arguments);
+          return j.kind === 'install' && j.phase === 'downloading' ? Number(j.percent) || 0 : -1;
+        },
+      );
+      if (typeof proto.GoToDownloads === 'function') {
+        patch(proto, 'GoToDownloads', (orig) =>
+          function () {
+            if (jobOf(this)) return undefined;
+            return orig.apply(this, arguments);
+          },
+        );
+      }
+    } else {
+      console.warn(TAG, "details status panel not found; the page shows DOWNLOADING without Daisy's progress");
     }
 
     // appStore: Steam sends "removed" for app ids it doesn't know; keep ours unless we remove them.
@@ -734,11 +1027,14 @@ function createDaisy() {
       const appid = appIdFor(id);
       seen.add(appid);
       const prev = games.get(appid) || {};
-      upsert({ ...prev, ...raw, product_id: id, name: String(raw.name || `Ubisoft ${id}`), running: !!(prev.running || raw.running), launching: false });
+      // A job keeps showing until pollJobs sees how it ended (GetLibrary only reports running jobs).
+      const job = raw.job || (activeJob(prev) ? prev.job : null);
+      upsert({ ...prev, ...raw, job, product_id: id, name: String(raw.name || `Ubisoft ${id}`), running: !!(prev.running || raw.running), launching: false });
     }
     for (const appid of [...games.keys()]) if (!seen.has(appid)) removeApp(appid);
     deduped.splice(0, deduped.length, ...skipped);
     if ([...games.values()].some((g) => g.running)) startPolling();
+    if ([...games.values()].some(activeJob)) startJobPolling();
     log('library:', [...games.values()].map((g) => `${g.name} (${g.product_id}${g.installed ? '' : ', not installed'})`).join(', ') || '(empty)');
     if (skipped.length) log('already in Steam, not added:', skipped.join(', '));
   }
@@ -757,13 +1053,14 @@ function createDaisy() {
   function dispose() {
     clearTimeout(recheckTimer);
     stopPolling();
+    stopJobPolling();
     for (const appid of [...games.keys()]) removeApp(appid);
     while (undo.length) undo.pop()();
   }
 
   // `keptAway`: SteamClient calls for synthetic ids that were answered here instead of by the native client.
   // `deduped`: library games left out because Steam already has them (see applyLibrary).
-  return { start, dispose, refresh, games, appIdFor, productIdFor, poll, keptAway: unknownCalls, deduped, ownedInSteam };
+  return { start, dispose, refresh, games, appIdFor, productIdFor, poll, pollJobs, install, uninstall, keptAway: unknownCalls, deduped, ownedInSteam };
 }
 
 exports.default = async function () {

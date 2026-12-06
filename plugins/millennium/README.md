@@ -10,7 +10,9 @@ owns from Ubisoft's demux `ownership_service`, keeps the playable base games (no
 merges them with the installed ones. **A game you already own on Steam is not added**, so it isn't listed twice: on
 the test account, Rainbow Six Siege (Steam `359550`) and a Steam-bought Watch_Dogs 2 (`447040`) stay as their real
 Steam entries, and only UNO (`3352`, not on this Steam account) becomes a Daisy entry. Owned games that aren't
-installed get INSTALL, which shows a "not implemented yet" dialog.
+installed get INSTALL: Steam's dialog asks for an install folder, `daisy-daemon install` downloads the game in the
+background, and the library shows Steam's own DOWNLOADING state with progress until the button turns into PLAY.
+Manage → Uninstall runs `daisy-daemon uninstall`.
 
 ## Install and test
 
@@ -35,27 +37,39 @@ What to check:
    returns to PLAY and shows **Last played / Play time**.
 3. On UNO's page, click **Store Page**, **Community Hub**, **Discussions**, **Guides** and **Support**. Each opens
    the real UNO page on Steam (app `470220`), not a dead synthetic id. The Activity section shows UNO's real news.
-4. An owned game that isn't installed shows a blue **INSTALL**; clicking it opens a Steam dialog: "Installing … is
-   not implemented yet."
-5. Logs: Millennium's plugin log for `daisy` (backend; accounts that couldn't be read are logged there), and the
+4. An owned game that isn't installed shows a blue **INSTALL**. Clicking it opens Steam's dialog "Install <game>"
+   with an **Install folder** field (default `%LOCALAPPDATA%\daisy\games\<game>`; the parent folder you pick
+   becomes the next default). **Install** starts `daisy-daemon install <id> --dir <folder> --json` in the
+   background: the page shows **PAUSE** and **DOWNLOADING / 42% Complete** with Steam's
+   progress bar, and the list shows *<game> – 42%*. **PAUSE** asks "Stop downloading <game>?": stopping keeps the
+   downloaded data, and INSTALL again resumes in the same folder. When the install finishes, the button turns into a
+   green **PLAY**.
+5. **Manage → Uninstall** asks "Uninstall <game>? This will remove the game files from <folder>. Your saves will be
+   kept." and runs `daisy-daemon uninstall <id> --json` (UNINSTALLING while it runs, then INSTALL again). If files
+   are in use, Steam's alert shows daisy-daemon's message and nothing changes: close the game and uninstall again.
+6. Logs: Millennium's plugin log for `daisy` (backend; accounts that couldn't be read are logged there), and the
    SharedJSContext console (`[daisy]` lines) at `http://127.0.0.1:8080` when CEF debugging is enabled.
    `window.__DAISY` holds the live instance (`games`, `deduped`, `refresh()`, `keptAway`).
 
 Tests: `python -m pip install lupa` then `python plugins/millennium/tests/test_backend.py` (the backend runs under
-LuaJIT with Millennium's modules mocked). Set `DAISY_DAEMON=<path to daisy-daemon.exe>` to also run it against the
-real daemon: `library --json` and `accounts --json` (this signs the stored accounts in), and a detached
-`run 999999`, which exits immediately without starting anything. The daemon side: `cargo test -p daisy-daemon`
-(`tests/library.rs`).
+LuaJIT with Millennium's modules mocked). The job tests run real background jobs against a stand-in daemon (a `.cmd`
+running a small Python script that prints scripted NDJSON), so the spawn, `tasklist`, `taskkill` and file tailing are
+the real ones: start → poll → cancel → resume → finish → PLAY with `--exe` (and a caller-supplied `start_exe` ignored), a PID reused by another `cmd` treated as dead and not killed, uninstall failing on a locked file then
+succeeding, a daemon that dies without a result, the remembered folder, and folder validation. Helper tests run PowerShell to show that curly-quote injection (`Tom Clancy’; Write-Output INJECTED; ’x`) works against naive quoting and not against `ps_quote`, and check the bounded read of a multi-MB job file. Set
+`DAISY_DAEMON=<path to daisy-daemon.exe>` to also run it against the real daemon: `library --json` and
+`accounts --json` (this signs the stored accounts in), a detached `run 999999`, and `install` / `uninstall` jobs for
+product 999999, which fail with `NotOwned` / `NotInstalled` without downloading or deleting anything. The daemon side:
+`cargo test -p daisy-daemon` (`tests/library.rs`).
 
 ## Layout
 
 | Path | What it is |
 |---|---|
 | `plugin.json` | Millennium manifest (`backendType: "lua"`; Millennium 3.x dropped Python backends) |
-| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `Install`, `Uninstall`, `Log`; lifecycle `on_load` → `millennium.ready()` |
-| `backend/daisy_cli.lua` | Pure helpers: pick the JSON out of `--json` output, map `library` games for the frontend (art, catalog overrides), build the detached-spawn / tasklist / taskkill commands |
+| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `Log`; lifecycle `on_load` → `millennium.ready()` |
+| `backend/daisy_cli.lua` | Pure helpers: pick the JSON out of `--json` output, map `library` games for the frontend (art, catalog overrides), build the detached-spawn / background-job / tasklist / taskkill commands, summarise a job's NDJSON, validate install folders |
 | `backend/catalog.json` | Optional per-game overrides (`name`, `steam_app_id`, `developer`, `art`, `hidden`); empty by default, adds no games |
-| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID), `library.json` (last good library, used offline) |
+| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID, jobs, installs into folders of your choosing, the remembered install folder), `library.json` (last good library, used offline), `job-<id>.jsonl` / `.err` (the running or last job's events and stderr) |
 | `frontend/index.js` | Frontend module body (all library integration) |
 | `build.mjs` | Wraps the frontend into `.millennium/Dist/index.js` in the installed Millennium's loader format (no npm deps) |
 | `.millennium/Dist/index.js` | Built bundle, committed so the folder is drop-in |
@@ -80,6 +94,26 @@ for a 5 s child. `Launch` uses PowerShell `Start-Process … -PassThru`, which g
 inherit handles. It returns the PID in about 0.3 s. The VM is a GUI-subsystem process, so `io.popen` would also flash
 console windows.
 
+**Install / uninstall jobs.** `StartInstall` / `StartUninstall` start `daisy-daemon install|uninstall <id> … --json`
+the same way, as `cmd.exe /d /s /v:off /c ""daisy-daemon.exe" … > "data\job-<id>.jsonl" 2> "data\job-<id>.err""`
+through `Start-Process` (hidden; `/v:off` so a `!` in a path is just a `!`). The PowerShell script is passed as
+`-EncodedCommand` (UTF-16LE, base64), and every PowerShell string literal doubles all of PowerShell's single quotes
+(`'` and the curly `‘ ’ ‚ ‛`, U+2018..U+201B, which PowerShell also accepts as quotes). Install folders with `"`, `%`
+or a curly quote are refused (cmd would expand `%…%` even in quotes). The call returns, in about 0.3 s, the `cmd.exe`
+PID and its start time (`StartTime.ToFileTimeUtc()`, kept as a string), both saved in `state.json`.
+`GetJobStatus` reads at most the first 4 KiB (for `InstallStarted`) and the last 64 KiB of the NDJSON file, so a
+long download's file isn't re-read whole every second, classifies lines by their leading `"type"` and decodes only the
+newest `Phase` / `Progress` / `InstallFinished` / `UninstallFinished` (plus `Warning` / `FileFailed` within that
+window), skipping a torn line. The process counts as the job only while that PID is a `cmd` with exactly the saved
+start time (a PowerShell `Get-Process` check, about 0.25 s, only while a job runs), so a PID that Windows has given to
+another process is treated as dead and never killed. A finished event is the result; a dead process without one is a
+failure with the stderr tail; a cancelled one is `cancelled`. `CancelJob` checks the process again, then runs
+`taskkill /T /F` on that PID: daisy-daemon's `.part` files stay, and the next `StartInstall` into the same folder
+(`GetInstallDefaults` offers it again) resumes from them. daisy-daemon can't register an install in HKLM without
+elevation (a `Warning`), so the plugin keeps its own record (`installed`, `install_dir`, `exe` = folder + `start_exe`
+from the backend's cached library, never from the frontend) and merges it into `GetLibrary`; `Launch` passes `--exe`
+for such installs, and `StartUninstall` passes `--dir`.
+
 **Where the games come from.** `GetLibrary` runs `daisy-daemon library --json` and `accounts --json` (one line of
 JSON each, non-ASCII escaped). `library` signs each stored account in from its remember-me ticket, opens demux
 `ownership_service` and reads the `InitializeRsp` owned-games list (413 entries on the test account), then keeps a
@@ -89,7 +123,8 @@ soundtrack. On the test account that leaves Siege (635), UNO (3352) and a Steam 
 Steam copy (`third_party_platform: Steam`, e.g. Siege's 1843) is folded into its owned Ubisoft edition through
 `override_uplayid`, which is also where Siege's `steam_app_id` comes from. Other Steam ids come from a small table in
 daisy-daemon (`library::STEAM_APP_IDS`) or `catalog.json`. Each game carries `product_id`, `name`, `owned`,
-`installed`, `install_dir`, `exe`, `app_id`, `steam_app_id`, `platform`, `accounts` (owning profile ids),
+`installed`, `install_dir`, `exe`, `start_exe` (the executable relative to the install folder), `app_id`,
+`steam_app_id`, `platform`, `accounts` (owning profile ids),
 `publisher`, `brand` and the Ubisoft CDN images (`icon_image`, `thumb_image`, `logo_image`, `background_image`). An
 account that can't be signed in is reported in `errors` (and Millennium's log) while the others still count. The
 last good answer is cached in `backend/data/library.json` for when daisy-daemon can't reach Ubisoft. `library` takes
@@ -105,7 +140,8 @@ creates instances of Steam's own overview class (taken from an existing entry) u
 `0x7A000000 + product id` (UNO → `2046823704`). That range is far above real app ids and below the 2^31 range that
 non-Steam shortcuts use. `allApps` → All games / Installed / type collections / search pick them up with no further
 work. State comes from `per_client_data[].display_status` (`11` ReadyToLaunch, `9` ReadyToInstall, `4` Running,
-`1` Launching). Overviews aren't observable, so each change replaces the map entry, the same way Steam's own
+`1` Launching, `7` Downloading, `3` Installing, `2` Uninstalling; checked one by one on the details page) and
+`status_percentage` (the list's "<game> – 42%"). Overviews aren't observable, so each change replaces the map entry, the same way Steam's own
 `UpdateAppOverview` does.
 
 **Details page.** `/library/app/<id>` gets its data from `SteamClient.Apps.RegisterForAppDetails(appid, cb)`. The
@@ -163,16 +199,28 @@ Workarounds and limitations:
   above. The links still exist in the nav; hiding the ones that don't apply needs a React patch.
 - **Collections:** adding a synthetic game to a user collection writes its fake app id into Steam's cloud-synced
   collections. That's harmless but visible on other machines, where it won't resolve. Not handled yet.
-- **Context menu (Manage → Uninstall, Properties).** Uninstall is routed (`OpenUninstallWizard` → backend stub,
-  checked by calling it directly). The right-click/gear menu could not be driven from CDP, so its other items
+- **Context menu (Manage → Uninstall, Properties).** Uninstall is routed (`OpenUninstallWizard` → the uninstall
+  dialog, checked by calling it directly). The right-click/gear menu could not be driven from CDP, so its other items
   haven't been checked for synthetic apps. Properties will show mostly empty native panels.
 - **Launching state:** Steam's "Launching…" progress comes from native game actions. Here the button goes straight
   to STOP once `daisy-daemon` has started (about 0.3 s).
 - **STOP** kills the `run` process tree (`taskkill /T /F`). A game that the Ubisoft game starter reparents may
   survive.
-- **Install / Uninstall** are stubs: daisy-daemon has no download or uninstall yet. A Steam copy whose Ubisoft
-  edition isn't owned (`platform: "steam"`) and that this Steam account doesn't own either can't be started through
-  Daisy; it shows INSTALL like any uninstalled game.
+- **Download progress** lives on the game's page and in the list only. On the page, Steam's status block normally
+  reads the native download overview; its class (exported, found by `GetProgressBarPct` + `GetDetailsText`) is
+  patched so that, for a Daisy job only, it shows the job's percentage in Steam's own words (`#Downloads_State_PercentComplete`
+  → "42% Complete"; "Starting Download" / "Validating" / "Finalizing" / "Installing" around it; no line while
+  UNINSTALLING, as for a native uninstall). **PAUSE** calls
+  `SteamClient.Downloads.EnableAllDownloads(false)`, which would pause every Steam download. On the page of a game
+  Daisy is downloading, the plugin answers it with the stop dialog and the call never reaches the client. Elsewhere,
+  it passes through. Steam's bottom **Downloads bar and Downloads page are left alone**: they show the native
+  client's queue (`downloadsStore` overview and items, pushed by the client). A fake entry there would fight those
+  updates, and the queue's actions would target an app the client doesn't know.
+- **Install** needs a game the account owns (daisy-daemon checks with Ubisoft). A Steam copy whose Ubisoft edition
+  isn't owned (`platform: "steam"`) and that this Steam account doesn't own either can't be installed through Daisy.
+- **Uninstall** of a game installed by the Ubisoft launcher lets daisy-daemon find it in the registry; it removes
+  the files the install's manifest lists and keeps everything else (saves, configs). The registry entries stay when
+  Steam isn't elevated; the plugin then shows the game as not installed once its executable is gone.
 - **Library filter:** the owned-games fields `library` relies on (`OwnedGame.7`/`8`/`13`/`20`) were identified by
   correlating the capture and one live list with the configurations, not from a schema. A game that appears with
   `start_game` but a different product type or without field 20 would be missing; `daisy-daemon library` (text) and

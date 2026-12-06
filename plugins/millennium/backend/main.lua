@@ -1,8 +1,9 @@
 -- Daisy Millennium plugin: Lua backend.
 --
--- Talks to daisy-daemon through its command line (`library --json`, `accounts --json`, `run`) and keeps a little
--- state of its own (last played, playtime, the PID of a running `run`) in backend/data/state.json, plus the last
--- library in backend/data/library.json.
+-- Talks to daisy-daemon through its command line (`library --json`, `accounts --json`, `run`, and `install` /
+-- `uninstall --json` as background jobs) and keeps a little state of its own (last played, playtime, the PID of a
+-- running `run` or job, installs into folders of the user's choosing, the remembered install folder) in
+-- backend/data/state.json, plus the last library in backend/data/library.json.
 --
 -- Every exported function returns a JSON string: Millennium's IPC only carries booleans, strings and numbers.
 -- Frontend calls arrive as one table of named arguments (`Millennium.callServerMethod("daisy", "Launch", {product_id=3352})`).
@@ -163,6 +164,8 @@ end
 
 local library_cache = function() return backend_path("data", "library.json") end
 
+local job_status -- (defined with the install/uninstall jobs below)
+
 --- The Ubisoft library: `daisy-daemon library --json` (what the stored accounts own + what is installed). It signs
 --- every account in and asks demux, so it takes a second or two per account; the last good answer is cached in
 --- backend/data/library.json and used when the daemon can't answer (offline, say). Without `library` (an older
@@ -204,6 +207,16 @@ function GetLibrary()
     local games = cli.library_games(library, catalog)
     for _, g in ipairs(games) do
         local ps = product_state(g.product_id)
+        local status = job_status(g.product_id, ps)
+        if ps.installed and type(ps.install_dir) == "string" and not g.installed then
+            -- Installed by this plugin into a folder the registry doesn't know about.
+            g.installed, g.install_dir = true, ps.install_dir
+            g.exe = ps.exe or ((type(g.start_exe) == "string" and g.start_exe ~= "") and fs.join(ps.install_dir, g.start_exe) or nil)
+        elseif ps.uninstalled and g.installed and not (type(g.exe) == "string" and fs.exists(g.exe)) then
+            -- Uninstalled here; the registry entry daisy-daemon couldn't remove (unelevated) still names it.
+            g.installed, g.install_dir, g.exe = false, nil, nil
+        end
+        if status and status.state == "running" then g.job = status end
         g.running = refresh_running(g.product_id, ps)
         g.last_played = ps.last_played or 0
         g.playtime_minutes = ps.playtime_minutes or 0
@@ -219,7 +232,12 @@ function Launch(args)
     if not exe then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
     local ps = product_state(id)
     if refresh_running(id, ps) then return ok({ pid = ps.pid, already_running = true }) end
-    local out = capture(cli.detached_spawn_command(exe, { "run", tostring(id) }, cli.dirname(exe)))
+    local run_args = { "run", tostring(id) }
+    if ps.installed and type(ps.exe) == "string" and ps.exe ~= "" then
+        -- An install of our own: daisy-daemon's registry lookup won't find it, so name the executable.
+        run_args[#run_args + 1] = "--exe"; run_args[#run_args + 1] = ps.exe
+    end
+    local out = capture(cli.detached_spawn_command(exe, run_args, cli.dirname(exe)))
     local pid = cli.parse_pid(out)
     if not pid then
         warn("Launch " .. id .. ": no PID from Start-Process: " .. out)
@@ -257,17 +275,241 @@ function Stop(args)
     return ok({ stopped = true })
 end
 
---- Install is not implemented by daisy-daemon yet: the frontend shows a native-styled notice.
-function Install(args)
-    local id = product_arg(args)
-    log("Install requested for product " .. tostring(id) .. " (not implemented yet)")
-    return encode({ ok = false, not_implemented = true, error = "Installing Ubisoft games through Daisy is not implemented yet." })
+-- ── Install / uninstall jobs ─────────────────────────────────────────────────────────────────────────────────────
+--
+-- `daisy-daemon install|uninstall <id> --json` runs in the background (cmd.exe started through Start-Process, so
+-- nothing blocks this Lua thread), its NDJSON events going to backend/data/job-<id>.jsonl and stderr to job-<id>.err.
+-- state.products[id].job = { kind, pid (the cmd.exe), start (its StartTime.ToFileTimeUtc(), a string), dir,
+-- start_exe, started, cancelled, result, finished_at }. The process counts as the job only while that PID is a `cmd`
+-- that started at exactly `start`: a PID Windows has since given to another process is dead to us and never killed.
+-- An install into a folder the registry doesn't know (daisy-daemon can't write HKLM unelevated) is tracked here:
+-- products[id].installed / install_dir / exe; `pending_dir` remembers an unfinished install's folder so the next
+-- INSTALL resumes it (daisy-daemon picks its `.part` files up again).
+
+local JOB_PROCESS = "cmd"
+local JOB_HEAD_BYTES, JOB_TAIL_BYTES = 4096, 65536
+local KEEP_FINISHED_SECONDS = 600
+
+local function job_files(id)
+    return backend_path("data", "job-" .. tostring(id) .. ".jsonl"), backend_path("data", "job-" .. tostring(id) .. ".err")
 end
 
-function Uninstall(args)
+local function default_install_root()
+    local s = load_state()
+    if type(s.install_root) == "string" and s.install_root ~= "" then return s.install_root end
+    local lad = utils.getenv("LOCALAPPDATA") or ""
+    return fs.join(lad, "daisy", "games")
+end
+
+--- Whether the job's process is still the one we started: same PID, a `cmd`, and the recorded start time.
+local function job_alive(job)
+    if not job.pid or type(job.start) ~= "string" or job.start == "" then return false end
+    return cli.process_is(capture(cli.process_check_command(job.pid)), JOB_PROCESS, job.start)
+end
+
+--- The start and the newest part of the job's NDJSON (at most JOB_HEAD_BYTES + JOB_TAIL_BYTES are read).
+local function read_job_events(path)
+    if not fs.exists(path) then return "" end
+    local okr, text = pcall(cli.read_job_window, path, JOB_HEAD_BYTES, JOB_TAIL_BYTES)
+    if okr and type(text) == "string" then return text end
+    local okf, whole = pcall(utils.read_file, path) -- no io library: read it all
+    return (okf and type(whole) == "string") and whole or ""
+end
+
+--- The library's `start_exe` for a product, from the last library daisy-daemon gave (backend/data/library.json):
+--- relative to the install folder, never absolute or with `..`. nil when unknown.
+local function library_start_exe(id)
+    local cached = read_json(library_cache())
+    for _, g in ipairs((cached and cached.games) or {}) do
+        if tonumber(g.product_id) == id then
+            local r = g.start_exe
+            if type(r) ~= "string" or r == "" or r:find("..", 1, true) or r:match("^%a:") or r:match("^[\\/]") then return nil end
+            return r
+        end
+    end
+    return nil
+end
+
+local function read_text(path)
+    if not fs.exists(path) then return "" end
+    local okr, text = pcall(utils.read_file, path)
+    return (okr and type(text) == "string") and text or ""
+end
+
+--- A finished (or failed, or cancelled) job: book its outcome in the product's state, once.
+local function finalize_job(id, ps, status)
+    local job = ps.job
+    local f = status.finished
+    if status.state == "finished" and job.kind == "install" then
+        ps.installed = true
+        ps.install_dir = (f and f.install_dir) or job.dir
+        ps.exe = (job.start_exe and job.start_exe ~= "") and fs.join(ps.install_dir, job.start_exe) or nil
+        ps.uninstalled, ps.pending_dir = nil, nil
+        status.install_dir, status.exe = ps.install_dir, ps.exe
+    elseif status.state == "finished" and job.kind == "uninstall" then
+        ps.installed, ps.install_dir, ps.exe, ps.pending_dir = nil, nil, nil, nil
+        ps.uninstalled = true
+    end
+    status.running = false
+    job.result, job.pid, job.finished_at = status, nil, os.time()
+    save_state()
+    log(("product %s: %s %s%s"):format(tostring(id), job.kind, status.state,
+        status.error and (": " .. tostring(status.error.message)) or ""))
+end
+
+--- The job's status for the frontend, or nil when there is none worth showing.
+job_status = function(id, ps)
+    local job = ps.job
+    if type(job) ~= "table" then return nil end
+    if job.result then
+        if os.time() - (job.finished_at or 0) > KEEP_FINISHED_SECONDS then return nil end
+        return job.result
+    end
+    local alive = job_alive(job)
+    local out, errf = job_files(id)
+    local s = cli.job_summary(read_job_events(out), json.decode)
+    local p, st = s.progress or {}, s.started or {}
+    local status = {
+        product_id = tonumber(id), kind = job.kind, started = job.started, pid = job.pid, running = alive,
+        phase = s.phase, percent = s.percent,
+        downloaded = p.downloaded or 0, download_total = p.download_total or st.download_total or 0,
+        written = p.written or 0, bytes_total = p.bytes_total or st.bytes_total or 0,
+        files_done = p.files_done or 0, files_total = p.files_total or st.files_total or 0, bps = p.bps or 0,
+        install_dir = st.install_dir or job.dir, update = st.update or false,
+        warnings = s.warnings, warning_count = s.warning_count, failures = s.failures, failed_files = s.failed_files,
+    }
+    local f = s.finished
+    if f then
+        status.state = f.ok and "finished" or "failed"
+        status.error = (not f.ok) and (type(f.error) == "table" and f.error or { kind = "Unknown", message = tostring(f.error) }) or nil
+        status.up_to_date, status.removed_files, status.kept_files = f.up_to_date, f.removed_files, f.kept_files
+        if f.install_dir then status.install_dir = f.install_dir end
+    elseif alive then
+        status.state = "running"
+    elseif job.cancelled then
+        status.state = "cancelled"
+    else
+        local tail = read_text(errf):gsub("%s+$", ""):sub(-300)
+        status.state = "failed"
+        status.error = { kind = "Exited", message = "daisy-daemon stopped before finishing" .. (tail ~= "" and (": " .. tail) or ".") }
+    end
+    if status.state ~= "running" then finalize_job(id, ps, status) end
+    return status
+end
+
+local function job_running(id, ps)
+    local s = job_status(id, ps)
+    return s ~= nil and s.state == "running", s
+end
+
+local function start_job(id, ps, kind, args, extra)
+    local exe = daemon_path()
+    if not exe then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
+    if not cli.cmd_arg_ok(exe) then return err("daisy-daemon's path contains a character cmd.exe can't take: " .. exe) end
+    local out, errf = job_files(id)
+    -- Empty a previous job's events now, so nothing stale is read before cmd.exe truncates the file itself.
+    local data_dir = cli.dirname(out)
+    if not fs.exists(data_dir) then fs.create_directories(data_dir) end
+    utils.write_file(out, "")
+    local okc, cmd = pcall(cli.job_spawn_command, exe, args, out, errf)
+    if not okc then return err(cmd) end
+    local text = capture(cmd)
+    local pid, start = cli.parse_pid_start(text)
+    if not pid then
+        warn(("%s %d: no PID from Start-Process: %s"):format(kind, id, text))
+        return err("could not start daisy-daemon " .. kind .. ": " .. text)
+    end
+    ps.job = { kind = kind, pid = pid, start = start, started = os.time() }
+    for k, v in pairs(extra or {}) do ps.job[k] = v end
+    save_state()
+    log(("%s %d: daisy-daemon started in the background, pid %d"):format(kind, id, pid))
+    return ok({ pid = pid, kind = kind, started = ps.job.started, install_dir = ps.job.dir })
+end
+
+--- What the install dialog starts from: { dir (this game's folder: an unfinished install's, else <root>\<name>),
+--- root (the remembered parent folder), resumable }.
+function GetInstallDefaults(args)
     local id = product_arg(args)
-    log("Uninstall requested for product " .. tostring(id) .. " (not implemented yet)")
-    return encode({ ok = false, not_implemented = true, error = "Uninstalling Ubisoft games through Daisy is not implemented yet." })
+    if not id then return err("GetInstallDefaults: missing product_id") end
+    local name = type(args) == "table" and args.name or nil
+    local ps = product_state(id)
+    local root = default_install_root()
+    local resumable = type(ps.pending_dir) == "string" and ps.pending_dir ~= ""
+    local dir = resumable and ps.pending_dir or fs.join(root, cli.safe_game_name(name, "Ubisoft " .. id))
+    return ok({ dir = dir, root = root, resumable = resumable })
+end
+
+--- Start `daisy-daemon install <product_id> --dir <install_dir> --json` in the background. The game's executable once
+--- installed comes from the library daisy-daemon gave (`start_exe`), never from the caller. The folder's parent
+--- becomes the default root.
+function StartInstall(args)
+    local id = product_arg(args)
+    if not id then return err("StartInstall: missing product_id") end
+    local dir, why = cli.install_dir(type(args) == "table" and args.install_dir or nil)
+    if not dir then return err(why) end
+    local start_exe = library_start_exe(id)
+    local ps = product_state(id)
+    local running, current = job_running(id, ps)
+    if running then
+        if current.kind == "install" then return ok({ pid = current.pid, kind = "install", already_running = true, install_dir = current.install_dir }) end
+        return err("Daisy is still uninstalling this game.")
+    end
+    if refresh_running(id, ps) then return err("The game is running. Close it before installing.") end
+    local s = load_state()
+    s.install_root = cli.dirname(dir) ~= "" and cli.dirname(dir) or s.install_root
+    ps.pending_dir = dir
+    return start_job(id, ps, "install", { "install", tostring(id), "--dir", dir, "--json" }, { dir = dir, start_exe = start_exe })
+end
+
+--- Start `daisy-daemon uninstall <product_id> --json` in the background, with `--dir` for a folder this plugin
+--- installed into (otherwise daisy-daemon finds the install itself).
+function StartUninstall(args)
+    local id = product_arg(args)
+    if not id then return err("StartUninstall: missing product_id") end
+    local ps = product_state(id)
+    local running, current = job_running(id, ps)
+    if running then
+        if current.kind == "uninstall" then return ok({ pid = current.pid, kind = "uninstall", already_running = true }) end
+        return err("Daisy is still installing this game. Cancel the download first.")
+    end
+    if refresh_running(id, ps) then return err("The game is running. Close it, then uninstall again.") end
+    local cmd = { "uninstall", tostring(id) }
+    if ps.installed and type(ps.install_dir) == "string" and cli.install_dir(ps.install_dir) then
+        cmd[#cmd + 1] = "--dir"; cmd[#cmd + 1] = ps.install_dir
+    end
+    cmd[#cmd + 1] = "--json"
+    return start_job(id, ps, "uninstall", cmd, { dir = ps.install_dir })
+end
+
+--- Stop a running install/uninstall: kills the job's process tree. An install's `.part` files stay where they are, so
+--- the next StartInstall into the same folder resumes.
+function CancelJob(args)
+    local id = product_arg(args)
+    if not id then return err("CancelJob: missing product_id") end
+    local ps = product_state(id)
+    local running, current = job_running(id, ps)
+    if not running then return ok({ cancelled = false, job = current }) end
+    -- Check again right before killing: only ever the process we started (PID + start time), never a PID's new owner.
+    if not job_alive(ps.job) then return ok({ cancelled = false, job = job_status(id, ps) }) end
+    capture(cli.taskkill_command(ps.job.pid))
+    ps.job.cancelled = true
+    save_state()
+    local after = job_status(id, ps)
+    return ok({ cancelled = after == nil or after.state ~= "running", resumable = current.kind == "install", job = after })
+end
+
+--- The job of `product_id` ({ job = status|nil }), or every running or recently finished job ({ jobs = [...] }).
+--- A status: { product_id, kind, state = running|finished|failed|cancelled, phase, percent, downloaded,
+--- download_total, written, bytes_total, files_done, files_total, bps, install_dir, exe, warnings, failures, error }.
+function GetJobStatus(args)
+    local id = product_arg(args)
+    if id then return ok({ job = job_status(id, product_state(id)) }) end
+    local jobs = {}
+    for key, ps in pairs(load_state().products) do
+        local s = job_status(key, ps)
+        if s then jobs[#jobs + 1] = s end
+    end
+    return ok({ jobs = jobs })
 end
 
 --- Frontend log lines end up in Millennium's log for this plugin.
