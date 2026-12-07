@@ -1,8 +1,25 @@
 //! The overlay's state, independent of GPUI and Win32.
 
-use daisy_ipc::{DaemonEvent, FriendInfo, FriendRequestInfo, PresenceStatus, SessionSummary};
+use daisy_ipc::{ActionKind, DaemonEvent, FriendInfo, FriendPicker, FriendRequestInfo, GameInviteInfo, PresenceStatus, SessionSummary};
 
 use crate::control::ControlMsg;
+use crate::state::Panel;
+
+/// The panel the game's "Open Overlay" request (`OverlayShowReq.section`, `uplaydll.OverlaySection`) asks for:
+/// `2` Achievements, `4` Chat, `5` Friends, `6` Party and `10` PendingGameInvites (both shown in Friends), `7` Rewards,
+/// `11` Challenges, `12` GameOptions (Settings). `0` Show, `1` Home, `3` Actions, `8` Shop, `9` ProductActivation:
+/// none (the overlay just opens).
+pub fn panel_for_section(section: u32) -> Option<Panel> {
+    Some(match section {
+        2 => Panel::Achievements,
+        4 => Panel::Chat,
+        5 | 6 | 10 => Panel::Friends,
+        7 => Panel::Rewards,
+        11 => Panel::Challenges,
+        12 => Panel::Settings,
+        _ => return None,
+    })
+}
 
 /// What opened the overlay most recently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +45,20 @@ pub enum Intent {
     /// Show the overlay over the game. `game_pid` is the process that asked, if known (preferred for the HWND lookup).
     Open { source: TriggerSource, game_pid: Option<u32> },
     Close,
+    /// Already open: bring this panel up (the game asked for a section).
+    ShowPanel(Panel),
+    /// The game wants a friend picked (or friends invited): show the picker, opening the overlay if needed.
+    ShowPicker(FriendPicker),
+    /// That picker is done (answered, cancelled, or the game went away).
+    PickerClosed(u32),
+    /// A friend invited us to a game: tell the user.
+    InviteReceived(GameInviteInfo),
+    /// The daemon answered one of our actions.
+    ActionResult { action_id: u64, action: ActionKind, ok: bool, message: String },
+    /// The control pipe dropped: pending actions won't be answered.
+    ConnectionLost,
+    /// The daemon that started us is gone: quit (no orphan overlay).
+    Quit,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,6 +79,14 @@ pub struct OverlayModel {
     pub presence: Option<PresenceStatus>,
     /// Bumped whenever `friends` / `requests` / `presence` change, so the view knows to re-apply them.
     pub friends_rev: u64,
+    /// Open friend pickers (oldest first) and game invites, as the daemon has them.
+    pub pickers: Vec<FriendPicker>,
+    pub invites: Vec<GameInviteInfo>,
+    /// Bumped whenever `invites` changes.
+    pub invites_rev: u64,
+    /// Started by `daisy-daemon` (`--daemon-pid`): quit when its control pipe goes away instead of waiting for
+    /// another daemon.
+    pub quit_with_daemon: bool,
 }
 
 impl OverlayModel {
@@ -59,16 +98,30 @@ impl OverlayModel {
                 Intent::None
             }
             ControlMsg::Disconnected => {
-                self.connected = false;
-                Intent::None
+                let was = std::mem::replace(&mut self.connected, false);
+                // The daemon cancels its pickers when its last UI goes; its invites come back with the next snapshot.
+                self.pickers.clear();
+                self.set_invites(Vec::new());
+                if was && self.quit_with_daemon {
+                    Intent::Quit
+                } else {
+                    Intent::ConnectionLost
+                }
             }
             ControlMsg::Event(ev) => self.apply_event(ev),
         }
     }
 
+    fn set_invites(&mut self, invites: Vec<GameInviteInfo>) {
+        if invites != self.invites {
+            self.invites = invites;
+            self.invites_rev += 1;
+        }
+    }
+
     fn apply_event(&mut self, ev: DaemonEvent) -> Intent {
         match ev {
-            DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open: _, friends, requests, presence } => {
+            DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open: _, friends, requests, presence, pickers, invites } => {
                 // `overlay_open` is the daemon's view; the UI is the authority (the control client re-asserts
                 // `SetOverlayOpen { open: true }` after a reconnect if the overlay is still up).
                 self.session = session;
@@ -76,7 +129,10 @@ impl OverlayModel {
                 self.product_id = Some(product_id);
                 self.set_friends(friends, requests);
                 self.presence = Some(presence);
-                Intent::None
+                self.set_invites(invites);
+                self.pickers = pickers;
+                // A game is waiting on a picker (we connected late, or reconnected): show the newest.
+                self.pickers.last().cloned().map_or(Intent::None, Intent::ShowPicker)
             }
             DaemonEvent::FriendsUpdated { friends, requests } => {
                 self.set_friends(friends, requests);
@@ -84,13 +140,35 @@ impl OverlayModel {
             }
             DaemonEvent::OverlayShowRequested { section, game_pid } => {
                 if self.open {
-                    // Already up: just record who asked; don't re-run the open flow.
+                    // Already up: just record who asked, and bring up what it asked for; don't re-run the open flow.
                     self.last_trigger = Some(TriggerSource::InGame { section });
-                    Intent::None
+                    panel_for_section(section).map_or(Intent::None, Intent::ShowPanel)
                 } else {
                     Intent::Open { source: TriggerSource::InGame { section }, game_pid }
                 }
             }
+            DaemonEvent::FriendPickerRequested { picker } => {
+                self.pickers.retain(|p| p.picker_id != picker.picker_id);
+                self.pickers.push(picker.clone());
+                Intent::ShowPicker(picker)
+            }
+            DaemonEvent::FriendPickerClosed { picker_id } => {
+                self.pickers.retain(|p| p.picker_id != picker_id);
+                Intent::PickerClosed(picker_id)
+            }
+            DaemonEvent::GameInviteReceived { invite } => {
+                let mut invites = self.invites.clone();
+                invites.retain(|i| i.invite_id != invite.invite_id);
+                invites.push(invite.clone());
+                self.set_invites(invites);
+                Intent::InviteReceived(invite)
+            }
+            DaemonEvent::GameInviteClosed { invite_id } => {
+                let invites = self.invites.iter().filter(|i| i.invite_id != invite_id).cloned().collect();
+                self.set_invites(invites);
+                Intent::None
+            }
+            DaemonEvent::ActionResult { action_id, action, ok, message } => Intent::ActionResult { action_id, action, ok, message },
             DaemonEvent::SessionUpdated { session } => {
                 self.session = Some(session);
                 Intent::None
@@ -187,6 +265,8 @@ mod tests {
             friends: vec![],
             requests: vec![],
             presence: PresenceStatus::Away,
+            pickers: vec![],
+            invites: vec![],
         };
         assert_eq!(m.apply_control(ControlMsg::Event(snap)), Intent::None);
         assert_eq!(m.user_label(), "Daisy (daisy_ubi)");
@@ -202,8 +282,78 @@ mod tests {
 
         m.apply_control(ControlMsg::Event(DaemonEvent::GamePidsUpdated { active_game_pids: vec![] }));
         assert_eq!(m.pids_label(), "No game connected");
-        m.apply_control(ControlMsg::Disconnected);
+        assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::ConnectionLost);
         assert!(!m.connected);
+    }
+
+    #[test]
+    fn started_by_the_daemon_quits_when_its_pipe_goes() {
+        let mut m = OverlayModel { quit_with_daemon: true, ..Default::default() };
+        // Not connected yet (the daemon is still starting its pipes): keep waiting.
+        assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::ConnectionLost);
+        m.apply_control(ControlMsg::Connected);
+        assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::Quit);
+    }
+
+    fn picker(id: u32) -> FriendPicker {
+        FriendPicker { picker_id: id, max_picks: 1, ..Default::default() }
+    }
+
+    fn invite(id: u32) -> GameInviteInfo {
+        GameInviteInfo { invite_id: id, from_profile_id: "f".into(), from_name: "Vireo".into(), product_id: 3352, product_name: None }
+    }
+
+    #[test]
+    fn pickers_invites_and_results_become_intents() {
+        let mut m = OverlayModel::default();
+        let ev = |e| ControlMsg::Event(e);
+        assert_eq!(m.apply_control(ev(DaemonEvent::FriendPickerRequested { picker: picker(1) })), Intent::ShowPicker(picker(1)));
+        assert_eq!(m.pickers, [picker(1)]);
+        assert_eq!(m.apply_control(ev(DaemonEvent::FriendPickerClosed { picker_id: 1 })), Intent::PickerClosed(1));
+        assert!(m.pickers.is_empty());
+
+        assert_eq!(m.apply_control(ev(DaemonEvent::GameInviteReceived { invite: invite(4) })), Intent::InviteReceived(invite(4)));
+        assert_eq!((m.invites.as_slice(), m.invites_rev), ([invite(4)].as_slice(), 1));
+        assert_eq!(m.apply_control(ev(DaemonEvent::GameInviteClosed { invite_id: 4 })), Intent::None);
+        assert_eq!((m.invites.len(), m.invites_rev), (0, 2));
+
+        let result = DaemonEvent::ActionResult { action_id: 9, action: ActionKind::AddFriend, ok: false, message: "No".into() };
+        assert_eq!(
+            m.apply_control(ev(result)),
+            Intent::ActionResult { action_id: 9, action: ActionKind::AddFriend, ok: false, message: "No".into() }
+        );
+
+        // A snapshot with a picker waiting (we connected late) shows it; the invites come along.
+        let snap = DaemonEvent::Snapshot {
+            session: None,
+            active_game_pids: vec![],
+            product_id: 3352,
+            overlay_open: false,
+            friends: vec![],
+            requests: vec![],
+            presence: PresenceStatus::Online,
+            pickers: vec![picker(2), picker(3)],
+            invites: vec![invite(5)],
+        };
+        assert_eq!(m.apply_control(ev(snap)), Intent::ShowPicker(picker(3)));
+        assert_eq!(m.invites, [invite(5)]);
+        // Disconnected: the daemon cancels pickers; invites come back with the next snapshot.
+        m.apply_control(ControlMsg::Disconnected);
+        assert!(m.pickers.is_empty() && m.invites.is_empty());
+    }
+
+    #[test]
+    fn game_sections_pick_panels() {
+        assert_eq!(panel_for_section(5), Some(Panel::Friends));
+        assert_eq!(panel_for_section(10), Some(Panel::Friends));
+        assert_eq!(panel_for_section(4), Some(Panel::Chat));
+        assert_eq!(panel_for_section(11), Some(Panel::Challenges));
+        assert_eq!(panel_for_section(12), Some(Panel::Settings));
+        assert_eq!(panel_for_section(1), None);
+        let mut m = OverlayModel::default();
+        m.set_open(true, Some(TriggerSource::Hotkey));
+        let req = DaemonEvent::OverlayShowRequested { section: 5, game_pid: Some(1) };
+        assert_eq!(m.apply_control(ControlMsg::Event(req)), Intent::ShowPanel(Panel::Friends));
     }
 
     #[test]
@@ -216,7 +366,7 @@ mod tests {
         assert_eq!(m.trigger_label(), "In-game button (section 3)");
 
         m.set_open(true, Some(TriggerSource::Hotkey));
-        assert_eq!(m.apply_control(ControlMsg::Event(req)), Intent::None, "already open");
+        assert_eq!(m.apply_control(ControlMsg::Event(req)), Intent::None, "already open (section 3 has no panel)");
         assert_eq!(m.last_trigger, Some(TriggerSource::InGame { section: 3 }));
     }
 

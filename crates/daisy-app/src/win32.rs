@@ -72,6 +72,30 @@ pub fn pick_largest<H: Copy>(candidates: impl IntoIterator<Item = (H, Rect)>) ->
     best
 }
 
+/// Block until process `pid` exits. `Ok(())` once it has (or if there is no such process); `Err` if it can't be
+/// watched (then the caller relies on something else, e.g. the control pipe closing).
+pub fn wait_for_process_exit(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+    // SAFETY: plain handle open / wait / close; the handle is closed exactly once.
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            let e = std::io::Error::last_os_error();
+            // No process with that id: it is already gone.
+            return if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) { Ok(()) } else { Err(e) };
+        }
+        let r = WaitForSingleObject(h, INFINITE);
+        let e = std::io::Error::last_os_error();
+        CloseHandle(h);
+        if r == WAIT_OBJECT_0 {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    }
+}
+
 /// `ProcessIdToSessionId(GetCurrentProcessId())`, or 1 (the usual interactive session) if that fails.
 pub fn current_session_id() -> u32 {
     let mut sid = 0u32;

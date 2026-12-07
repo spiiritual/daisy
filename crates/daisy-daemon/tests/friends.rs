@@ -11,9 +11,10 @@ use daisy_daemon::dmx::{
 };
 use daisy_daemon::framing::{read_frame, write_frame};
 use daisy_daemon::friends::{
-    self, fetch_once, ActivityStatus, DmxFriendsProvider, Friend, FriendsBook, FriendsCommand, FriendsDownstream,
-    FriendsEvent, FriendsProvider, FriendsPush, FriendsReq, FriendsRsp, FriendsUpstream, Game, InitializeRsp,
-    OnlineStatus, PushUpdatedStatus, Relation, Relationship, SetGameReq, Status, SuccessRsp,
+    self, fetch_once, ActionError, ActivityStatus, DmxFriendsProvider, Friend, FriendAction, FriendsBook, FriendsCommand,
+    FriendsDownstream, FriendsEvent, FriendsProvider, FriendsPush, FriendsReq, FriendsRsp, FriendsUpstream, Game,
+    InitializeRsp, JoinGameInvite, OnlineStatus, PushJoinGameInvitation, PushUpdatedStatus, Relation, Relationship,
+    RequestFriendshipsRsp, SetGameReq, Status, SuccessRsp,
 };
 use daisy_daemon::handler::{handle_control, AppState, StubAvatarProvider};
 use daisy_ipc::{DaemonEvent, FriendGame, FriendInfo, FriendRequestInfo, PresenceStatus, UiCommand};
@@ -59,7 +60,10 @@ fn status(id: &str, online: OnlineStatus, activity: ActivityStatus, game: Option
 fn status_push(s: Status) -> FriendsDownstream {
     FriendsDownstream {
         response: None,
-        push: Some(FriendsPush { updated_relationship: None, updated_status: Some(PushUpdatedStatus { status: Some(s), is_initial_status: Some(true) }) }),
+        push: Some(FriendsPush {
+            updated_status: Some(PushUpdatedStatus { status: Some(s), is_initial_status: Some(true) }),
+            ..Default::default()
+        }),
     }
 }
 
@@ -151,7 +155,26 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, seen: Arc<Mutex<Seen>
         } else if req.set_activity_status.is_some() {
             let rsp = FriendsRsp { request_id: req.request_id, set_activity_status: Some(SuccessRsp { success: Some(true) }), ..Default::default() };
             send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+        } else if req.accept_friendship.is_some() {
+            let rsp = FriendsRsp { request_id: req.request_id, accept_friendship: Some(SuccessRsp { success: Some(true) }), ..Default::default() };
+            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+        } else if req.decline_friendship.is_some() {
+            // Refused.
+            let rsp = FriendsRsp { request_id: req.request_id, decline_friendship: Some(SuccessRsp { success: Some(false) }), ..Default::default() };
+            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+        } else if req.request_friendships.is_some() {
+            let rsp = FriendsRsp { request_id: req.request_id, request_friendships: Some(RequestFriendshipsRsp { ok: vec![true] }), ..Default::default() };
+            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+            // And a friend invites us to a game.
+            let invite = JoinGameInvite {
+                account_id_from: Some("f-kes".into()),
+                deprecated_product_name: None,
+                game: Some(Game { uplay_id: Some(3352), game_session: Some(vec![0x08, 0x07]), product_name: Some(b"UNO".to_vec()) }),
+            };
+            let push = FriendsPush { join_game_invitation: Some(PushJoinGameInvitation { invite: Some(invite) }), ..Default::default() };
+            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: None, push: Some(push) }.encode_to_vec()))).await;
         }
+        // Any other request (e.g. JoinGameInvitationReq) goes unanswered: the action times out.
     }
 }
 
@@ -224,6 +247,68 @@ async fn friends_service_initializes_streams_statuses_and_sets_presence() {
     assert_eq!(g.requests[2].set_activity_status.as_ref().unwrap().activity_status, Some(ActivityStatus::Busy as i32));
 }
 
+/// The next event that isn't a relationship list or status.
+async fn next_other(rx: &mut mpsc::UnboundedReceiver<FriendsEvent>) -> FriendsEvent {
+    loop {
+        match next(rx).await {
+            FriendsEvent::Relationships(_) | FriendsEvent::Status(_) => {}
+            e => return e,
+        }
+    }
+}
+
+#[tokio::test]
+async fn actions_go_out_as_friends_requests_and_their_answers_come_back() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let provider = DmxFriendsProvider::new(listen(seen.clone(), None).await);
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let s = session("me");
+    let run = tokio::spawn(async move { provider.run(&s, ActivityStatus::Normal, ev_tx, &mut cmd_rx).await });
+    assert!(matches!(next(&mut ev_rx).await, FriendsEvent::Relationships(_)));
+
+    let action = |id, action| FriendsCommand::Action { id, action };
+    cmd_tx.send(action(11, FriendAction::Accept { profile_id: "r-cor".into() })).unwrap();
+    assert_eq!(next_other(&mut ev_rx).await, FriendsEvent::ActionDone { id: 11, result: Ok(()) });
+    cmd_tx.send(action(12, FriendAction::Decline { profile_id: "r-cor".into() })).unwrap();
+    assert_eq!(next_other(&mut ev_rx).await, FriendsEvent::ActionDone { id: 12, result: Err(ActionError::Rejected) });
+    cmd_tx.send(action(13, FriendAction::Request { profile_id: "p-new".into() })).unwrap();
+    assert_eq!(next_other(&mut ev_rx).await, FriendsEvent::ActionDone { id: 13, result: Ok(()) });
+    // The invite the peer pushes after the friend request.
+    let FriendsEvent::GameInvite(inv) = next_other(&mut ev_rx).await else { panic!("expected a game invite") };
+    assert_eq!(inv.account_id_from.as_deref(), Some("f-kes"));
+    assert_eq!(inv.game.unwrap().uplay_id, Some(3352));
+
+    cmd_tx.send(FriendsCommand::Refresh).unwrap();
+    timeout(WAIT, run).await.unwrap().unwrap().unwrap();
+
+    let g = seen.lock().unwrap();
+    let by_kind = |f: fn(&FriendsReq) -> bool| g.requests.iter().find(|r| f(r)).cloned().unwrap();
+    let accept = by_kind(|r| r.accept_friendship.is_some());
+    assert_eq!(accept.accept_friendship.unwrap().user.unwrap().account_id.as_deref(), Some("r-cor"));
+    let request = by_kind(|r| r.request_friendships.is_some());
+    let users = request.request_friendships.unwrap().users;
+    assert_eq!(users.iter().map(|u| u.account_id.as_deref().unwrap()).collect::<Vec<_>>(), ["p-new"]);
+    // Request ids are unique on the connection.
+    let mut ids: Vec<_> = g.requests.iter().map(|r| r.request_id.unwrap()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), g.requests.len());
+}
+
+#[test]
+fn action_requests_have_the_schema_tags() {
+    // FriendsUpstream {1: Req {1: id, 4: AcceptFriendshipReq {1: Friend {1: "a"}}}}
+    let accept = friends::action_req(2, &FriendAction::Accept { profile_id: "a".into() }).encode_to_vec();
+    assert_eq!(accept, [0x0a, 0x09, 0x08, 0x02, 0x22, 0x05, 0x0a, 0x03, 0x0a, 0x01, b'a']);
+    // Req.17 RequestFriendshipsReq {1: [Friend]}
+    let request = friends::action_req(2, &FriendAction::Request { profile_id: "a".into() }).encode_to_vec();
+    assert_eq!(request, [0x0a, 0x0a, 0x08, 0x02, 0x8a, 0x01, 0x05, 0x0a, 0x03, 0x0a, 0x01, b'a']);
+    // Req.20 DeclineGameInviteReq {1: "a"}
+    let decline = friends::action_req(2, &FriendAction::DeclineGameInvite { profile_id: "a".into() }).encode_to_vec();
+    assert_eq!(decline, [0x0a, 0x08, 0x08, 0x02, 0xa2, 0x01, 0x03, 0x0a, 0x01, b'a']);
+}
+
 #[tokio::test]
 async fn connection_closed_push_ends_the_run_with_an_error() {
     let seen = Arc::new(Mutex::new(Seen::default()));
@@ -284,8 +369,9 @@ impl FriendsProvider for FakeProvider {
         events.send(FriendsEvent::Relationships(list)).unwrap();
         events.send(FriendsEvent::Status(status("f-kes", OnlineStatus::InGame, ActivityStatus::Normal, Some((3352, "UNO"))))).unwrap();
         while let Some(c) = commands.recv().await {
+            let refresh = c == FriendsCommand::Refresh;
             self.commands.lock().unwrap().push(c);
-            if c == FriendsCommand::Refresh {
+            if refresh {
                 return Ok(());
             }
         }

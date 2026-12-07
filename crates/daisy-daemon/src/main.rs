@@ -35,6 +35,7 @@ use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
 use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
 use daisy_daemon::launch_gate::{self, WaitEvent};
 use daisy_daemon::lifecycle::{wait_after_child_exit, wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
+use daisy_daemon::overlay_spawn;
 use daisy_daemon::pipes::{self, PipeNames};
 use daisy_daemon::proto::SIEGE_PRODUCT_ID;
 use daisy_daemon::{env_var, env_var_os};
@@ -193,12 +194,37 @@ fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<P
         Some(url) => Arc::new(CdnAvatarProvider::new(url)),
         None => Arc::new(CdnAvatarProvider::new(AVATAR_CDN_URL)),
     };
-    let mut state = AppState::new(auth, avatars, product_id);
+    // The same UbiServices client resolves names for "add friend".
+    let mut state = AppState::new(auth.clone(), avatars, product_id).with_profiles(auth);
     match launcher_dir {
         Some(dir) => state = state.with_launcher_dir(dir),
         None => tracing::warn!("cannot locate daisy-daemon's directory; the game gets no savegame directory"),
     }
     state
+}
+
+/// Start the overlay UI (`daisy-app`) whenever a game is connected and no UI is, until `stop`; see
+/// [`overlay_spawn`]. `None` when `DAISY_OVERLAY=off` or there's no `daisy-app.exe` to start.
+fn spawn_overlay(state: &Arc<AppState>, stop: watch::Receiver<bool>) -> Option<tokio::task::JoinHandle<()>> {
+    if !overlay_spawn::overlay_enabled(env_var("OVERLAY").as_deref()) {
+        tracing::warn!("overlay UI disabled (DAISY_OVERLAY = off): daisy-app is not started");
+        return None;
+    }
+    let daemon_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let Some(exe) = overlay_spawn::locate_app(env_var_os("APP_EXE"), daemon_dir.as_deref()) else {
+        tracing::warn!("no daisy-app.exe next to daisy-daemon (or DAISY_APP_EXE); the overlay UI won't start by itself");
+        return None;
+    };
+    let launcher = Arc::new(overlay_spawn::ProcessLauncher::daisy_app(exe));
+    Some(tokio::spawn(overlay_spawn::supervise(state.clone(), launcher, stop, overlay_spawn::SuperviseOptions::default())))
+}
+
+/// After `stop` has been sent: give the overlay supervisor time to let daisy-app quit (or kill it).
+async fn stop_overlay(overlay: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = overlay {
+        let grace = overlay_spawn::SuperviseOptions::default().grace + Duration::from_secs(1);
+        let _ = tokio::time::timeout(grace, task).await;
+    }
 }
 
 async fn run(cli: Cli, sid: u32) -> ExitCode {
@@ -211,11 +237,14 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     spawn_friends(&state);
 
     let (stop, stop_rx) = watch::channel(false);
+    let overlay = spawn_overlay(&state, stop_rx.clone());
     let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, cli.bind_stub_pipes));
 
     let code = tokio::select! {
         r = &mut server => {
             // The server task is finished; return without awaiting its handle again.
+            let _ = stop.send(true);
+            stop_overlay(overlay).await;
             return server_result(r);
         }
         reason = wait_for_exit(&state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
@@ -231,6 +260,7 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     };
     let _ = stop.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    stop_overlay(overlay).await;
     code
 }
 
@@ -284,6 +314,7 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
     spawn_friends(&state);
 
     let (stop, stop_rx) = watch::channel(false);
+    let overlay = spawn_overlay(&state, stop_rx.clone());
     let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, args.bind_stub_pipes));
 
     // Like the real upc.exe: hand the game to UbisoftGameLauncher.exe, which does the game_start handshake and starts
@@ -309,17 +340,26 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
             eprintln!("error: cannot start {}: {e}", plan.program.display());
             let _ = stop.send(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+            stop_overlay(overlay).await;
             return ExitCode::FAILURE;
         }
     };
     tracing::info!(pid = ?child.id(), "run: game started");
 
     let code = tokio::select! {
-        r = &mut server => return server_result(r),
+        r = &mut server => {
+            let _ = stop.send(true);
+            stop_overlay(overlay).await;
+            return server_result(r);
+        }
         status = child.wait() => {
             tracing::info!(?status, "run: game process exited; waiting in case it relaunched itself or handed off to the launcher");
             tokio::select! {
-                r = &mut server => return server_result(r),
+                r = &mut server => {
+                    let _ = stop.send(true);
+                    stop_overlay(overlay).await;
+                    return server_result(r);
+                }
                 reason = wait_after_child_exit(&state, RELAUNCH_GRACE, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_millis(500)) => {
                     tracing::info!(?reason, "run: exiting");
                     ExitCode::SUCCESS
@@ -338,6 +378,7 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
     };
     let _ = stop.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    stop_overlay(overlay).await;
     code
 }
 

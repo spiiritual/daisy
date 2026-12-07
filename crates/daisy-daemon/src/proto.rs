@@ -313,6 +313,15 @@ impl ApiProcessOut {
 pub struct IpcReq {
     #[prost(message, optional, tag = "1")]
     pub init: Option<InitReq>,
+    /// `SetGameSessionReq`: the session friends we invite will join ([`crate::social`]).
+    #[prost(message, optional, tag = "5")]
+    pub set_game_session: Option<crate::social::SetGameSessionReq>,
+    /// `ClearGameSessionReq {}`.
+    #[prost(message, optional, tag = "6")]
+    pub clear_game_session: Option<Empty>,
+    /// `FriendsReq`: friend pickers and game invites ([`crate::social`]).
+    #[prost(message, optional, tag = "7")]
+    pub friends: Option<crate::social::IpcFriendsReq>,
     #[prost(message, optional, tag = "8")]
     pub overlay: Option<OverlayReq>,
     /// `9 {1 {1: req_id, 2: section}}`: the game asks for the overlay (Siege's "Open Overlay" button).
@@ -324,6 +333,9 @@ pub struct IpcReq {
     pub store: Option<StoreReq>,
     #[prost(message, optional, tag = "23")]
     pub product: Option<ProductReq>,
+    /// `MultiplayerReq`: sessions and invites ([`crate::social`]).
+    #[prost(message, optional, tag = "24")]
+    pub multiplayer: Option<crate::social::MultiplayerReq>,
 }
 
 /// `1 {1: product, 2: pid, 3: api version, 4..=11: subsystem flags}`
@@ -335,6 +347,9 @@ pub struct InitReq {
     pub pid: u32,
     #[prost(uint32, tag = "3")]
     pub api_version: u32,
+    /// `subSystemMultiplayer`: the game uses `MultiplayerReq` (it gets the `MultiplayerRsp` invite pushes).
+    #[prost(bool, optional, tag = "9")]
+    pub subsystem_multiplayer: Option<bool>,
 }
 
 /// `{1: req_id}` — the request header carried by most requests.
@@ -378,6 +393,9 @@ pub struct OverlayReqBody {
 pub struct OverlayShowWrap {
     #[prost(message, optional, tag = "1")]
     pub req: Option<OverlayShowReq>,
+    /// `OverlayReq.7 OverlayShowFriendSelectionReq` ([`crate::social`]).
+    #[prost(message, optional, tag = "7")]
+    pub friend_selection: Option<crate::social::OverlayShowFriendSelectionReq>,
 }
 
 /// `IpcReq.9.1`. Section `1` is the overlay's home page (the only value seen).
@@ -414,6 +432,9 @@ pub struct AvatarReqBody {
 pub struct IpcRsp {
     #[prost(message, optional, tag = "1")]
     pub init: Option<InitRsp>,
+    /// `FriendsRsp`: picker answers and invite pushes ([`crate::social`]).
+    #[prost(message, optional, tag = "4")]
+    pub friends: Option<crate::social::IpcFriendsRsp>,
     #[prost(message, optional, tag = "5")]
     pub overlay: Option<OverlayRsp>,
     /// `6`: overlay show replies (`6.1`) and overlay state pushes (`6.7`).
@@ -425,6 +446,9 @@ pub struct IpcRsp {
     pub store: Option<StoreRsp>,
     #[prost(message, optional, tag = "15")]
     pub product: Option<ProductRsp>,
+    /// `MultiplayerRsp` ([`crate::social`]).
+    #[prost(message, optional, tag = "16")]
+    pub multiplayer: Option<crate::social::MultiplayerRsp>,
 }
 
 /// `1`: the game's session — account, owned products, CD keys and the UbiServices ticket.
@@ -695,6 +719,9 @@ pub struct OverlayRspBody {
 pub struct OverlayRspMsg {
     #[prost(message, optional, tag = "1")]
     pub show: Option<OverlayShowRsp>,
+    /// `6`: `OverlayShowFriendSelectionRsp` ([`crate::social`]).
+    #[prost(message, optional, tag = "6")]
+    pub friend_selection: Option<crate::social::OverlayShowFriendSelectionRsp>,
     #[prost(message, optional, tag = "7")]
     pub state_changed: Option<OverlayStateChangedPush>,
 }
@@ -779,7 +806,7 @@ impl IpcRsp {
     /// `6 {1 {1: req_id, 2: 1}}`: the overlay request was accepted.
     pub fn overlay_show(req_id: u32) -> Self {
         Self {
-            overlay_v2: Some(OverlayRspMsg { show: Some(OverlayShowRsp { req_id, result: 1 }), state_changed: None }),
+            overlay_v2: Some(OverlayRspMsg { show: Some(OverlayShowRsp { req_id, result: 1 }), ..Default::default() }),
             ..Default::default()
         }
     }
@@ -788,7 +815,7 @@ impl IpcRsp {
     pub fn overlay_state(open: bool) -> Self {
         let state = if open { OVERLAY_STATE_SHOWING } else { OVERLAY_STATE_HIDDEN };
         Self {
-            overlay_v2: Some(OverlayRspMsg { show: None, state_changed: Some(OverlayStateChangedPush { state }) }),
+            overlay_v2: Some(OverlayRspMsg { state_changed: Some(OverlayStateChangedPush { state }), ..Default::default() }),
             ..Default::default()
         }
     }
@@ -900,7 +927,7 @@ mod tests {
         assert_eq!((show.req_id, show.section), (983040, 1));
         assert!(req.init.is_none() && req.overlay.is_none(), "only tag 9 is set");
         let built = IpcReq {
-            overlay_show: Some(OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983040, section: 1 }) }),
+            overlay_show: Some(OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983040, section: 1 }), ..Default::default() }),
             ..Default::default()
         };
         assert_eq!(built.encode_to_vec(), unhex(SHOW_REQ));

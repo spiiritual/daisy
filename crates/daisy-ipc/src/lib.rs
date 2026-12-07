@@ -99,6 +99,62 @@ pub struct FriendRequestInfo {
     pub display_name: String,
 }
 
+/// What a friend picker is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PickerPurpose {
+    /// The game wants to know who was picked (`ShowFriendSelectionUIReq` / `OverlayShowFriendSelectionReq`); it
+    /// does whatever it does with them itself.
+    #[default]
+    Select,
+    /// The game asked us to invite whoever is picked to it (`ShowInviteFriendsToGameUIReq`): the daemon sends the
+    /// invites.
+    Invite,
+}
+
+/// A game is waiting for the user to pick friends ([`DaemonEvent::FriendPickerRequested`]). Answer it with
+/// [`UiCommand::SubmitFriendPicker`] (an empty selection cancels).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendPicker {
+    /// Daemon-assigned; unique for the daemon's lifetime.
+    pub picker_id: u32,
+    /// The game process that asked, if its connection has sent `InitReq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_pid: Option<u32>,
+    /// The Ubisoft product the game is (for the picker's title).
+    pub product_id: u32,
+    /// Only these profile ids may be picked; empty: any friend.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed: Vec<String>,
+    /// The most friends that may be picked (at least 1).
+    pub max_picks: u32,
+    #[serde(default)]
+    pub purpose: PickerPurpose,
+}
+
+/// A game invite a friend sent us.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameInviteInfo {
+    /// Daemon-assigned; answer with [`UiCommand::RespondGameInvite`].
+    pub invite_id: u32,
+    pub from_profile_id: String,
+    /// The sender's name as our friends list knows it.
+    pub from_name: String,
+    pub product_id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_name: Option<String>,
+}
+
+/// Which [`UiCommand`] an [`DaemonEvent::ActionResult`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActionKind {
+    AcceptFriendRequest,
+    DeclineFriendRequest,
+    AddFriend,
+    SendGameInvite,
+    RespondGameInvite,
+    SubmitFriendPicker,
+}
+
 /// Daemon → app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -119,6 +175,12 @@ pub enum DaemonEvent {
         /// The presence we show to friends (the last [`UiCommand::SetPresence`]). Absent from older daemons.
         #[serde(default)]
         presence: PresenceStatus,
+        /// Friend pickers games are still waiting on (oldest first). Absent from older daemons (empty).
+        #[serde(default)]
+        pickers: Vec<FriendPicker>,
+        /// Game invites not yet answered (oldest first). Absent from older daemons (empty).
+        #[serde(default)]
+        invites: Vec<GameInviteInfo>,
     },
     /// The friends list or the pending requests changed. Both are complete lists, `friends` sorted by
     /// [`sort_friends`].
@@ -137,6 +199,17 @@ pub enum DaemonEvent {
     /// The daemon's overlay state changed (a [`UiCommand::SetOverlayOpen`] that changed it, or the daemon closing
     /// the overlay itself when the last UI client disconnected). Not sent for no-op commands.
     OverlayStateChanged { open: bool },
+    /// A game wants the user to pick friends (its "invite friends" button). The overlay should open the picker.
+    FriendPickerRequested { picker: FriendPicker },
+    /// A picker is no longer waiting (answered, cancelled, or its game went away): close it if it is showing.
+    FriendPickerClosed { picker_id: u32 },
+    /// A friend invited us to a game.
+    GameInviteReceived { invite: GameInviteInfo },
+    /// An invite was answered (here or by the game) or withdrawn.
+    GameInviteClosed { invite_id: u32 },
+    /// The outcome of an action command, sent only to the client that asked. `message` is for people (a toast):
+    /// short, never a ticket or other secret.
+    ActionResult { action_id: u64, action: ActionKind, ok: bool, message: String },
 }
 
 /// App → daemon.
@@ -151,6 +224,51 @@ pub enum UiCommand {
     SetPresence { status: PresenceStatus },
     /// Reload the friends list from Ubisoft (reconnects the friends service).
     RefreshFriends,
+    // The commands below are actions: each carries a client-chosen `action_id` and is answered with exactly one
+    // [`DaemonEvent::ActionResult`] carrying it.
+    /// Accept someone's friend request (`friends_service` `AcceptFriendshipReq`).
+    AcceptFriendRequest { action_id: u64, profile_id: String },
+    /// Decline someone's friend request (`DeclineFriendshipReq`).
+    DeclineFriendRequest { action_id: u64, profile_id: String },
+    /// Send a friend request to the Ubisoft player with this name (looked up with UbiServices, then
+    /// `RequestFriendshipsReq`).
+    AddFriend { action_id: u64, name: String },
+    /// Invite a friend to the running game (`JoinGameInvitationReq`).
+    SendGameInvite { action_id: u64, profile_id: String },
+    /// Accept or decline a [`GameInviteInfo`].
+    RespondGameInvite { action_id: u64, invite_id: u32, accept: bool },
+    /// Answer a [`FriendPicker`]: the picked profile ids (at most `max_picks`, all allowed); empty cancels.
+    SubmitFriendPicker { action_id: u64, picker_id: u32, selected: Vec<String> },
+}
+
+impl UiCommand {
+    /// The `action_id` of an action command (one answered by [`DaemonEvent::ActionResult`]).
+    pub fn action_id(&self) -> Option<u64> {
+        match self {
+            UiCommand::AcceptFriendRequest { action_id, .. }
+            | UiCommand::DeclineFriendRequest { action_id, .. }
+            | UiCommand::AddFriend { action_id, .. }
+            | UiCommand::SendGameInvite { action_id, .. }
+            | UiCommand::RespondGameInvite { action_id, .. }
+            | UiCommand::SubmitFriendPicker { action_id, .. } => Some(*action_id),
+            UiCommand::SetOverlayOpen { .. } | UiCommand::RequestSnapshot | UiCommand::SetPresence { .. } | UiCommand::RefreshFriends => {
+                None
+            }
+        }
+    }
+
+    /// Which action this is, for an action command.
+    pub fn action_kind(&self) -> Option<ActionKind> {
+        Some(match self {
+            UiCommand::AcceptFriendRequest { .. } => ActionKind::AcceptFriendRequest,
+            UiCommand::DeclineFriendRequest { .. } => ActionKind::DeclineFriendRequest,
+            UiCommand::AddFriend { .. } => ActionKind::AddFriend,
+            UiCommand::SendGameInvite { .. } => ActionKind::SendGameInvite,
+            UiCommand::RespondGameInvite { .. } => ActionKind::RespondGameInvite,
+            UiCommand::SubmitFriendPicker { .. } => ActionKind::SubmitFriendPicker,
+            _ => return None,
+        })
+    }
 }
 
 /// One message as a protocol line: compact JSON plus the trailing `\n`.
@@ -190,6 +308,8 @@ mod tests {
             friends: vec![friend("f1", "Kestrel", PresenceStatus::Online, Some(635))],
             requests: vec![FriendRequestInfo { profile_id: "r1".into(), display_name: "Corvid".into() }],
             presence: PresenceStatus::Away,
+            pickers: vec![FriendPicker { picker_id: 4, game_pid: Some(9), product_id: 3352, allowed: vec![], max_picks: 1, purpose: PickerPurpose::Select }],
+            invites: vec![GameInviteInfo { invite_id: 2, from_profile_id: "f1".into(), from_name: "Kestrel".into(), product_id: 3352, product_name: None }],
         };
         let line = to_line(&snap).unwrap();
         assert_eq!(line.matches('\n').count(), 1, "exactly one line");
@@ -205,6 +325,8 @@ mod tests {
                 friends: vec![],
                 requests: vec![],
                 presence: PresenceStatus::Online,
+                pickers: vec![],
+                invites: vec![],
             },
             DaemonEvent::FriendsUpdated { friends: vec![friend("a", "A", PresenceStatus::Offline, None)], requests: vec![] },
             DaemonEvent::SessionUpdated { session: SessionSummary::default() },
@@ -238,8 +360,8 @@ mod tests {
     fn snapshots_from_older_daemons_still_parse() {
         let old = r#"{"type":"Snapshot","session":null,"active_game_pids":[7],"product_id":3352,"overlay_open":false}"#;
         match from_line::<DaemonEvent>(old).unwrap() {
-            DaemonEvent::Snapshot { friends, requests, presence, active_game_pids, .. } => {
-                assert!(friends.is_empty() && requests.is_empty());
+            DaemonEvent::Snapshot { friends, requests, presence, active_game_pids, pickers, invites, .. } => {
+                assert!(friends.is_empty() && requests.is_empty() && pickers.is_empty() && invites.is_empty());
                 assert_eq!(presence, PresenceStatus::Online);
                 assert_eq!(active_game_pids, [7]);
             }
@@ -284,6 +406,53 @@ mod tests {
         sort_friends(&mut list);
         let names: Vec<_> = list.iter().map(|f| f.display_name.as_str()).collect();
         assert_eq!(names, ["busy", "Carl", "Alpha", "beta", "Away guy", "zz fav", "zed"]);
+    }
+
+    #[test]
+    fn action_commands_carry_their_id_and_round_trip() {
+        let cmds = [
+            UiCommand::AcceptFriendRequest { action_id: 1, profile_id: "p".into() },
+            UiCommand::DeclineFriendRequest { action_id: 2, profile_id: "p".into() },
+            UiCommand::AddFriend { action_id: 3, name: "Kestrel_9".into() },
+            UiCommand::SendGameInvite { action_id: 4, profile_id: "p".into() },
+            UiCommand::RespondGameInvite { action_id: 5, invite_id: 7, accept: true },
+            UiCommand::SubmitFriendPicker { action_id: 6, picker_id: 8, selected: vec!["a".into(), "b".into()] },
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            assert_eq!(c.action_id(), Some(i as u64 + 1));
+            assert!(c.action_kind().is_some());
+            assert_eq!(&from_line::<UiCommand>(&to_line(c).unwrap()).unwrap(), c);
+        }
+        assert_eq!(
+            to_line(&cmds[4]).unwrap(),
+            "{\"type\":\"RespondGameInvite\",\"action_id\":5,\"invite_id\":7,\"accept\":true}\n"
+        );
+        assert_eq!(UiCommand::RefreshFriends.action_id(), None);
+        assert_eq!(UiCommand::SetOverlayOpen { open: true }.action_kind(), None);
+    }
+
+    #[test]
+    fn picker_invite_and_result_events_round_trip() {
+        let picker = FriendPicker { picker_id: 3, game_pid: None, product_id: 3352, allowed: vec!["x".into()], max_picks: 4, purpose: PickerPurpose::Invite };
+        let line = to_line(&DaemonEvent::FriendPickerRequested { picker: picker.clone() }).unwrap();
+        assert_eq!(
+            line,
+            "{\"type\":\"FriendPickerRequested\",\"picker\":{\"picker_id\":3,\"product_id\":3352,\"allowed\":[\"x\"],\"max_picks\":4,\"purpose\":\"Invite\"}}\n"
+        );
+        for e in [
+            DaemonEvent::FriendPickerRequested { picker },
+            DaemonEvent::FriendPickerClosed { picker_id: 3 },
+            DaemonEvent::GameInviteReceived {
+                invite: GameInviteInfo { invite_id: 1, from_profile_id: "f".into(), from_name: "Moth".into(), product_id: 635, product_name: Some("Siege".into()) },
+            },
+            DaemonEvent::GameInviteClosed { invite_id: 1 },
+            DaemonEvent::ActionResult { action_id: 9, action: ActionKind::AddFriend, ok: false, message: "No Ubisoft player named x".into() },
+        ] {
+            assert_eq!(from_line::<DaemonEvent>(&to_line(&e).unwrap()).unwrap(), e);
+        }
+        // A picker from a daemon that leaves `purpose` out is a plain selection.
+        let p: FriendPicker = serde_json::from_str(r#"{"picker_id":1,"product_id":2,"max_picks":1}"#).unwrap();
+        assert_eq!((p.purpose, p.allowed.len(), p.game_pid), (PickerPurpose::Select, 0, None));
     }
 
     #[test]

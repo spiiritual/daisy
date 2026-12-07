@@ -7,6 +7,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use daisy_ipc::{FriendPicker, PickerPurpose, UiCommand};
+
 use crate::data::{ChatEntry, ChatThread, Friend, OverlayData, Presence, RewardState, Sender, ThreadKind};
 use crate::hotkey::HotkeySpec;
 
@@ -20,8 +22,10 @@ pub const EDGE: f32 = 8.0;
 pub const HUD_W: f32 = 270.0;
 /// The most challenges that can be pinned to the HUD.
 pub const MAX_PINS: usize = 3;
-/// The most friends the UNO picker can invite at once.
+/// The most friends the preview's UNO picker can invite at once (live: the game's request says).
 pub const MAX_PICKS: usize = 3;
+/// UNO's Ubisoft product id (its picker gets the UNO badge).
+pub const UNO_PRODUCT_ID: u32 = 3352;
 /// The most toasts on screen at once (oldest dropped first).
 pub const MAX_TOASTS: usize = 4;
 /// Toast stack geometry.
@@ -294,7 +298,7 @@ impl Layout {
 }
 
 /// Toast stack corner (Settings → Notification corner).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Corner {
     TopLeft,
     #[default]
@@ -400,14 +404,27 @@ pub enum PinResult {
 pub enum AddFriendError {
     Empty,
     AlreadyFriends(String),
-    /// Live mode: friend requests aren't sent to Ubisoft yet, so nothing changed.
-    NotWired,
 }
 
-/// Live mode: this friends action isn't sent to Ubisoft yet, so nothing changed (the daemon's list is the truth and
-/// a local change would only be overwritten by the next `FriendsUpdated`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NotWired;
+/// A live friends / invite action sent to the daemon and not answered yet (`DaemonEvent::ActionResult`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingAction {
+    Accept(String),
+    Decline(String),
+    Invite(String),
+    AddFriend(String),
+    RespondInvite { invite_id: u32, accept: bool },
+    Picker { picker_id: u32, picked: usize },
+}
+
+/// What the view does once an action is answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionOutcome {
+    /// What was asked (`None`: not one of ours, e.g. from before a reconnect).
+    pub action: Option<PendingAction>,
+    pub ok: bool,
+    pub toast: Toast,
+}
 
 /// Settings panel state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -430,7 +447,7 @@ impl Default for Settings {
 pub struct UiState {
     pub data: OverlayData,
     /// The `--preview` demo: friends actions (accept, decline, invite, add) change the placeholder data locally.
-    /// Live, they aren't wired to Ubisoft yet and change nothing ([`NotWired`]).
+    /// Live, they become [`UiCommand`]s for the daemon and the data changes when Ubisoft says so.
     pub demo: bool,
     pub layout: Layout,
     pub settings: Settings,
@@ -441,6 +458,9 @@ pub struct UiState {
     pub capturing_hotkey: bool,
     /// Why the last key pressed while capturing was refused (e.g. "needs Ctrl, Alt or Win").
     pub hotkey_hint: Option<String>,
+    /// The hotkey the user chose, when it isn't the one in use (`settings.hotkey`) because it couldn't be registered
+    /// this run (another app held it): it is still what gets saved. See [`UiState::set_active_hotkey`].
+    pub preferred_hotkey: Option<HotkeySpec>,
     // Friends
     pub add_open: bool,
     pub requests_open: bool,
@@ -450,8 +470,12 @@ pub struct UiState {
     // Challenges
     pub challenge_tab: crate::data::ChallengeTab,
     pub pins: Vec<String>,
-    // UNO picker
+    // Friend picker (the game's): `picker` is the daemon's request (live only).
     pub picks: Vec<String>,
+    pub picker: Option<FriendPicker>,
+    // Live actions waiting for the daemon's answer, by action id.
+    pub pending: HashMap<u64, PendingAction>,
+    next_action: u64,
     // HUD
     pub hud_pos: Option<Vec2>,
     pub hud_size: (f32, f32),
@@ -472,6 +496,7 @@ impl UiState {
             popover: false,
             capturing_hotkey: false,
             hotkey_hint: None,
+            preferred_hotkey: None,
             add_open: false,
             requests_open: true,
             invited: HashSet::new(),
@@ -479,6 +504,9 @@ impl UiState {
             challenge_tab: crate::data::ChallengeTab::Weekly,
             pins: Vec::new(),
             picks: Vec::new(),
+            picker: None,
+            pending: HashMap::new(),
+            next_action: 1,
             hud_pos: None,
             hud_size: (HUD_W, 96.0),
             toasts: Vec::new(),
@@ -493,6 +521,26 @@ impl UiState {
         s.pins = vec!["w1".into()];
         s.demo = true;
         s
+    }
+
+    /// `active` is the hotkey actually registered at startup. If it isn't the chosen one (`settings.hotkey`, e.g. from
+    /// the saved settings), that choice is kept in `preferred_hotkey` so a temporary clash doesn't overwrite it on disk.
+    pub fn set_active_hotkey(&mut self, active: HotkeySpec) {
+        if active != self.settings.hotkey {
+            let chosen = std::mem::replace(&mut self.settings.hotkey, active);
+            self.preferred_hotkey.get_or_insert(chosen);
+        }
+    }
+
+    /// The user picked `spec` in Settings and it registered: it is now both the active and the chosen hotkey.
+    pub fn hotkey_changed(&mut self, spec: HotkeySpec) {
+        self.settings.hotkey = spec;
+        self.preferred_hotkey = None;
+    }
+
+    /// The hotkey to save: the one the user chose, even if another is in use for now.
+    pub fn chosen_hotkey(&self) -> &HotkeySpec {
+        self.preferred_hotkey.as_ref().unwrap_or(&self.settings.hotkey)
     }
 
     /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side.
@@ -524,27 +572,180 @@ impl UiState {
         self.layout.set_open(&[Panel::Picker], vp);
     }
 
+    /// The game's live picker request: like [`UiState::open_picker`], remembering what the game allows.
+    pub fn open_live_picker(&mut self, picker: FriendPicker, vp: (f32, f32)) {
+        self.open_picker(vp);
+        self.picker = Some(picker);
+    }
+
     /// Close the picker and restore the panels that were open before. Returns the picked friends' names.
     pub fn close_picker(&mut self, vp: (f32, f32)) -> Vec<String> {
         let names = self.picks.iter().filter_map(|id| self.data.friend(id)).map(|f| f.name.clone()).collect();
         let before = self.layout.before_picker.take().unwrap_or_else(|| vec![Panel::Friends]);
         self.layout.set_open(&before, vp);
         self.picks.clear();
+        self.picker = None;
         names
     }
 
+    /// How many friends the picker takes: the game's limit, or the preview's [`MAX_PICKS`].
+    pub fn max_picks(&self) -> usize {
+        self.picker.as_ref().map_or(MAX_PICKS, |p| p.max_picks.max(1) as usize)
+    }
+
+    /// Whether the picker is inviting (vs. the game asking which friend).
+    pub fn picker_invites(&self) -> bool {
+        self.picker.as_ref().is_none_or(|p| p.purpose == PickerPurpose::Invite)
+    }
+
+    /// The picker's title.
+    pub fn picker_title(&self) -> String {
+        match &self.picker {
+            None => Panel::Picker.label().into(),
+            Some(p) if p.purpose == PickerPurpose::Invite => match self.data.game_title.as_deref() {
+                Some(g) => format!("Invite to {g}"),
+                None if p.product_id == UNO_PRODUCT_ID => "Invite to UNO".into(),
+                None => "Invite to game".into(),
+            },
+            Some(p) if p.max_picks > 1 => "Choose friends".into(),
+            Some(_) => "Choose a friend".into(),
+        }
+    }
+
+    /// Whether `f` can be picked: a friend the game allows, and (for invites) one who can receive them.
+    pub fn can_pick(&self, f: &Friend) -> bool {
+        let allowed = self.picker.as_ref().is_none_or(|p| p.allowed.is_empty() || p.allowed.contains(&f.id));
+        allowed && (!self.picker_invites() || f.presence != Presence::Offline)
+    }
+
     pub fn toggle_pick(&mut self, id: &str) {
-        let reachable = self.data.friend(id).is_some_and(|f| f.presence != Presence::Offline);
+        let pickable = self.data.friend(id).is_some_and(|f| self.can_pick(f));
+        let max = self.max_picks();
         if let Some(i) = self.picks.iter().position(|p| p == id) {
             self.picks.remove(i);
-        } else if reachable && self.picks.len() < MAX_PICKS {
+        } else if pickable && max == 1 {
+            // A single choice works like a radio button.
+            self.picks = vec![id.into()];
+        } else if pickable && self.picks.len() < max {
             self.picks.push(id.into());
         }
     }
 
+    /// The live picker's Send (`send`) or Cancel: the command for the daemon (an empty selection cancels). The picker
+    /// stays up until the daemon closes it (`FriendPickerClosed`), except a cancel, which closes it at once.
+    /// `None` in the preview or with no live picker.
+    pub fn submit_picker(&mut self, send: bool, vp: (f32, f32)) -> Option<UiCommand> {
+        let picker_id = self.picker.as_ref()?.picker_id;
+        let selected = if send { self.picks.clone() } else { Vec::new() };
+        if send && self.pending.values().any(|p| matches!(p, PendingAction::Picker { picker_id: id, .. } if *id == picker_id)) {
+            return None;
+        }
+        let action_id = self.begin(PendingAction::Picker { picker_id, picked: selected.len() });
+        if !send {
+            self.close_picker(vp);
+        }
+        Some(UiCommand::SubmitFriendPicker { action_id, picker_id, selected })
+    }
+
+    /// Whether the live picker's Send is waiting for the daemon.
+    pub fn picker_sending(&self) -> bool {
+        let Some(id) = self.picker.as_ref().map(|p| p.picker_id) else { return false };
+        self.pending.values().any(|p| matches!(p, PendingAction::Picker { picker_id, picked } if *picker_id == id && *picked > 0))
+    }
+
+    // ----- live actions -----
+
+    fn begin(&mut self, action: PendingAction) -> u64 {
+        let id = self.next_action;
+        self.next_action += 1;
+        self.pending.insert(id, action);
+        id
+    }
+
+    fn is_pending(&self, f: impl Fn(&PendingAction) -> bool) -> bool {
+        self.pending.values().any(f)
+    }
+
+    /// Whether friend request `id` is being accepted or declined.
+    pub fn request_pending(&self, id: &str) -> bool {
+        self.is_pending(|p| matches!(p, PendingAction::Accept(r) | PendingAction::Decline(r) if r == id))
+    }
+
+    /// Whether a game invite to friend `id` is on its way.
+    pub fn invite_pending(&self, id: &str) -> bool {
+        self.is_pending(|p| matches!(p, PendingAction::Invite(r) if r == id))
+    }
+
+    /// Whether an "Add friend" is waiting for the daemon.
+    pub fn add_friend_pending(&self) -> bool {
+        self.is_pending(|p| matches!(p, PendingAction::AddFriend(_)))
+    }
+
+    /// The daemon answered action `action_id`: update what it changed and say how it went.
+    pub fn action_result(&mut self, action_id: u64, ok: bool, message: &str) -> ActionOutcome {
+        let action = self.pending.remove(&action_id);
+        let sub = match &action {
+            Some(PendingAction::Invite(_) | PendingAction::RespondInvite { .. } | PendingAction::Picker { .. }) => "Game invites",
+            _ => "Ubisoft friends",
+        };
+        match (&action, ok) {
+            (Some(PendingAction::Invite(id)), true) => {
+                self.invited.insert(id.clone());
+            }
+            (Some(PendingAction::AddFriend(name)), true) => {
+                self.data.sent_requests.insert(0, name.clone());
+                self.data.sent_requests.truncate(3);
+            }
+            // Joined, or declined (a decline closes the invite even if Ubisoft didn't hear it): the card goes.
+            (Some(PendingAction::RespondInvite { invite_id, accept }), ok)
+                if self.data.invite.as_ref().is_some_and(|i| i.invite_id == Some(*invite_id)) =>
+            {
+                if ok || !accept {
+                    self.data.invite = None;
+                } else if let Some(inv) = self.data.invite.as_mut() {
+                    // A refused accept leaves the invite open on the daemon (e.g. the game isn't running yet): keep
+                    // the card so it can be tried again or declined. (If it really is gone, `GameInviteClosed` says so.)
+                    inv.joining = false;
+                }
+            }
+            _ => {}
+        }
+        let message = if message.trim().is_empty() { if ok { "Done" } else { "That didn't work" } } else { message };
+        ActionOutcome { action, ok, toast: Toast::new(ToastKind::Info, message, sub) }
+    }
+
+    /// The daemon went away: nothing pending will be answered. A toast saying so, if anything was pending.
+    pub fn fail_pending(&mut self) -> Option<Toast> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let n = self.pending.len();
+        self.pending.clear();
+        if let Some(inv) = self.data.invite.as_mut() {
+            inv.joining = false;
+        }
+        let what = if n == 1 { "1 action".to_string() } else { format!("{n} actions") };
+        Some(Toast::new(ToastKind::Info, "Lost the connection to Daisy", format!("{what} may not have gone through")))
+    }
+
+    /// Answer the invite on show: the command for a live invite (`None` for the preview's, or one already answered).
+    pub fn respond_invite(&mut self, accept: bool) -> Option<UiCommand> {
+        let inv = self.data.invite.as_mut()?;
+        let invite_id = inv.invite_id?;
+        if inv.joining {
+            return None;
+        }
+        if accept {
+            inv.joining = true;
+        }
+        let action_id = self.begin(PendingAction::RespondInvite { invite_id, accept });
+        Some(UiCommand::RespondGameInvite { action_id, invite_id, accept })
+    }
+
     // ----- friends -----
 
-    pub fn add_friend(&mut self, name: &str) -> Result<(), AddFriendError> {
+    /// "Add friend": `Ok(None)` when done locally (the preview), `Ok(Some(cmd))` to send live.
+    pub fn add_friend(&mut self, name: &str) -> Result<Option<UiCommand>, AddFriendError> {
         let name = name.trim();
         if name.is_empty() {
             return Err(AddFriendError::Empty);
@@ -552,18 +753,24 @@ impl UiState {
         if let Some(f) = self.data.friends.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
             return Err(AddFriendError::AlreadyFriends(f.name.clone()));
         }
+        self.add_open = false;
         if !self.demo {
-            return Err(AddFriendError::NotWired);
+            let action_id = self.begin(PendingAction::AddFriend(name.to_string()));
+            return Ok(Some(UiCommand::AddFriend { action_id, name: name.to_string() }));
         }
         self.data.sent_requests.insert(0, name.to_string());
         self.data.sent_requests.truncate(3);
-        self.add_open = false;
-        Ok(())
+        Ok(None)
     }
 
-    pub fn accept_request(&mut self, id: &str) -> Result<(), NotWired> {
+    /// Accept friend request `id`: the command to send live (`None`: done locally, or already on its way).
+    pub fn accept_request(&mut self, id: &str) -> Option<UiCommand> {
         if !self.demo {
-            return Err(NotWired);
+            if self.request_pending(id) {
+                return None;
+            }
+            let action_id = self.begin(PendingAction::Accept(id.to_string()));
+            return Some(UiCommand::AcceptFriendRequest { action_id, profile_id: id.to_string() });
         }
         if let Some(i) = self.data.requests.iter().position(|r| r.id == id) {
             let r = self.data.requests.remove(i);
@@ -580,23 +787,33 @@ impl UiState {
                 },
             );
         }
-        Ok(())
+        None
     }
 
-    pub fn decline_request(&mut self, id: &str) -> Result<(), NotWired> {
+    /// Decline friend request `id` (see [`UiState::accept_request`]).
+    pub fn decline_request(&mut self, id: &str) -> Option<UiCommand> {
         if !self.demo {
-            return Err(NotWired);
+            if self.request_pending(id) {
+                return None;
+            }
+            let action_id = self.begin(PendingAction::Decline(id.to_string()));
+            return Some(UiCommand::DeclineFriendRequest { action_id, profile_id: id.to_string() });
         }
         self.data.requests.retain(|r| r.id != id);
-        Ok(())
+        None
     }
 
-    pub fn invite_friend(&mut self, id: &str) -> Result<(), NotWired> {
+    /// Invite friend `id` to the game (see [`UiState::accept_request`]).
+    pub fn invite_friend(&mut self, id: &str) -> Option<UiCommand> {
         if !self.demo {
-            return Err(NotWired);
+            if self.invited.contains(id) || self.invite_pending(id) {
+                return None;
+            }
+            let action_id = self.begin(PendingAction::Invite(id.to_string()));
+            return Some(UiCommand::SendGameInvite { action_id, profile_id: id.to_string() });
         }
         self.invited.insert(id.to_string());
-        Ok(())
+        None
     }
 
     /// Friends grouped for the list (Online, In game, Away, Offline; empty groups are not drawn), filtered by `query`
@@ -878,14 +1095,14 @@ mod tests {
     #[test]
     fn friends_requests_and_add() {
         let mut s = ui();
-        s.accept_request("c").unwrap();
+        assert_eq!(s.accept_request("c"), None, "the preview does it locally");
         assert!(s.data.friend("c").is_some_and(|f| f.presence == Presence::Online));
-        s.decline_request("h").unwrap();
+        assert_eq!(s.decline_request("h"), None);
         assert!(s.data.requests.is_empty());
         assert_eq!(s.add_friend("  "), Err(AddFriendError::Empty));
         assert_eq!(s.add_friend("vireo"), Err(AddFriendError::AlreadyFriends("Vireo".into())));
         for n in ["a", "b", "c2", "d"] {
-            s.add_friend(n).unwrap();
+            assert_eq!(s.add_friend(n), Ok(None));
         }
         assert_eq!(s.data.sent_requests, ["d", "c2", "b"]);
         let [on, in_game, away, off] = s.friend_groups("o");
@@ -895,25 +1112,134 @@ mod tests {
     }
 
     #[test]
-    fn live_friends_actions_change_nothing() {
-        // The placeholder data, but live: what the daemon sent must stay exactly as it is.
+    fn live_friends_actions_become_commands_and_change_nothing_until_answered() {
+        // The placeholder data, but live: what the daemon sent must stay as it is until Ubisoft says otherwise.
         let mut s = UiState::new(OverlayData::placeholder());
         let before = s.data.clone();
-        assert_eq!(s.accept_request("c"), Err(NotWired));
-        assert_eq!(s.decline_request("h"), Err(NotWired));
-        assert_eq!(s.invite_friend("v"), Err(NotWired));
-        assert_eq!(s.add_friend("someone_new"), Err(AddFriendError::NotWired));
+        let accept = s.accept_request("c").expect("a command");
+        assert_eq!(accept, UiCommand::AcceptFriendRequest { action_id: 1, profile_id: "c".into() });
+        assert!(s.request_pending("c"));
+        assert_eq!(s.accept_request("c"), None, "already on its way");
+        assert_eq!(s.decline_request("c"), None, "already on its way");
+        assert_eq!(s.decline_request("h"), Some(UiCommand::DeclineFriendRequest { action_id: 2, profile_id: "h".into() }));
+        assert_eq!(s.invite_friend("v"), Some(UiCommand::SendGameInvite { action_id: 3, profile_id: "v".into() }));
+        assert_eq!(s.invite_friend("v"), None);
+        assert_eq!(s.add_friend(" someone_new "), Ok(Some(UiCommand::AddFriend { action_id: 4, name: "someone_new".into() })));
+        assert!(s.add_friend_pending());
         // Validation still answers first.
         assert_eq!(s.add_friend(" "), Err(AddFriendError::Empty));
         assert_eq!(s.add_friend("vireo"), Err(AddFriendError::AlreadyFriends("Vireo".into())));
         assert_eq!(s.data, before);
         assert!(s.invited.is_empty());
 
+        // Answers.
+        let out = s.action_result(3, true, "Invited Vireo");
+        assert_eq!((out.action, out.ok, out.toast.title.as_str()), (Some(PendingAction::Invite("v".into())), true, "Invited Vireo"));
+        assert!(s.invited.contains("v"));
+        let out = s.action_result(4, true, "Friend request sent to someone_new");
+        assert!(out.ok);
+        assert_eq!(s.data.sent_requests, ["someone_new"]);
+        let out = s.action_result(1, false, "Couldn't accept Corvid: Ubisoft refused it");
+        assert!(!out.ok);
+        assert_eq!(out.toast.title, "Couldn't accept Corvid: Ubisoft refused it");
+        assert!(!s.request_pending("c"));
+        // An id we don't know (e.g. from before a reconnect) still says something.
+        assert_eq!(s.action_result(99, true, "").action, None);
+
+        // The daemon went away with one still pending.
+        assert!(s.fail_pending().is_some());
+        assert!(s.pending.is_empty());
+        assert_eq!(s.fail_pending(), None);
+
         // The preview demo still plays along.
         let mut p = ui();
-        assert_eq!(p.invite_friend("v"), Ok(()));
+        assert_eq!(p.invite_friend("v"), None);
         assert!(p.invited.contains("v"));
-        assert_eq!(p.add_friend("someone_new"), Ok(()));
+        assert_eq!(p.add_friend("someone_new"), Ok(None));
+        assert!(p.pending.is_empty());
+    }
+
+    fn live_picker(max_picks: u32, purpose: PickerPurpose, allowed: &[&str]) -> FriendPicker {
+        FriendPicker {
+            picker_id: 7,
+            game_pid: Some(1),
+            product_id: UNO_PRODUCT_ID,
+            allowed: allowed.iter().map(|s| s.to_string()).collect(),
+            max_picks,
+            purpose,
+        }
+    }
+
+    #[test]
+    fn live_picker_follows_the_game_request() {
+        let mut s = UiState::new(OverlayData::placeholder()).with_default_panels(VP);
+        s.open_live_picker(live_picker(1, PickerPurpose::Select, &[]), VP);
+        assert_eq!(s.picker_title(), "Choose a friend");
+        assert_eq!(s.max_picks(), 1);
+        s.toggle_pick("v");
+        s.toggle_pick("k");
+        assert_eq!(s.picks, ["k"], "one pick: the last click wins");
+        s.toggle_pick("n");
+        assert_eq!(s.picks, ["n"], "choosing (not inviting): offline friends can be picked");
+
+        let cmd = s.submit_picker(true, VP).unwrap();
+        assert_eq!(cmd, UiCommand::SubmitFriendPicker { action_id: 1, picker_id: 7, selected: vec!["n".into()] });
+        assert!(s.picker_sending());
+        assert_eq!(s.submit_picker(true, VP), None, "already sending");
+        assert!(s.layout.is_open(Panel::Picker), "stays up until the daemon closes it");
+        s.action_result(1, true, "Sent to the game");
+        s.close_picker(VP);
+        assert_eq!(s.picker, None);
+        assert_eq!(s.layout.open, [Panel::Friends, Panel::Challenges]);
+
+        // Inviting, limited to some friends: offline and disallowed friends can't be picked.
+        s.open_live_picker(live_picker(8, PickerPurpose::Invite, &["v", "k", "n"]), VP);
+        assert_eq!(s.picker_title(), "Invite to Rainbow Six Siege", "the placeholder's game title");
+        s.data.game_title = None;
+        assert_eq!(s.picker_title(), "Invite to UNO");
+        for id in ["v", "k", "n", "l"] {
+            s.toggle_pick(id);
+        }
+        assert_eq!(s.picks, ["v", "k"]);
+        // Cancel: an empty selection, and the picker closes at once.
+        let cmd = s.submit_picker(false, VP).unwrap();
+        assert_eq!(cmd, UiCommand::SubmitFriendPicker { action_id: 2, picker_id: 7, selected: vec![] });
+        assert!(!s.layout.is_open(Panel::Picker));
+
+        // The preview's picker has no daemon to answer.
+        let mut p = ui();
+        p.open_picker(VP);
+        assert_eq!(p.submit_picker(true, VP), None);
+        assert_eq!(p.picker_title(), "Invite to UNO");
+    }
+
+    #[test]
+    fn live_invites_are_answered_through_the_daemon() {
+        let mut s = UiState::new(OverlayData::placeholder());
+        // The preview's invite has no id: nothing to send.
+        assert_eq!(s.respond_invite(true), None);
+        s.data.invite = Some(crate::data::GameInvite { from: "k".into(), detail: "UNO".into(), joining: false, invite_id: Some(5) });
+        let cmd = s.respond_invite(true).unwrap();
+        assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 1, invite_id: 5, accept: true });
+        assert!(s.data.invite.as_ref().unwrap().joining);
+        assert_eq!(s.respond_invite(true), None, "already joining");
+        // It failed: the daemon keeps the invite open, so the card stays, ready for another try.
+        let out = s.action_result(1, false, "No game is connected to join Kestrel_9");
+        assert!(!out.ok);
+        assert!(!s.data.invite.as_ref().unwrap().joining, "spinner off");
+        let cmd = s.respond_invite(true).unwrap();
+        assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 2, invite_id: 5, accept: true });
+        let out = s.action_result(2, true, "Joining Kestrel_9");
+        assert!(out.ok);
+        assert_eq!(s.data.invite, None);
+
+        s.data.invite = Some(crate::data::GameInvite { from: "k".into(), detail: "UNO".into(), joining: false, invite_id: Some(6) });
+        let cmd = s.respond_invite(false).unwrap();
+        assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 3, invite_id: 6, accept: false });
+        assert!(!s.data.invite.as_ref().unwrap().joining, "declining shows no spinner");
+        // A decline closes the invite even when Ubisoft couldn't be told.
+        s.action_result(3, false, "Couldn't decline Kestrel_9’s invite: not connected");
+        assert_eq!(s.data.invite, None);
     }
 
     #[test]

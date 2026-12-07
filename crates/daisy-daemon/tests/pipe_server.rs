@@ -166,7 +166,7 @@ async fn do_stage(names: &PipeNames, pid: u32) {
     assert_eq!(out, ApiProcessOut::registered());
 
     let mut ipc = connect(&names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 33556736 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 33556736, ..Default::default() }), ..Default::default() }).await;
     let rsp: IpcRsp = recv(&mut ipc).await;
     let init = rsp.init.expect("InitRsp");
     assert_eq!(init.result, 1);
@@ -219,7 +219,7 @@ async fn full_launch_sequence_three_pipes() {
 async fn init_waits_for_game_start_login() {
     let s = start(Duration::from_millis(300));
     let mut ipc = connect(&s.names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     // Init arrives before game_start: the reply must wait for the login, not go out empty.
     let names = s.names.clone();
     tokio::spawn(async move { do_game_start(&names).await });
@@ -242,7 +242,7 @@ async fn handles_multi_stage_connections() {
     }
     assert_eq!(s.state.ipc_active(), 2, "both stages connected at once");
     for (c, id) in [(&mut a, 1u32), (&mut b, 2)] {
-        send(c, &IpcReq { init: Some(InitReq { product_id: 1843, pid: id, api_version: 1 }), ..Default::default() }).await;
+        send(c, &IpcReq { init: Some(InitReq { product_id: 1843, pid: id, api_version: 1, ..Default::default() }), ..Default::default() }).await;
         send(c, &IpcReq { product: Some(ProductReq { header: req_id_header(id) }), ..Default::default() }).await;
     }
     for (c, id) in [(&mut b, 2u32), (&mut a, 1)] {
@@ -353,7 +353,7 @@ async fn init_carries_the_demux_game_ticket() {
     let s = start_with(Duration::ZERO, Some(g.clone()));
     do_game_start(&s.names).await;
     let mut ipc = connect(&s.names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
     assert_eq!(init.ticket, "GAME_TICKET");
     assert_eq!(init.app.unwrap().app_id, UBI_APP_ID_SIEGE);
@@ -373,7 +373,7 @@ async fn init_falls_back_to_the_launcher_ticket_when_demux_fails() {
     let s = start_with(Duration::ZERO, Some(g.clone()));
     do_game_start(&s.names).await;
     let mut ipc = connect(&s.names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
     assert_eq!(init.ticket, "FAKE_TICKET");
     assert_eq!(g.calls.lock().unwrap().len(), 1);
@@ -387,7 +387,7 @@ async fn init_sends_and_creates_the_savegame_directory() {
     let s = start_custom(Duration::ZERO, move |st| st.with_launcher_dir(dir));
     do_game_start(&s.names).await;
     let mut ipc = connect(&s.names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
     let path = init.savegames.unwrap().path;
     // <launcher dir>/savegames/<Account.1>/<product>/ with forward slashes, like the real launcher.
@@ -404,7 +404,7 @@ async fn init_without_a_launcher_dir_sends_no_savegame_directory() {
     let s = start(Duration::ZERO);
     do_game_start(&s.names).await;
     let mut ipc = connect(&s.names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 1, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     assert!(recv::<IpcRsp>(&mut ipc).await.init.unwrap().savegames.is_none());
     s.stop.send(true).unwrap();
 }
@@ -473,7 +473,7 @@ async fn control_pipe_serves_snapshot_and_overlay_pushes() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let s = start(Duration::ZERO);
     let mut ipc = connect(&s.names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 31337, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid: 31337, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     do_game_start(&s.names).await;
     assert!(recv::<IpcRsp>(&mut ipc).await.init.is_some());
 
@@ -532,7 +532,7 @@ async fn preauthenticated_session_serves_a_non_steam_game() {
     let _task = tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
 
     let mut ipc = connect(&names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: UNO, pid: 4242, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: UNO, pid: 4242, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     let init = timeout(Duration::from_secs(5), recv::<IpcRsp>(&mut ipc)).await.expect("no wait for game_start").init.unwrap();
     assert_eq!(init.result, 1);
     assert_eq!(init.ticket, "UNO_GAME_TICKET");
@@ -583,7 +583,7 @@ async fn init_rsp_carries_the_app_id_from_demux() {
         let (stop, rx) = watch::channel(false);
         let _task = tokio::spawn(pipes::serve_all(names.clone(), state, rx, false));
         let mut ipc = connect(&names.ipc).await;
-        send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: product, pid: 1, api_version: 1 }), ..Default::default() }).await;
+        send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: product, pid: 1, api_version: 1, ..Default::default() }), ..Default::default() }).await;
         let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
         assert_eq!(init.app.map(|a| a.app_id).as_deref(), Some(want), "product {product}");
         stop.send(true).unwrap();
@@ -653,7 +653,7 @@ async fn preauthenticated_game_start_without_steam_succeeds() {
     assert!(state.game_start_seen());
 
     let mut ipc = connect(&names.ipc).await;
-    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: UNO, pid: 99, api_version: 1 }), ..Default::default() }).await;
+    send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: UNO, pid: 99, api_version: 1, ..Default::default() }), ..Default::default() }).await;
     let init = recv::<IpcRsp>(&mut ipc).await.init.unwrap();
     assert_eq!((init.ticket.as_str(), init.account.unwrap().profile_id.as_str()), ("UNO_GAME_TICKET", "prof-direct"));
     assert!(auth.calls.lock().unwrap().is_empty(), "no Steam sign-in attempted");

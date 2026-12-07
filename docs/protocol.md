@@ -319,8 +319,17 @@ L33–L90 (the real launcher, UNO started from it). daisy-daemon: `crates/daisy-
 
 **Messages used** (all fields proto2 `optional`/`required`; names in brackets are ours):
 - `Upstream {1: Req}`, `Downstream {1: Rsp, 2: Push}`. `Req`/`Rsp` share tags: `1 request_id`, `4` accept
-  friendship, `7` decline, `9` request friendship, `10` find, `13` SetGame, `18` SetActivityStatus, `22` Initialize
-  (others exist: blacklist, nicknames, favourites, join invites, `UbiTicketRefreshReq`).
+  friendship, `7` decline, `9` request friendship (deprecated), `10` find, `13` SetGame, `14` JoinGameInvitation,
+  `17` RequestFriendships, `18` SetActivityStatus, `20` DeclineGameInvite, `22` Initialize (others exist: blacklist,
+  nicknames, favourites, `UbiTicketRefreshReq`).
+- Actions: `AcceptFriendshipReq {1: Friend}` / `DeclineFriendshipReq {1: Friend}` → `{1: ok}`;
+  `RequestFriendshipsReq {1: [Friend]}` → `{1: [ok]}` (one bool per friend); `JoinGameInvitationReq {1: account_id_to,
+  3: Game, 2?: deprecated_product_name}` → `{1: ok}`; `DeclineGameInviteReq {1: account_id}` (the inviter) →
+  `{1: success}`. A `Friend` in a request carries only `account_id`.
+- `GameSession {1?: game_session_id (u64), 4?: game_session_id_v2, 2: game_session_data, 3: joinable, 5?: size,
+  6?: max_size}`, carried inside `Game.game_session` as its encoded bytes.
+- `PushJoinGameInvitation {1: JoinGameInvite {1: account_id_from, 3: Game, 2?: deprecated_product_name}}` (`Push.3`):
+  a friend invited us.
 - `InitializeReq {1: proto_version, 2?: Game, 4: activity_status, 5: ubi_ticket, 6: localization, 7: is_staging,
   8: sessiond_id}` (sic) → `InitializeRsp {1: success, 2: [Relationship]}`.
 - `Relationship {1: blacklisted, 2: Friend, 3: relation, 4: deprecated_change_id, 5: change_date}`;
@@ -368,10 +377,24 @@ codes only: never a ticket, session id or friend name. `DAISY_FRIENDS=off` disab
 friends don't see the account come online), waits 3 s after the last status push (15 s at most in all), prints the
 list on stdout, and disconnects. Only counts go to the log.
 
-**Open:** `SetActivityStatusReq` is from the schema and not yet captured on the wire. `UbiTicketRefreshReq` is not sent,
-so a connection that outlives its ticket relies on reconnecting with a refreshed session. Accept/decline/request
-friendship (`Req.4/7/9`) and game invites are not wired: live, the overlay's buttons say "Not wired yet" and change
-nothing (only `--preview` plays them out). `SetGameReq` with the running
+**Actions (daisy-daemon):** the overlay's accept / decline / add friend / invite buttons arrive as control-pipe actions
+(below) and go out on the open connection as `Req.4` / `Req.7` / `Req.17` / `Req.14` / `Req.20` with the next request
+id. The answer with that id settles it: `ok`/`success` `true` (for `RequestFriendshipsRsp`, every entry `true`) is
+success, anything else "refused". No answer within 20 s, the connection dropping first, or no connection at all fail
+it with a message for the toast; nothing is retried. The friends list itself changes only through Ubisoft's own pushes
+(`PushUpdatedRelationship`), never locally. Add friend first resolves the typed name with UbiServices
+`GET /v3/profiles?nameOnPlatform=<name>&platformType=uplay` (`Ubi-AppId`, `Ubi-SessionId`, `Authorization: Ubi_v1 t=…`;
+`404` or an empty `profiles` list = no such player; only a `uplay` profile whose `nameOnPlatform` matches exactly,
+ignoring case and surrounding spaces, counts — never a near match, since a friend request to the wrong person can't be
+taken back); ourselves and existing friends are refused before anything is sent. Behind the
+`ProfileLookup` trait (`profiles.rs`), so tests use a fake.
+
+**Open:** `SetActivityStatusReq` is from the schema and not yet captured on the wire, and **neither are any of the
+actions** (`Req.4/7/14/17/20`) or `PushJoinGameInvitation`: their tags and fields are the schema's, the request-id
+correlation is assumed to work as for `InitializeReq`. `Req.17` is used instead of the deprecated `Req.9`. The
+`/v3/profiles?nameOnPlatform` response was not captured either (its shape is the documented
+`{"profiles": [{"profileId", "userId", "platformType", "nameOnPlatform"}]}`). `UbiTicketRefreshReq` is not sent, so a
+connection that outlives its ticket relies on reconnecting with a refreshed session. `SetGameReq` with the running
 game is not sent yet. A second demux connection next to a running Ubisoft Connect for the same account may be closed
 with `MultipleLogin`; not tested.
 
@@ -409,6 +432,66 @@ daisy-daemon pushes `OverlayStateChangedPush` (`2` or `3`) to every `uplay_ipc` 
 (a command that changes nothing pushes nothing). A connection whose `InitRsp` goes out while the overlay is open is
 sent `2` right after it. If the last `daisy-app` client disconnects while the overlay is open, daisy-daemon pushes
 `3` itself, so the game never keeps a hidden cursor.
+
+`section` is `uplaydll.OverlaySection`: `0` Show, `1` Home, `2` Achievements, `3` Actions, `4` Chat, `5` Friends, `6`
+Party, `7` Rewards, `8` Shop, `9` ProductActivation, `10` PendingGameInvites, `11` Challenges, `12` GameOptions.
+`daisy-app` opens the matching panel (`2` Achievements, `4` Chat, `5`/`6`/`10` Friends, `7` Rewards, `11` Challenges,
+`12` Settings; the others just open the overlay). UNO's "invite friends" button sends section `5`: that only opens
+Friends; it is **not** a friend picker (those are below).
+
+## Friend pickers and game invites (`uplay_ipc`)
+Schema: `mg.protocol.uplaydll` (`proto_uplaydll/UplayDll.proto`), decoded from the `FileDescriptorProto` embedded in
+`uplay_r264.dll`; exact, not inferred. Types: `crates/daisy-daemon/src/social.rs`. **None of these exchanges has been
+captured from a real game yet:** the tags and fields are the schema's; when a game sends what, and what it does with
+our answer, is our reading of it.
+
+- **`Req.7 FriendsReq`:**
+  - `.5 ShowFriendSelectionUIReq {1: requestId, 2?: {1: [allowedAccountIds]}}` → `Rsp.4 FriendsRsp.7
+    ShowFriendSelectionUIRsp {1: requestId, 2?: success {1: accountId} | 3?: cancelled {} | 4?: emptyList {}}`. One
+    friend. `emptyList` at once if no friend (within `allowedAccountIds`, when given) exists.
+  - `.9 ShowInviteFriendsToGameUIReq {1: [allowedAccountIds]}`: no answer; the friends picked (up to 8) are invited
+    by us (`JoinGameInvitationReq`, as below).
+  - `.8 InviteFriendToGameReq {1: requestId, 2: accountId}` → `FriendsRsp.8 {1: requestId, 2: OperationResult}`.
+  - `.14 FriendsGameInviteAcceptReq {1?: inviteId, 2?: isAccepted}`: the game answering an invite we pushed.
+  - Pushes: `FriendsRsp.13 FriendsGameInvitePush {1?: inviteId, 2?: fromAccountId}`; `FriendsRsp.3
+    FriendsGameInviteAcceptedPush {1: GameSession {1: id (u64), 2: data, 3?: joinability}, 2: accountId}`.
+- **`Req.9 OverlayReq.7 OverlayShowFriendSelectionReq {1: requestId, 2: [userIds]}`** → `Rsp.6 OverlayRsp.6
+  OverlayShowFriendSelectionRsp {1: requestId, 2: OperationResult, 3: [selectedIds]}` (a cancel is `ok` with no ids).
+  Up to `len(userIds)` picks (8 if empty).
+- **`Req.24 MultiplayerReq`:** `.1 MultiplayerSessionSetReq {1: requestId, 2?: MultiplayerSession}`, `.2
+  MultiplayerInviteReq {1: requestId, 2: userId}`, `.4 MultiplayerInviteAnswerReq {1: requestId, 2: senderId,
+  3: isAccepted}` → `Rsp.16 MultiplayerRsp.1/.2/.3 {1: requestId, 2: OperationResult}`. Pushes `.4
+  MultiplayerInviteReceivedPush {1: senderId, 2: session}`, `.5 MultiplayerInviteAcceptedPush {1: senderId,
+  2: session}`. `MultiplayerSession {1: id (string), 2: joinability (1 Closed, 2 InviteOnly, 3 FriendsOnly, 4 Open),
+  3: size, 4: maxSize, 5?: internalData}`.
+- **`Req.5 SetGameSessionReq {1: GameSession}` / `Req.6 ClearGameSessionReq {}`**: the session friends join (no
+  answer). `GameSession.joinability`: `0` JoinableByFriends, `1` InviteOnly, `2` Closed.
+- `OperationResult`: `1` ok, `2` invalidArgument, `3` connectionError, `4` notFound, `8` unavailable, `9` declined,
+  `10` internalError, `11` unauthorized. `InitReq.9 subSystemMultiplayer` (bool).
+
+**daisy-daemon:**
+- *Pickers:* registers the request, tells `daisy-app` (`FriendPickerRequested`) and opens the in-game overlay. The
+  answer is whatever the overlay submits (`SubmitFriendPicker`), checked first: friends only, within the allowed list
+  and the pick limit; a refused submission leaves the picker open. It is cancelled (`cancelled` / empty selection) when
+  the last overlay client leaves, or 15 s after the request if no overlay is connected; dropped silently if the game's
+  connection closes.
+- *Our session:* `SetGameSessionReq` / `MultiplayerSessionSetReq` (answered `ok`) set it, `ClearGameSessionReq` clears it,
+  and so does the game connection that set it closing (later invites never point at a lobby that is gone). Every invite we send carries it in `Game.game_session` (`GameSession.id` → `game_session_id`, `data` →
+  `game_session_data`; a `MultiplayerSession`'s string `id` → `game_session_id_v2`, `internalData` →
+  `game_session_data`, plus `size`/`maxSize`; joinable unless `Closed`).
+- *Invites out:* `InviteFriendToGameReq`, `MultiplayerInviteReq`, the invite picker and the overlay's Invite button all
+  become `JoinGameInvitationReq {account_id_to, Game {uplay_id: <product>, game_session}}`; the game's answer maps
+  Ubisoft's: ok → `1`, no `friends_service` connection → `8` unavailable, connection dropped or no answer within 20 s →
+  `3` connectionError, refused → `10` internalError.
+- *Invites in:* `PushJoinGameInvitation` becomes `GameInviteReceived` (a newer invite from the same friend replaces
+  the older one). If it is for the running product, the game gets `FriendsGameInvitePush` (or
+  `MultiplayerInviteReceivedPush` on a connection whose `InitReq` set `subSystemMultiplayer`). Accepting (from the
+  overlay, `FriendsGameInviteAcceptReq` or `MultiplayerInviteAnswerReq`) hands the friend's session to every ready game
+  connection (`FriendsGameInviteAcceptedPush` / `MultiplayerInviteAcceptedPush`); declining sends `DeclineGameInviteReq`.
+  An accept is checked before anything happens: an invite for another product, or one accepted while no game is
+  connected, is refused with a message and stays open (it can be accepted once the game runs, or declined). A
+  successful accept, and any decline (even if Ubisoft couldn't be told), closes it (`GameInviteClosed`). A new account
+  session (the `friends_service` connection starting over) closes every open invite.
 
 ## In-game overlay (`uplay_overlay_ipc_pipe_`)
 Package `mg.protocol.overlay`; schema from the descriptor embedded in `overlay64.dll` (`proto_overlay/overlay.proto`).
@@ -453,10 +536,19 @@ No tickets, emails, CD keys or other secrets cross it. It is optional: if daisy-
 taken) or its accept loop fails, that is logged and the game pipes keep running without it.
 
 - **Daemon → app (`DaemonEvent`):**
-  - `Snapshot {session, active_game_pids, product_id, overlay_open, friends, requests, presence}`: first line on every
-    connection, and the answer to `RequestSnapshot` (also sent if the client falls behind, see below). `session` is
-    `{profile_id, display_name, username}` or `null` before sign-in. `friends`, `requests` and `presence` default to
-    `[]`, `[]` and `"Online"` when missing (older daemons).
+  - `Snapshot {session, active_game_pids, product_id, overlay_open, friends, requests, presence, pickers, invites}`:
+    first line on every connection, and the answer to `RequestSnapshot` (also sent if the client falls behind, see
+    below). `session` is `{profile_id, display_name, username}` or `null` before sign-in. `friends`, `requests`,
+    `presence`, `pickers` and `invites` default to `[]`, `[]`, `"Online"`, `[]` and `[]` when missing (older daemons).
+  - `FriendPickerRequested {picker}` / `FriendPickerClosed {picker_id}`: a game wants a friend picked; `picker` is
+    `{picker_id, game_pid?, product_id, allowed?: [profile_id], max_picks, purpose: "Select" | "Invite"}` (`allowed`
+    empty = any friend). Closed once answered, cancelled, or the game went away.
+  - `GameInviteReceived {invite}` / `GameInviteClosed {invite_id}`: `invite` is `{invite_id, from_profile_id,
+    from_name, product_id, product_name?}`.
+  - `ActionResult {action_id, action, ok, message}`: the answer to an action (below), sent **only to the client that
+    sent it**. `action` is the action's kind (`AcceptFriendRequest`, `DeclineFriendRequest`, `AddFriend`,
+    `SendGameInvite`, `RespondGameInvite`, `SubmitFriendPicker`); `message` is for people (a toast), e.g.
+    `"You and Corvid are now friends"` or `"Couldn't invite Vireo: Ubisoft didn't answer in time"`.
   - `FriendsUpdated {friends, requests}`: the friends list or a friend's status changed (only when something did).
     `friends`: `[{profile_id, display_name, presence, game?: {product_id, name?}, favorite?}]`, sorted online, in game,
     away, offline (favourites first, then by name); `presence` is `Online`, `Away`, `DoNotDisturb` or `Offline` (an
@@ -472,7 +564,40 @@ taken) or its accept loop fails, that is logged and the game pipes keep running 
   `daisy-app` on every reconnect) and `RefreshFriends` (reconnect `friends_service` for a fresh list). Lines that
   don't parse are logged (length only) and ignored; invalid UTF-8 is replaced, and lines over 64 KiB are dropped
   unbuffered. None of these disconnects the client.
+- **Actions (app → daemon), each answered by one `ActionResult` with its `action_id`** (chosen by the app; unique per
+  client): `AcceptFriendRequest {action_id, profile_id}`, `DeclineFriendRequest {action_id, profile_id}`,
+  `AddFriend {action_id, name}` (a Ubisoft name; looked up first), `SendGameInvite {action_id, profile_id}` (a friend,
+  to the running game), `RespondGameInvite {action_id, invite_id, accept}` and `SubmitFriendPicker {action_id,
+  picker_id, selected: [profile_id]}` (empty = cancel). Actions run concurrently; the client's other commands and
+  events keep flowing meanwhile. `daisy-app` answers an action itself (`ok: false`, "Not connected to daisy-daemon")
+  when it can't be sent.
 - A client that falls behind (more than 64 queued events) loses the queued events and gets a fresh `Snapshot` instead.
+- Logs on either side name only kinds, ids the daemon made up (`action_id`, `picker_id`, `invite_id`) and counts:
+  never a profile id, friend name or typed name.
+
+## Overlay auto-start (`daisy-app` from `daisy-daemon`)
+`crates/daisy-daemon/src/overlay_spawn.rs`. In both `serve` (launcher) and `run` modes, daisy-daemon starts
+`daisy-app.exe` while a game is connected on `uplay_ipc`, unless `DAISY_OVERLAY=off` (also `0`, `false`, `no`) or a UI
+is already connected to the control pipe. The exe is `DAISY_APP_EXE` if that names a file, else `daisy-app.exe` next to
+`daisy-daemon.exe`; with neither, nothing is started (logged once). A `daisy-app` the user started gets 1.5 s after
+daisy-daemon starts to reconnect before ours is launched. If ours exits while the game still runs, it is restarted
+after 1 s, then 2 s, then 4 s, and then left off for the rest of that game; a `daisy-app` that ran 30 s before exiting
+starts the count over, and so does each new game connection. A launch error is not retried until the next game.
+
+- It runs without a console window (`CREATE_NO_WINDOW`) and with `--daemon-pid <daemon pid>`; `daisy-app` then quits
+  when that process exits or when its control pipe closes after having connected.
+- It is created suspended (`CREATE_SUSPENDED`), put in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` held
+  only by daisy-daemon, and only then resumed, so there is no window in which it could escape: if daisy-daemon dies in
+  any way, Windows kills `daisy-app` with it. If the job can't be set up, the suspended process is terminated and the
+  launch counts as failed.
+- On a clean exit daisy-daemon stops its pipes (which makes `daisy-app` quit by itself), waits up to 3 s, then kills
+  whatever is left.
+
+`daisy-app` keeps its own settings (toasts, corner, FPS, HUD, hotkey, open panels and where they were dragged) in
+`%LOCALAPPDATA%\daisy\overlay-settings.json` (`DAISY_DATA_DIR` overrides the directory), written atomically
+(temporary file + rename) whenever they change, never mid-drag. A missing or corrupt file means defaults. If the
+saved hotkey can't be registered at startup (another app holds it), `Shift+F2` is used for that run but the saved
+choice is kept on disk and tried again next start; only picking a new hotkey in Settings replaces it.
 
 Example: `{"type":"OverlayShowRequested","section":1,"game_pid":7084}` ← daemon; `{"type":"SetOverlayOpen","open":true}` → daemon.
 

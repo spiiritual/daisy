@@ -17,7 +17,9 @@ use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::friends::FriendsState;
 use crate::overlay::OverlayRegistry;
+use crate::profiles::ProfileLookup;
 use crate::proto::*;
+use crate::social::SocialState;
 use crate::uplay_aux::{AuxState, DenuvoProvider};
 
 /// How long an `InitReq` waits for the `game_start` login before answering without a session.
@@ -88,6 +90,10 @@ pub struct AppState {
     aux: AuxState,
     /// Friends, requests and our presence (`crate::friends`).
     friends: FriendsState,
+    /// Friend pickers, game invites and the game's published session (`crate::social`).
+    social: SocialState,
+    /// Finds players by name for "Add friend"; `None`: adding friends by name is unavailable.
+    profiles: Option<Arc<dyn ProfileLookup>>,
 }
 
 /// One open `uplay_ipc` connection, as the rest of the daemon sees it.
@@ -98,6 +104,8 @@ struct IpcConn {
     pid: Option<u32>,
     /// `InitRsp` has gone out: only then does the connection get unprompted pushes.
     ready: bool,
+    /// Its `InitReq` set `subSystemMultiplayer`: invites go to it as `MultiplayerRsp` pushes.
+    multiplayer: bool,
 }
 
 /// How many control-pipe events may queue for a slow UI client before it is sent a fresh snapshot instead.
@@ -142,11 +150,50 @@ impl AppState {
             overlays: OverlayRegistry::default(),
             aux: AuxState::default(),
             friends: FriendsState::default(),
+            social: SocialState::default(),
+            profiles: None,
         }
     }
 
     pub fn product_id(&self) -> u32 {
         self.product_id
+    }
+
+    /// Look players up by name with `p` ("Add friend").
+    pub fn with_profiles(mut self, p: Arc<dyn ProfileLookup>) -> Self {
+        self.profiles = Some(p);
+        self
+    }
+
+    pub fn profiles(&self) -> Option<&Arc<dyn ProfileLookup>> {
+        self.profiles.as_ref()
+    }
+
+    /// Friend pickers, game invites and the game's published session.
+    pub fn social(&self) -> &SocialState {
+        &self.social
+    }
+
+    /// Push `rsp` to `uplay_ipc` connection `conn` (if it is still open).
+    pub(crate) fn push_to(&self, conn: u64, rsp: IpcRsp) {
+        if let Some(c) = lock(&self.ipc_conns).get(&conn) {
+            let _ = c.push.send(rsp);
+        }
+    }
+
+    /// Push to every ready `uplay_ipc` connection what `make(multiplayer)` builds for it; how many it went to.
+    pub(crate) fn push_ready(&self, make: impl Fn(bool) -> IpcRsp) -> usize {
+        lock(&self.ipc_conns).values().filter(|c| c.ready && c.push.send(make(c.multiplayer)).is_ok()).count()
+    }
+
+    /// How many `uplay_ipc` connections are ready for pushes (a game is connected and initialized).
+    pub(crate) fn ready_game_conns(&self) -> usize {
+        lock(&self.ipc_conns).values().filter(|c| c.ready).count()
+    }
+
+    /// The game pid of `uplay_ipc` connection `conn`, once it has sent `InitReq`.
+    pub(crate) fn ipc_conn_pid(&self, conn: u64) -> Option<u32> {
+        self.ipc_pid(conn)
     }
 
     /// Denuvo activation state (`uplay_aux_ipc_pipe_`).
@@ -175,7 +222,7 @@ impl AppState {
         self.events.subscribe()
     }
 
-    fn emit(&self, e: DaemonEvent) {
+    pub(crate) fn emit(&self, e: DaemonEvent) {
         // An error only means no UI is connected right now.
         let _ = self.events.send(e);
     }
@@ -190,6 +237,8 @@ impl AppState {
             friends: self.friends.friends(),
             requests: self.friends.requests(),
             presence: self.friends.presence(),
+            pickers: self.social.pickers(),
+            invites: self.social.invites(),
         }
     }
 
@@ -272,15 +321,18 @@ impl AppState {
     fn register_ipc(&self) -> (u64, mpsc::UnboundedReceiver<IpcRsp>) {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (push, rx) = mpsc::unbounded_channel();
-        lock(&self.ipc_conns).insert(id, IpcConn { push, pid: None, ready: false });
+        lock(&self.ipc_conns).insert(id, IpcConn { push, pid: None, ready: false, multiplayer: false });
         (id, rx)
     }
 
-    fn set_ipc_pid(&self, id: u64, pid: u32) {
+    fn set_ipc_pid(&self, id: u64, pid: u32, multiplayer: bool) {
         let mut conns = lock(&self.ipc_conns);
         let before = Self::pids(&conns);
         match conns.get_mut(&id) {
-            Some(c) => c.pid = Some(pid),
+            Some(c) => {
+                c.pid = Some(pid);
+                c.multiplayer = multiplayer;
+            }
             None => return,
         }
         let after = Self::pids(&conns);
@@ -599,6 +651,7 @@ impl Drop for IpcConnGuard {
     fn drop(&mut self) {
         // Dropping the push sender also ends the connection's push task.
         self.state.unregister_ipc(self.id);
+        self.state.drop_social_of(self.id);
     }
 }
 
@@ -634,8 +687,9 @@ where
             }
         };
         if let Some(init) = req.init {
-            tracing::info!(product = init.product_id, pid = init.pid, api_version = init.api_version, "InitReq");
-            state.set_ipc_pid(conn.id, init.pid);
+            let multiplayer = init.subsystem_multiplayer.unwrap_or(false);
+            tracing::info!(product = init.product_id, pid = init.pid, api_version = init.api_version, multiplayer, "InitReq");
+            state.set_ipc_pid(conn.id, init.pid, multiplayer);
             let session = state.wait_for_session().await;
             if session.is_none() {
                 tracing::error!("InitReq: no UbiServices session; replying with an empty account and ticket");
@@ -670,6 +724,19 @@ where
             let body = o.body.unwrap_or_default();
             tracing::debug!(req_id = body.req_id, kind = body.kind, "OverlayReq");
             reply(&w, &IpcRsp::overlay(body.req_id)).await?;
+        } else if let Some(sel) = req.overlay_show.as_ref().and_then(|o| o.friend_selection.clone()) {
+            tracing::info!(request_id = ?sel.request_id, users = sel.user_ids.len(), "OverlayShowFriendSelectionReq");
+            state.handle_overlay_friend_selection(conn.id, sel);
+        } else if let Some(f) = req.friends {
+            state.handle_ipc_friends(conn.id, f);
+        } else if let Some(m) = req.multiplayer {
+            state.handle_ipc_multiplayer(conn.id, m);
+        } else if let Some(s) = req.set_game_session {
+            tracing::info!(has_session = s.game_session.is_some(), "SetGameSessionReq");
+            state.social().set_game_session(conn.id, s.game_session.as_ref().map(crate::social::from_dll_session));
+        } else if req.clear_game_session.is_some() {
+            tracing::info!("ClearGameSessionReq");
+            state.social().set_game_session(conn.id, None);
         } else if let Some(o) = req.overlay_show {
             let body = o.req.unwrap_or_default();
             let game_pid = state.ipc_pid(conn.id);
@@ -726,6 +793,10 @@ impl Drop for ControlClientGuard {
         if *n == 0 && self.state.overlay_open() {
             tracing::warn!("last daisy-app client left with the overlay open; hiding it so the game gets the cursor back");
             self.state.set_overlay_open(false);
+        }
+        if *n == 0 {
+            // Nobody is left to answer them: the games waiting on a picker hear "cancelled" now.
+            self.state.cancel_all_pickers();
         }
     }
 }
@@ -797,16 +868,24 @@ where
     tracing::info!(clients = state.control_clients(), "daisy-app connected");
     // Subscribe before taking the snapshot, so nothing that happens in between is missed.
     let mut events = state.subscribe_events();
+    // Action results go to the client that asked, not to every client.
+    let (results_tx, mut results) = mpsc::unbounded_channel::<DaemonEvent>();
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = ControlLines::new(BufReader::new(r));
     send_event(&mut w, &state.snapshot()).await?;
     loop {
         tokio::select! {
-            // Both are cancel safe: a branch that loses the race loses no data.
+            // All are cancel safe: a branch that loses the race loses no data.
             line = lines.next_line() => match line? {
                 None => break,
                 Some(line) if line.trim().is_empty() => {}
                 Some(line) => match daisy_ipc::from_line::<UiCommand>(&line) {
+                    Ok(cmd) if cmd.action_id().is_some() => {
+                        let (st, tx) = (state.clone(), results_tx.clone());
+                        tokio::spawn(async move {
+                            let _ = tx.send(st.run_action(cmd).await);
+                        });
+                    }
                     Ok(UiCommand::SetOverlayOpen { open }) => {
                         state.set_overlay_open(open);
                     }
@@ -817,9 +896,12 @@ where
                             tracing::info!("RefreshFriends: no friends service running");
                         }
                     }
+                    // Every action command has an id, so it was taken by the first arm.
+                    Ok(_) => {}
                     Err(e) => tracing::warn!(len = line.len(), error = %e, "unreadable control command; ignored"),
                 },
             },
+            Some(ev) = results.recv() => send_event(&mut w, &ev).await?,
             ev = events.recv() => match ev {
                 Ok(e) => send_event(&mut w, &e).await?,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {

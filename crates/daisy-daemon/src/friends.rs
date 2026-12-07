@@ -19,7 +19,7 @@
 //! [`KEEP_ALIVE_INTERVAL`], and the driver ([`spawn`]) reconnects with back-off when it drops. Nothing here logs a
 //! ticket, a session id or a friend's name: only counts and result codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use daisy_ipc::{FriendGame, FriendInfo, FriendRequestInfo, PresenceStatus};
 use prost::Message;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::AccountSession;
 use crate::dmx::{service_push, DataMessage, DmxClient, DmxError, Progress, Session as DemuxSession};
@@ -101,10 +101,21 @@ pub struct FriendsDownstream {
 pub struct FriendsReq {
     #[prost(uint32, optional, tag = "1")]
     pub request_id: Option<u32>,
+    #[prost(message, optional, tag = "4")]
+    pub accept_friendship: Option<UserReq>,
+    #[prost(message, optional, tag = "7")]
+    pub decline_friendship: Option<UserReq>,
     #[prost(message, optional, tag = "13")]
     pub set_game: Option<SetGameReq>,
+    #[prost(message, optional, tag = "14")]
+    pub join_game_invitation: Option<JoinGameInvitationReq>,
+    /// `RequestFriendshipsReq {1: [Friend]}` (`Req.9` is the deprecated single-user form).
+    #[prost(message, optional, tag = "17")]
+    pub request_friendships: Option<RequestFriendshipsReq>,
     #[prost(message, optional, tag = "18")]
     pub set_activity_status: Option<SetActivityStatusReq>,
+    #[prost(message, optional, tag = "20")]
+    pub decline_game_invite: Option<DeclineGameInviteReq>,
     #[prost(message, optional, tag = "22")]
     pub initialize: Option<InitializeReq>,
 }
@@ -113,19 +124,107 @@ pub struct FriendsReq {
 pub struct FriendsRsp {
     #[prost(uint32, optional, tag = "1")]
     pub request_id: Option<u32>,
+    /// `AcceptFriendshipRsp {1: ok}`.
+    #[prost(message, optional, tag = "4")]
+    pub accept_friendship: Option<SuccessRsp>,
+    /// `DeclineFriendshipRsp {1: ok}`.
+    #[prost(message, optional, tag = "7")]
+    pub decline_friendship: Option<SuccessRsp>,
     #[prost(message, optional, tag = "13")]
     pub set_game: Option<SuccessRsp>,
+    /// `JoinGameInvitationRsp {1: ok}`.
+    #[prost(message, optional, tag = "14")]
+    pub join_game_invitation: Option<SuccessRsp>,
+    /// `RequestFriendshipsRsp {1: [ok]}` (one per user asked).
+    #[prost(message, optional, tag = "17")]
+    pub request_friendships: Option<RequestFriendshipsRsp>,
     #[prost(message, optional, tag = "18")]
     pub set_activity_status: Option<SuccessRsp>,
+    /// `DeclineGameInviteRsp {1: success}`.
+    #[prost(message, optional, tag = "20")]
+    pub decline_game_invite: Option<SuccessRsp>,
     #[prost(message, optional, tag = "22")]
     pub initialize: Option<InitializeRsp>,
 }
 
-/// `SetGameRsp` / `SetActivityStatusRsp`: `{1: success}`.
+/// Every `{1: ok | success}` response: `SetGameRsp`, `SetActivityStatusRsp`, `AcceptFriendshipRsp`,
+/// `DeclineFriendshipRsp`, `JoinGameInvitationRsp`, `DeclineGameInviteRsp`.
 #[derive(Clone, PartialEq, Message)]
 pub struct SuccessRsp {
     #[prost(bool, optional, tag = "1")]
     pub success: Option<bool>,
+}
+
+/// `AcceptFriendshipReq` / `DeclineFriendshipReq`: `{1: Friend}` (only `account_id` needed).
+#[derive(Clone, PartialEq, Message)]
+pub struct UserReq {
+    #[prost(message, optional, tag = "1")]
+    pub user: Option<Friend>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RequestFriendshipsReq {
+    #[prost(message, repeated, tag = "1")]
+    pub users: Vec<Friend>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct RequestFriendshipsRsp {
+    #[prost(bool, repeated, packed = "false", tag = "1")]
+    pub ok: Vec<bool>,
+}
+
+/// `JoinGameInvitationReq {1: account_id_to, 3: Game, 2?: deprecated_product_name}`.
+#[derive(Clone, PartialEq, Message)]
+pub struct JoinGameInvitationReq {
+    #[prost(string, optional, tag = "1")]
+    pub account_id_to: Option<String>,
+    #[prost(message, optional, tag = "3")]
+    pub game: Option<Game>,
+}
+
+/// `DeclineGameInviteReq {1: account_id}` (the inviter's).
+#[derive(Clone, PartialEq, Message)]
+pub struct DeclineGameInviteReq {
+    #[prost(string, optional, tag = "1")]
+    pub account_id: Option<String>,
+}
+
+/// `JoinGameInvite {1: account_id_from, 3: Game, 2?: deprecated_product_name}`, pushed as
+/// `Push.3 PushJoinGameInvitation {1: JoinGameInvite}`.
+#[derive(Clone, PartialEq, Message)]
+pub struct JoinGameInvite {
+    #[prost(string, optional, tag = "1")]
+    pub account_id_from: Option<String>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub deprecated_product_name: Option<Vec<u8>>,
+    #[prost(message, optional, tag = "3")]
+    pub game: Option<Game>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct PushJoinGameInvitation {
+    #[prost(message, optional, tag = "1")]
+    pub invite: Option<JoinGameInvite>,
+}
+
+/// `GameSession {1?: game_session_id, 4?: game_session_id_v2, 2: game_session_data, 3: joinable, 5?: size,
+/// 6?: max_size}`: what a friend needs to join us. Carried inside [`Game::game_session`] as its encoded bytes
+/// (wire-identical to the embedded message).
+#[derive(Clone, PartialEq, Message)]
+pub struct GameSession {
+    #[prost(uint64, optional, tag = "1")]
+    pub game_session_id: Option<u64>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub game_session_data: Option<Vec<u8>>,
+    #[prost(bool, optional, tag = "3")]
+    pub joinable: Option<bool>,
+    #[prost(string, optional, tag = "4")]
+    pub game_session_id_v2: Option<String>,
+    #[prost(uint32, optional, tag = "5")]
+    pub size: Option<u32>,
+    #[prost(uint32, optional, tag = "6")]
+    pub max_size: Option<u32>,
 }
 
 /// `InitializeReq`. Carries the UbiServices ticket and session id, so its `Debug` shows neither.
@@ -236,6 +335,8 @@ pub struct FriendsPush {
     pub updated_relationship: Option<PushUpdatedRelationship>,
     #[prost(message, optional, tag = "2")]
     pub updated_status: Option<PushUpdatedStatus>,
+    #[prost(message, optional, tag = "3")]
+    pub join_game_invitation: Option<PushJoinGameInvitation>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -324,7 +425,67 @@ pub fn set_activity_req(id: u32, activity: ActivityStatus) -> FriendsUpstream {
     })
 }
 
+fn user(profile_id: &str) -> Friend {
+    Friend { account_id: Some(profile_id.to_owned()), ..Default::default() }
+}
+
+/// The request that carries out `action`.
+pub fn action_req(id: u32, action: &FriendAction) -> FriendsUpstream {
+    let r = match action {
+        FriendAction::Accept { profile_id } => {
+            FriendsReq { accept_friendship: Some(UserReq { user: Some(user(profile_id)) }), ..Default::default() }
+        }
+        FriendAction::Decline { profile_id } => {
+            FriendsReq { decline_friendship: Some(UserReq { user: Some(user(profile_id)) }), ..Default::default() }
+        }
+        FriendAction::Request { profile_id } => {
+            FriendsReq { request_friendships: Some(RequestFriendshipsReq { users: vec![user(profile_id)] }), ..Default::default() }
+        }
+        FriendAction::InviteToGame { profile_id, game } => FriendsReq {
+            join_game_invitation: Some(JoinGameInvitationReq { account_id_to: Some(profile_id.clone()), game: Some(game.clone()) }),
+            ..Default::default()
+        },
+        FriendAction::DeclineGameInvite { profile_id } => FriendsReq {
+            decline_game_invite: Some(DeclineGameInviteReq { account_id: Some(profile_id.clone()) }),
+            ..Default::default()
+        },
+    };
+    request(id, r)
+}
+
+/// Whether a response answers an action, and if so whether it succeeded: `Some(true)` only for an explicit
+/// `ok`/`success`. `None`: not an action response (`SetGameRsp`, `SetActivityStatusRsp`, …).
+pub fn action_outcome(r: &FriendsRsp) -> Option<bool> {
+    let flag = |s: &Option<SuccessRsp>| s.as_ref().map(|s| s.success == Some(true));
+    flag(&r.accept_friendship)
+        .or_else(|| flag(&r.decline_friendship))
+        .or_else(|| flag(&r.join_game_invitation))
+        .or_else(|| flag(&r.decline_game_invite))
+        .or_else(|| r.request_friendships.as_ref().map(|f| !f.ok.is_empty() && f.ok.iter().all(|ok| *ok)))
+}
+
+/// A [`Game`] to invite friends to: `uplay_id`, its name if known, and the session the game published
+/// (`SetGameSessionReq` on `uplay_ipc`), if any.
+pub fn invite_game(product_id: u32, product_name: Option<&str>, session: Option<&GameSession>) -> Game {
+    Game {
+        uplay_id: Some(product_id),
+        game_session: session.map(Message::encode_to_vec),
+        product_name: product_name.map(|n| n.as_bytes().to_vec()),
+    }
+}
+
 // ───────────────────────────── presence mapping ─────────────────────────────
+
+/// The kind of an action, for logs (never its profile ids).
+pub fn action_name(a: &FriendAction) -> &'static str {
+    match a {
+        FriendAction::Accept { .. } => "AcceptFriendshipReq",
+        FriendAction::Decline { .. } => "DeclineFriendshipReq",
+        FriendAction::Request { .. } => "RequestFriendshipsReq",
+        FriendAction::InviteToGame { .. } => "JoinGameInvitationReq",
+        FriendAction::DeclineGameInvite { .. } => "DeclineGameInviteReq",
+    }
+}
 
 /// What we send for the presence the UI picked. `Offline` can't be picked; it means `Invisible`.
 pub fn activity_for(p: PresenceStatus) -> ActivityStatus {
@@ -363,7 +524,55 @@ pub enum FriendsEvent {
     Relationship(Relationship),
     /// Someone's status changed (`PushUpdatedStatus`).
     Status(Status),
+    /// A friend invited us to a game (`PushJoinGameInvitation`).
+    GameInvite(JoinGameInvite),
+    /// The answer to [`FriendsCommand::Action`] `id`.
+    ActionDone { id: u64, result: Result<(), ActionError> },
 }
+
+/// Something the user asked of `friends_service`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FriendAction {
+    /// `AcceptFriendshipReq` (`Req.4`).
+    Accept { profile_id: String },
+    /// `DeclineFriendshipReq` (`Req.7`).
+    Decline { profile_id: String },
+    /// `RequestFriendshipsReq` (`Req.17`) for one user.
+    Request { profile_id: String },
+    /// `JoinGameInvitationReq` (`Req.14`).
+    InviteToGame { profile_id: String, game: Game },
+    /// `DeclineGameInviteReq` (`Req.20`), naming the inviter.
+    DeclineGameInvite { profile_id: String },
+}
+
+/// Why a [`FriendAction`] didn't happen. The `Display` text is for people (overlay toasts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionError {
+    /// No `friends_service` connection is up right now.
+    NotConnected,
+    /// The connection dropped before Ubisoft answered.
+    ConnectionLost,
+    /// No answer within [`ACTION_TIMEOUT`].
+    TimedOut,
+    /// Ubisoft answered "not ok".
+    Rejected,
+}
+
+impl fmt::Display for ActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ActionError::NotConnected => "Not connected to Ubisoft friends right now",
+            ActionError::ConnectionLost => "The connection to Ubisoft friends dropped; try again",
+            ActionError::TimedOut => "Ubisoft didn't answer in time",
+            ActionError::Rejected => "Ubisoft refused it",
+        })
+    }
+}
+
+impl std::error::Error for ActionError {}
+
+/// How long a [`FriendAction`] waits for Ubisoft's answer.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, Default)]
 struct Entry {
@@ -399,6 +608,7 @@ impl FriendsBook {
                 self.relationship(r, &old);
             }
             FriendsEvent::Status(s) => self.status(s),
+            FriendsEvent::GameInvite(_) | FriendsEvent::ActionDone { .. } => {}
         }
     }
 
@@ -469,6 +679,21 @@ impl FriendsBook {
         (friends, requests)
     }
 
+    /// Everyone we have a name for, by profile id.
+    pub fn names(&self) -> HashMap<String, String> {
+        self.entries.iter().filter_map(|(id, e)| Some((id.clone(), e.name.clone()?))).collect()
+    }
+
+    /// What we call `profile_id` (nickname, else their name), if we know them.
+    pub fn name_of(&self, profile_id: &str) -> Option<String> {
+        self.entries.get(profile_id).and_then(|e| e.name.clone())
+    }
+
+    /// Whether `profile_id` is an accepted friend.
+    pub fn is_friend(&self, profile_id: &str) -> bool {
+        self.entries.get(profile_id).is_some_and(|e| !e.blacklisted && e.relation == Some(Relation::Friends))
+    }
+
     /// `(friends, incoming requests, sent requests, blocked)`, for logs.
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         let mut c = (0, 0, 0, 0);
@@ -488,12 +713,15 @@ impl FriendsBook {
 // ───────────────────────────── the provider ─────────────────────────────
 
 /// What the driver asks of a running friends connection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum FriendsCommand {
     /// Show us as this (`SetActivityStatusReq`).
     SetActivity(ActivityStatus),
     /// End this connection cleanly; the driver reconnects at once (a fresh `InitializeRsp`).
     Refresh,
+    /// Carry out `action`; answer with [`FriendsEvent::ActionDone`] `{id, ..}` once Ubisoft has (a connection that
+    /// ends first needn't: the driver fails what is outstanding).
+    Action { id: u64, action: FriendAction },
 }
 
 /// A friends connection: demux in production, a fake in tests.
@@ -555,11 +783,15 @@ fn push_event(p: FriendsPush) -> Option<FriendsEvent> {
     if let Some(r) = p.updated_relationship.and_then(|r| r.relationship) {
         return Some(FriendsEvent::Relationship(r));
     }
+    if let Some(i) = p.join_game_invitation.and_then(|j| j.invite) {
+        return Some(FriendsEvent::GameInvite(i));
+    }
     p.updated_status.and_then(|s| s.status).map(FriendsEvent::Status)
 }
 
-/// What to do with one service frame after initialization: `false` once the driver has gone away.
-fn handle_frame(frame: &[u8], events: &mpsc::UnboundedSender<FriendsEvent>) -> bool {
+/// What to do with one service frame after initialization: `false` once the driver has gone away. `actions` maps
+/// our outstanding request ids to the driver's action ids.
+fn handle_frame(frame: &[u8], events: &mpsc::UnboundedSender<FriendsEvent>, actions: &mut HashMap<u32, u64>) -> bool {
     match FriendsDownstream::decode(frame) {
         Ok(FriendsDownstream { push: Some(p), .. }) => match push_event(p) {
             Some(ev) => events.send(ev).is_ok(),
@@ -569,6 +801,12 @@ fn handle_frame(frame: &[u8], events: &mpsc::UnboundedSender<FriendsEvent>) -> b
             }
         },
         Ok(FriendsDownstream { response: Some(r), .. }) => {
+            let action = r.request_id.and_then(|rid| actions.remove(&rid));
+            if let Some(id) = action {
+                let ok = action_outcome(&r).unwrap_or(false);
+                tracing::info!(request_id = ?r.request_id, ok, "friends: action response");
+                return events.send(FriendsEvent::ActionDone { id, result: if ok { Ok(()) } else { Err(ActionError::Rejected) } }).is_ok();
+            }
             let set_game = r.set_game.and_then(|s| s.success);
             let set_activity = r.set_activity_status.and_then(|s| s.success);
             tracing::info!(request_id = ?r.request_id, ?set_game, ?set_activity, "friends: response");
@@ -652,6 +890,7 @@ impl FriendsProvider for DmxFriendsProvider {
         }));
         let start = tokio::time::Instant::now() + KEEP_ALIVE_INTERVAL;
         let mut keep_alive = tokio::time::interval_at(start, KEEP_ALIVE_INTERVAL);
+        let mut actions: HashMap<u32, u64> = HashMap::new();
 
         let result = 'conn: loop {
             // Service frames that arrived with the InitializeRsp (or before the split).
@@ -660,7 +899,7 @@ impl FriendsProvider for DmxFriendsProvider {
                 Err(e) => break Err(e),
             };
             for f in pending {
-                if !handle_frame(&f, &events) {
+                if !handle_frame(&f, &events, &mut actions) {
                     break 'conn Ok(());
                 }
             }
@@ -685,6 +924,15 @@ impl FriendsProvider for DmxFriendsProvider {
                     Some(FriendsCommand::SetActivity(a)) => {
                         tracing::info!(activity = ?a, request_id = next_id, "friends: SetActivityStatusReq");
                         if let Err(e) = write_frame(&mut w, &service_push(conn, &set_activity_req(next_id, a)).encode_to_vec()).await {
+                            break Err(e.into());
+                        }
+                        next_id = next_id.wrapping_add(1).max(3);
+                    }
+                    Some(FriendsCommand::Action { id, action }) => {
+                        // The kind only: no profile ids in the log.
+                        tracing::info!(action = action_name(&action), request_id = next_id, "friends: action request");
+                        actions.insert(next_id, id);
+                        if let Err(e) = write_frame(&mut w, &service_push(conn, &action_req(next_id, &action)).encode_to_vec()).await {
                             break Err(e.into());
                         }
                         next_id = next_id.wrapping_add(1).max(3);
@@ -715,6 +963,13 @@ struct Shared {
     requests: Vec<FriendRequestInfo>,
     presence: PresenceStatus,
     control: Option<mpsc::UnboundedSender<FriendsCommand>>,
+    /// A connection has initialized and not ended since.
+    connected: bool,
+    /// Our names for people (friends, requests, the sent and the blocked), from the last book published.
+    names: HashMap<String, String>,
+    /// Actions sent to the connection and not yet answered.
+    pending: HashMap<u64, oneshot::Sender<Result<(), ActionError>>>,
+    next_action: u64,
 }
 
 /// The friends part of [`AppState`]: the latest list (for snapshots) and the way to the running connection.
@@ -768,10 +1023,89 @@ impl FriendsState {
         lock(&self.shared).control.as_ref().is_some_and(|c| c.send(FriendsCommand::Refresh).is_ok())
     }
 
+    /// Whether a friends connection is up (initialized and not ended since).
+    pub fn connected(&self) -> bool {
+        lock(&self.shared).connected
+    }
+
+    /// Whether `profile_id` is in the friends list.
+    pub fn is_friend(&self, profile_id: &str) -> bool {
+        lock(&self.shared).friends.iter().any(|f| f.profile_id == profile_id)
+    }
+
+    /// Our name for `profile_id`, if we know them.
+    pub fn name_of(&self, profile_id: &str) -> Option<String> {
+        lock(&self.shared).names.get(profile_id).cloned()
+    }
+
+    /// Carry out `action` on the running connection and wait (at most [`ACTION_TIMEOUT`]) for Ubisoft's answer.
+    pub async fn perform(&self, action: FriendAction) -> Result<(), ActionError> {
+        let (rx, id) = {
+            let mut s = lock(&self.shared);
+            if !s.connected {
+                return Err(ActionError::NotConnected);
+            }
+            let Some(control) = s.control.clone() else { return Err(ActionError::NotConnected) };
+            s.next_action += 1;
+            let id = s.next_action;
+            let (tx, rx) = oneshot::channel();
+            // Registered before sending, so a connection that ends at once still fails it (see `fail_pending`).
+            s.pending.insert(id, tx);
+            if control.send(FriendsCommand::Action { id, action }).is_err() {
+                s.pending.remove(&id);
+                return Err(ActionError::NotConnected);
+            }
+            (rx, id)
+        };
+        match tokio::time::timeout(ACTION_TIMEOUT, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err(ActionError::ConnectionLost),
+            Err(_) => {
+                lock(&self.shared).pending.remove(&id);
+                Err(ActionError::TimedOut)
+            }
+        }
+    }
+
+    /// Answer action `id` (no-op if it already was, or timed out).
+    fn complete(&self, id: u64, result: Result<(), ActionError>) {
+        if let Some(tx) = lock(&self.shared).pending.remove(&id) {
+            let _ = tx.send(result);
+        }
+    }
+
+    /// Fail every outstanding action (the connection ended) and mark us disconnected.
+    fn disconnected(&self, why: ActionError) {
+        let pending: Vec<_> = {
+            let mut s = lock(&self.shared);
+            s.connected = false;
+            s.pending.drain().map(|(_, tx)| tx).collect()
+        };
+        for tx in pending {
+            let _ = tx.send(Err(why.clone()));
+        }
+    }
+
+    fn set_connected(&self) {
+        lock(&self.shared).connected = true;
+    }
+
+    fn set_names(&self, names: HashMap<String, String>) {
+        lock(&self.shared).names = names;
+    }
+
     fn attach(&self) -> mpsc::UnboundedReceiver<FriendsCommand> {
         let (tx, rx) = mpsc::unbounded_channel();
         lock(&self.shared).control = Some(tx);
         rx
+    }
+}
+
+/// A command that arrived while no connection was up: actions are answered "not connected" at once (a reconnect
+/// must not replay them later), the rest are already reflected in [`FriendsState`].
+fn reject_stale(state: &AppState, cmd: FriendsCommand) {
+    if let FriendsCommand::Action { id, .. } = cmd {
+        state.friends().complete(id, Err(ActionError::NotConnected));
     }
 }
 
@@ -801,9 +1135,12 @@ async fn drive(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>, mut com
                 return;
             }
         };
-        // Commands sent while disconnected are stale: the new connection initializes with the stored presence. (Drain
-        // first, then read it, so a presence picked in between still reaches the connection.)
-        while commands.try_recv().is_ok() {}
+        // Commands sent while disconnected are stale: the new connection initializes with the stored presence, and
+        // actions are answered "not connected". (Drain first, then read the presence, so one picked in between still
+        // reaches the connection.)
+        while let Ok(c) = commands.try_recv() {
+            reject_stale(&state, c);
+        }
         let activity = activity_for(state.friends().presence());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut book = FriendsBook::default();
@@ -816,28 +1153,32 @@ async fn drive(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>, mut com
                 tokio::select! {
                     r = &mut run => break Ended::Run(r),
                     Some(ev) = rx.recv() => {
-                        if matches!(ev, FriendsEvent::Relationships(_)) {
-                            initialized = true;
-                            up_since.get_or_insert_with(tokio::time::Instant::now);
-                        }
-                        book.apply(ev);
                         // Statuses arrive one push each right after initializing: publish once they've settled.
-                        while let Ok(ev) = rx.try_recv() {
-                            book.apply(ev);
+                        let mut changed = false;
+                        let mut next = Some(ev);
+                        while let Some(ev) = next {
+                            changed |= absorb(&state, &mut book, &mut initialized, ev);
+                            next = rx.try_recv().ok();
                         }
-                        let (friends, requests) = book.view();
-                        state.publish_friends(friends, requests);
+                        if initialized && up_since.is_none() {
+                            up_since = Some(tokio::time::Instant::now());
+                            state.friends().set_connected();
+                        }
+                        if changed {
+                            publish(&state, &book);
+                        }
                     }
                     r = sessions.changed() => break if r.is_err() { Ended::Stopped } else { Ended::NewSession },
                 }
             }
         };
+        let mut changed = false;
         while let Ok(ev) = rx.try_recv() {
-            book.apply(ev);
+            changed |= absorb(&state, &mut book, &mut initialized, ev);
         }
-        if initialized {
-            let (friends, requests) = book.view();
-            state.publish_friends(friends, requests);
+        state.friends().disconnected(ActionError::ConnectionLost);
+        if initialized && changed {
+            publish(&state, &book);
         }
         // Only a connection that stayed up a while earns a quick retry: a server that accepts and then kicks us
         // (e.g. `MultipleLogin`) keeps backing off.
@@ -846,7 +1187,11 @@ async fn drive(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>, mut com
         }
         match ended {
             Ended::Stopped => return,
-            Ended::NewSession => tracing::info!("friends: new session; reconnecting"),
+            Ended::NewSession => {
+                tracing::info!("friends: new session; reconnecting");
+                // Invites came to the old account session: they can't be answered from the new one.
+                state.drop_all_invites();
+            }
             Ended::Run(Ok(())) => tracing::info!("friends: reconnecting (refresh)"),
             Ended::Run(Err(e)) => {
                 tracing::warn!(error = %e, retry_in = ?delay, "friends: connection lost");
@@ -860,14 +1205,47 @@ async fn drive(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>, mut com
                         cmd = commands.recv() => match cmd {
                             None => return,
                             Some(FriendsCommand::Refresh) => break,
-                            // Already stored in `FriendsState`; the next connection initializes with it.
-                            Some(FriendsCommand::SetActivity(_)) => {}
+                            // A presence is already stored in `FriendsState` (the next connection initializes with
+                            // it); an action is answered "not connected".
+                            Some(c) => reject_stale(&state, c),
                         },
                     }
                 }
             }
         }
     }
+}
+
+/// Fold one connection event in: list changes into `book` (returns whether the list changed), action answers to
+/// their waiters, game invites to the overlay.
+fn absorb(state: &AppState, book: &mut FriendsBook, initialized: &mut bool, ev: FriendsEvent) -> bool {
+    match ev {
+        FriendsEvent::ActionDone { id, result } => {
+            state.friends().complete(id, result);
+            false
+        }
+        FriendsEvent::GameInvite(invite) => {
+            match invite.account_id_from.clone().filter(|id| !id.is_empty()) {
+                Some(from) => {
+                    let name = book.name_of(&from).unwrap_or_else(|| UNKNOWN_NAME.into());
+                    state.receive_game_invite(from, name, invite.game.unwrap_or_default());
+                }
+                None => tracing::warn!("friends: game invite without a sender; ignored"),
+            }
+            false
+        }
+        ev => {
+            *initialized |= matches!(ev, FriendsEvent::Relationships(_));
+            book.apply(ev);
+            true
+        }
+    }
+}
+
+fn publish(state: &AppState, book: &FriendsBook) {
+    let (friends, requests) = book.view();
+    state.friends().set_names(book.names());
+    state.publish_friends(friends, requests);
 }
 
 /// One look at the account's friends: connect (showing us as invisible, so friends don't see us come online), wait

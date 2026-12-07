@@ -14,8 +14,15 @@
 //! - `--screenshot <path.png>`: after `--screenshot-delay-ms <ms>` (default 1500) save a PNG of the overlay window
 //!   as it appears on screen, then exit. Live mode too (with `--open`), e.g. against
 //!   `cargo run -p daisy-app --example fake_friends_daemon`.
+//! - `--daemon-pid <pid>`: passed by `daisy-daemon` when it starts us for a game. We quit when that process exits or
+//!   its control pipe closes (after having connected), so no overlay outlives its daemon. (The daemon also keeps us in
+//!   a kill-on-close Job Object, for when it crashes.)
 //!
-//! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `RUST_LOG` the log filter (default `daisy_app=info`).
+//! Settings (toasts, corner, HUD, FPS, hotkey, open panels and where they were dragged) are kept in
+//! `%LOCALAPPDATA%\daisy\overlay-settings.json` (not in preview); see [`daisy_app::settings_store`].
+//!
+//! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `DAISY_DATA_DIR` the settings directory; `RUST_LOG`
+//! the log filter (default `daisy_app=info`).
 
 mod ui;
 
@@ -24,8 +31,9 @@ use std::time::Duration;
 
 use daisy_app::capture;
 use daisy_app::control::{self, ControlMsg};
-use daisy_app::hotkey::Hotkey;
+use daisy_app::hotkey::{Hotkey, HotkeySpec};
 use daisy_app::model::TriggerSource;
+use daisy_app::settings_store::SettingsStore;
 use daisy_app::state::Panel;
 use daisy_app::win32::{self, Hwnd};
 use daisy_ipc::UiCommand;
@@ -48,6 +56,7 @@ struct Args {
     toasts: bool,
     screenshot: Option<PathBuf>,
     screenshot_delay: Option<Duration>,
+    daemon_pid: Option<u32>,
 }
 
 fn parse_panel(s: &str) -> Option<Panel> {
@@ -76,6 +85,7 @@ fn parse_args() -> Args {
             "--panels" => a.panels = it.next().map(|v| v.split(',').filter_map(parse_panel).collect()),
             "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
             "--screenshot-delay-ms" => a.screenshot_delay = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis),
+            "--daemon-pid" => a.daemon_pid = it.next().and_then(|v| v.parse().ok()),
             other => tracing::warn!("ignoring unknown argument {other:?}"),
         }
     }
@@ -98,7 +108,13 @@ fn main() {
         .init();
 
     let args = parse_args();
-    let opts = LaunchOptions { preview: args.preview };
+    // Saved settings (live only: the preview always starts from its demo state and saves nothing).
+    let store = if args.preview { None } else { SettingsStore::default_path().map(SettingsStore::new) };
+    let saved = store.as_ref().and_then(SettingsStore::load);
+    if let Some(s) = &store {
+        tracing::info!(found = saved.is_some(), "overlay settings: {}", s.path().display());
+    }
+    let daemon_pid = args.daemon_pid.filter(|_| !args.preview);
 
     // Control pipe client on its own thread + tokio runtime (not in preview: no daemon, nothing sent to a game).
     let (control_tx, control_rx) = unbounded_channel::<ControlMsg>();
@@ -114,26 +130,60 @@ fn main() {
         Some(command_tx)
     };
 
-    // The global hotkey on its own message-loop thread.
+    // The global hotkey on its own message-loop thread: the saved one, else (or if it can't be had) Shift+F2.
     let (hotkey_tx, hotkey_rx) = unbounded_channel::<()>();
-    let hotkey = {
+    let wanted = saved.as_ref().and_then(|s| s.hotkey_spec()).unwrap_or_else(HotkeySpec::shift_f2);
+    let register = |spec: &HotkeySpec| {
         let tx = hotkey_tx.clone();
-        match Hotkey::register_shift_f2(move || {
+        Hotkey::register(spec, move || {
             let _ = tx.send(());
-        }) {
-            Ok(h) => {
-                tracing::info!("Shift+F2 registered");
-                Some(h)
+        })
+    };
+    let (hotkey, hotkey_spec) = match register(&wanted) {
+        Ok(h) => {
+            tracing::info!(hotkey = %wanted.label(), "overlay hotkey registered");
+            (Some(h), Some(wanted))
+        }
+        Err(e) if wanted != HotkeySpec::shift_f2() => {
+            tracing::warn!("{e}; falling back to Shift+F2");
+            match register(&HotkeySpec::shift_f2()) {
+                Ok(h) => (Some(h), Some(HotkeySpec::shift_f2())),
+                Err(e) => {
+                    tracing::error!("{e} (is another daisy-app running?); the overlay can still open from the game");
+                    (None, None)
+                }
             }
-            Err(e) => {
-                tracing::error!("{e} (is another daisy-app running?); the overlay can still open from the game");
-                None
-            }
+        }
+        Err(e) => {
+            tracing::error!("{e} (is another daisy-app running?); the overlay can still open from the game");
+            (None, None)
         }
     };
     if args.open && !args.preview {
         let _ = hotkey_tx.send(());
     }
+
+    // Started by daisy-daemon: quit when it exits (the control pipe closing is the other signal; see the model).
+    let (quit_tx, quit_rx) = unbounded_channel::<()>();
+    if let Some(pid) = daemon_pid {
+        tracing::info!(pid, "started by daisy-daemon; quitting with it");
+        let spawned = std::thread::Builder::new().name("daisy-daemon-watch".into()).spawn(move || {
+            match win32::wait_for_process_exit(pid) {
+                Ok(()) => {
+                    tracing::info!(pid, "daisy-daemon exited");
+                    let _ = quit_tx.send(());
+                }
+                Err(e) => tracing::warn!(pid, error = %e, "cannot watch daisy-daemon; relying on its control pipe"),
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "cannot start the daisy-daemon watcher");
+        }
+    } else {
+        drop(quit_tx);
+    }
+
+    let opts = LaunchOptions { preview: args.preview, store, saved, hotkey: hotkey_spec, quit_with_daemon: daemon_pid.is_some() };
 
     gpui_platform::application().run(move |cx: &mut App| {
         ui::bind_keys(cx);
@@ -176,6 +226,15 @@ fn main() {
                         if alive.is_err() {
                             break;
                         }
+                    }
+                })
+                .detach();
+
+                // The daemon that started us exited → quit.
+                cx.spawn_in(window, async move |this, cx| {
+                    let mut rx: UnboundedReceiver<()> = quit_rx;
+                    if rx.recv().await.is_some() {
+                        let _ = this.update_in(cx, |this, _window, cx| this.quit(cx));
                     }
                 })
                 .detach();

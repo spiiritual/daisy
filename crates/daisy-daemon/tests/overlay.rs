@@ -80,7 +80,7 @@ impl Game {
     }
 
     async fn init(&mut self, pid: u32) {
-        self.send_raw(&IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 1 }), ..Default::default() }.encode_to_vec()).await;
+        self.send_raw(&IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 1, ..Default::default() }), ..Default::default() }.encode_to_vec()).await;
         let rsp = IpcRsp::decode(self.recv_raw().await.as_slice()).unwrap();
         assert!(rsp.init.is_some(), "InitRsp");
     }
@@ -155,6 +155,8 @@ async fn overlay_show_req_replies_and_notifies_the_ui() {
             friends: vec![],
             requests: vec![],
             presence: daisy_ipc::PresenceStatus::Online,
+            pickers: vec![],
+            invites: vec![],
         }
     );
 
@@ -180,7 +182,7 @@ async fn overlay_show_req_before_init_has_no_pid_and_works_without_a_ui() {
     assert_eq!(game.recv_raw().await, unhex(SHOW_RSP));
 
     let (mut ui, _) = Ui::connect(&st).await;
-    game.send_raw(&IpcReq { overlay_show: Some(OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983041, section: 4 }) }), ..Default::default() }.encode_to_vec()).await;
+    game.send_raw(&IpcReq { overlay_show: Some(OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983041, section: 4 }), ..Default::default() }), ..Default::default() }.encode_to_vec()).await;
     assert_eq!(IpcRsp::decode(game.recv_raw().await.as_slice()).unwrap(), IpcRsp::overlay_show(983041));
     assert_eq!(ui.event().await, DaemonEvent::OverlayShowRequested { section: 4, game_pid: None });
 }

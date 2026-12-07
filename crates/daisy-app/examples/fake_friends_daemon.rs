@@ -82,6 +82,10 @@ impl FriendsProvider for Demo {
         }
         while let Some(c) = commands.recv().await {
             println!("friends connection got {c:?}");
+            // Accept, decline, add and invite all "succeed", so the overlay's toasts can be tried out.
+            if let FriendsCommand::Action { id, .. } = &c {
+                let _ = events.send(FriendsEvent::ActionDone { id: *id, result: Ok(()) });
+            }
             if c == FriendsCommand::Refresh {
                 break;
             }

@@ -25,9 +25,13 @@ pub mod lifecycle;
 pub mod manifest;
 pub mod overlay;
 pub mod overlay_proto;
+#[cfg(windows)]
+pub mod overlay_spawn;
 pub mod pipes;
+pub mod profiles;
 pub mod proto;
 pub mod runtime;
+pub mod social;
 pub mod uninstall;
 pub mod uplay_aux;
 pub mod verify;
