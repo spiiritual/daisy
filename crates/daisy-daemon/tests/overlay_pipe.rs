@@ -89,7 +89,7 @@ impl Dll {
 async fn game(st: &Arc<AppState>, pid: u32) -> DuplexStream {
     let (mut client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(handle_ipc(server, st.clone()));
-    let init = IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 1 }), ..Default::default() };
+    let init = IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 1, ..Default::default() }), ..Default::default() };
     write_frame(&mut client, &init.encode_to_vec()).await.unwrap();
     assert!(IpcRsp::decode(recv(&mut client).await.as_slice()).unwrap().init.is_some());
     client

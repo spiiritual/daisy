@@ -20,6 +20,9 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe
 # (gpui_windows here) and turns on gpui's `windows-manifest` (per-monitor DPI awareness).
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4" }
 raw-window-handle = "0.6"
+# Overlay settings file (`settings_store`).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
@@ -41,3 +44,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 # End-to-end tests: the real daemon state + control pipe handler (with fake Ubisoft providers) → this crate's client.
 daisy-daemon = { path = "../daisy-daemon" }
 async-trait = "0.1"
+prost = "0.13"
+tempfile = "3"

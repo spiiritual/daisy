@@ -35,7 +35,8 @@ pub fn resolve_pipe_name() -> String {
 /// game the overlay is hidden), so after a reconnect we re-send `SetOverlayOpen { open: true }` if it is still up.
 /// Likewise the last `SetPresence` is re-sent on every connect (a restarted daemon starts out `Online`). Commands
 /// sent while disconnected are otherwise dropped (`RequestSnapshot` / `RefreshFriends` are moot: every connect gets a
-/// snapshot).
+/// snapshot), except that an action (accept, invite, …) that can't be sent is answered at once with a failed
+/// `ActionResult`, so the UI never waits on it.
 pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut commands: UnboundedReceiver<UiCommand>) {
     let mut overlay_open = false;
     let mut presence = None;
@@ -54,7 +55,13 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                     match commands.try_recv() {
                         Ok(UiCommand::SetOverlayOpen { open }) => overlay_open = open,
                         Ok(UiCommand::SetPresence { status }) => presence = Some(status),
-                        Ok(UiCommand::RequestSnapshot | UiCommand::RefreshFriends) => {}
+                        Ok(cmd) => {
+                            if let Some(failed) = unsent(&cmd) {
+                                if events.send(failed).is_err() {
+                                    return;
+                                }
+                            }
+                        }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => return,
                     }
@@ -89,12 +96,7 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                         match daisy_ipc::from_line::<DaemonEvent>(&line) {
                             Ok(ev) => {
                                 // Friends' names and ids stay out of the log: counts only.
-                                match &ev {
-                                    DaemonEvent::Snapshot { friends, requests, .. } | DaemonEvent::FriendsUpdated { friends, requests } => {
-                                        tracing::debug!(friends = friends.len(), requests = requests.len(), "daemon event (friends)")
-                                    }
-                                    _ => tracing::debug!(?ev, "daemon event"),
-                                }
+                                log_event(&ev);
                                 if events.send(ControlMsg::Event(ev)).is_err() {
                                     return;
                                 }
@@ -117,6 +119,11 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                         _ => {}
                     }
                     connected = send(&mut write_half, &cmd).await;
+                    if !connected {
+                        if let Some(failed) = unsent(&cmd) {
+                            let _ = events.send(failed);
+                        }
+                    }
                 }
             }
         }
@@ -129,6 +136,40 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
     }
 }
 
+/// Friends' names and ids stay out of the log: counts and kinds only.
+fn log_event(ev: &DaemonEvent) {
+    match ev {
+        DaemonEvent::Snapshot { friends, requests, pickers, invites, .. } => tracing::debug!(
+            friends = friends.len(),
+            requests = requests.len(),
+            pickers = pickers.len(),
+            invites = invites.len(),
+            "daemon snapshot"
+        ),
+        DaemonEvent::FriendsUpdated { friends, requests } => {
+            tracing::debug!(friends = friends.len(), requests = requests.len(), "daemon event (friends)")
+        }
+        DaemonEvent::FriendPickerRequested { picker } => {
+            tracing::debug!(picker_id = picker.picker_id, max_picks = picker.max_picks, purpose = ?picker.purpose, "friend picker requested")
+        }
+        DaemonEvent::GameInviteReceived { invite } => {
+            tracing::debug!(invite_id = invite.invite_id, product_id = invite.product_id, "game invite received")
+        }
+        DaemonEvent::ActionResult { action_id, action, ok, .. } => tracing::debug!(action_id, ?action, ok, "action result"),
+        _ => tracing::debug!(?ev, "daemon event"),
+    }
+}
+
+/// The failed `ActionResult` for an action command that never reached the daemon (`None`: not an action).
+pub fn unsent(cmd: &UiCommand) -> Option<ControlMsg> {
+    Some(ControlMsg::Event(DaemonEvent::ActionResult {
+        action_id: cmd.action_id()?,
+        action: cmd.action_kind()?,
+        ok: false,
+        message: "Not connected to daisy-daemon".into(),
+    }))
+}
+
 async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, cmd: &UiCommand) -> bool {
     let line = match daisy_ipc::to_line(cmd) {
         Ok(l) => l,
@@ -139,7 +180,11 @@ async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, cmd: &UiCommand) -> bool {
     };
     match w.write_all(line.as_bytes()).await {
         Ok(()) => {
-            tracing::debug!(?cmd, "sent UiCommand");
+            // Kinds only: actions carry profile ids and typed names.
+            match (cmd.action_id(), cmd.action_kind()) {
+                (Some(action_id), Some(kind)) => tracing::debug!(action_id, ?kind, "sent action"),
+                _ => tracing::debug!(?cmd, "sent UiCommand"),
+            }
             true
         }
         Err(e) => {

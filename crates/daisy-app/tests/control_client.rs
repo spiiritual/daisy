@@ -54,6 +54,8 @@ async fn forwards_events_and_commands_and_reconnects() {
         friends: vec![],
         requests: vec![],
         presence: PresenceStatus::Online,
+        pickers: vec![],
+        invites: vec![],
     };
     w.write_all(daisy_ipc::to_line(&snap).unwrap().as_bytes()).await.unwrap();
     w.write_all(b"\r\nnot json\n").await.unwrap(); // blank and junk lines are skipped

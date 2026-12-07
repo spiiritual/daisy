@@ -20,10 +20,11 @@ use std::time::{Duration, Instant};
 
 use daisy_app::data::OverlayData;
 use daisy_app::hotkey::{Hotkey, HotkeyReject, HotkeySpec, Mods};
-use daisy_app::model::{Intent, OverlayModel, TriggerSource};
-use daisy_app::state::{self, AddFriendError, Panel, Rect, Toast, ToastKind, UiState, Vec2};
+use daisy_app::model::{self, Intent, OverlayModel, TriggerSource};
+use daisy_app::settings_store::{Persisted, SettingsStore};
+use daisy_app::state::{self, Panel, PendingAction, Rect, Toast, ToastKind, UiState, Vec2};
 use daisy_app::win32::{self, Hwnd};
-use daisy_ipc::UiCommand;
+use daisy_ipc::{FriendPicker, GameInviteInfo, UiCommand};
 use gpui::{
     actions, canvas, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Point, Pixels, ScrollHandle, Subscription, WeakEntity, Window,
@@ -75,6 +76,13 @@ pub struct Inputs {
 pub struct LaunchOptions {
     /// Standalone demo: no daemon connection, placeholder data everywhere, a painted game backdrop.
     pub preview: bool,
+    /// Where settings are saved (`None`: not saved, e.g. the preview), and what was loaded from there.
+    pub store: Option<SettingsStore>,
+    pub saved: Option<Persisted>,
+    /// The hotkey actually registered at startup (the saved one, or `Shift+F2` if that failed).
+    pub hotkey: Option<HotkeySpec>,
+    /// Started by `daisy-daemon` (`--daemon-pid`): quit when it goes away.
+    pub quit_with_daemon: bool,
 }
 
 pub struct Overlay {
@@ -105,6 +113,11 @@ pub struct Overlay {
     friends_rev: u64,
     /// The user picked a presence in this run: from then on it is ours, not the daemon's snapshot.
     presence_picked: bool,
+    /// The `OverlayModel::invites_rev` last copied into `ui`.
+    invites_rev: u64,
+    /// Where settings are saved, and what was last written (or loaded), so unchanged settings aren't rewritten.
+    store: Option<SettingsStore>,
+    last_saved: Option<Persisted>,
     _subs: Vec<Subscription>,
 }
 
@@ -132,7 +145,7 @@ impl Overlay {
     ) -> Self {
         // Placeholder data (and its pinned challenge, FPS counter, ...) only in the preview demo: over a real game the
         // closed layer must stay empty until real toasts / pins exist.
-        let ui = if opts.preview {
+        let mut ui = if opts.preview {
             let mut ui = UiState::preview();
             ui.data.fps = Some(144);
             ui
@@ -140,6 +153,13 @@ impl Overlay {
             UiState::new(OverlayData::default())
         }
         .with_default_panels(vp);
+        if let Some(saved) = &opts.saved {
+            saved.apply(&mut ui, vp);
+        }
+        if let Some(h) = &opts.hotkey {
+            ui.settings.hotkey = h.clone();
+        }
+        let last_saved = opts.store.as_ref().map(|_| Persisted::capture(&ui));
         let first_thread = ui.data.threads.first().map(|t| t.name.clone()).unwrap_or_default();
         let inputs = Inputs {
             friend_search: cx.new(|cx| TextInput::new("Search friends", cx)),
@@ -179,7 +199,7 @@ impl Overlay {
         .detach();
 
         Overlay {
-            model: OverlayModel::default(),
+            model: OverlayModel { quit_with_daemon: opts.quit_with_daemon, ..Default::default() },
             ui,
             hwnd,
             focus: cx.focus_handle(),
@@ -199,8 +219,34 @@ impl Overlay {
             chat_scroll: ScrollHandle::new(),
             friends_rev: 0,
             presence_picked: false,
+            invites_rev: 0,
+            store: opts.store.clone(),
+            last_saved,
             _subs: subs,
         }
+    }
+
+    /// Save the settings if they changed since the last save. Called after renders, never mid-drag.
+    fn persist(&mut self) {
+        let Some(store) = &self.store else { return };
+        let now = Persisted::capture(&self.ui);
+        if self.last_saved.as_ref() == Some(&now) {
+            return;
+        }
+        match store.save(&now) {
+            Ok(()) => tracing::debug!("overlay settings saved"),
+            // Not retried until something else changes.
+            Err(e) => tracing::warn!(error = %e, "cannot save the overlay settings"),
+        }
+        self.last_saved = Some(now);
+    }
+
+    /// The daemon that started us is gone: put the game back in front and exit.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        tracing::info!("daisy-daemon is gone; daisy-app quits with it");
+        self.persist();
+        self.close(cx);
+        cx.quit();
     }
 
     pub fn hwnd(&self) -> Hwnd {
@@ -222,8 +268,39 @@ impl Overlay {
     pub fn handle_intent(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         match intent {
             Intent::None => {}
-            Intent::Open { source, game_pid } => self.open(source, game_pid, window, cx),
+            Intent::Open { source, game_pid } => {
+                self.open(source, game_pid, window, cx);
+                if let TriggerSource::InGame { section } = source {
+                    if let Some(p) = model::panel_for_section(section) {
+                        self.show_panel(p);
+                    }
+                }
+            }
             Intent::Close => self.close(cx),
+            Intent::ShowPanel(p) => {
+                self.show_panel(p);
+                cx.notify();
+            }
+            Intent::ShowPicker(picker) => self.show_live_picker(picker, window, cx),
+            Intent::PickerClosed(id) => {
+                if self.ui.picker.as_ref().is_some_and(|p| p.picker_id == id) {
+                    self.ui.close_picker(self.vp);
+                    self.close(cx);
+                }
+            }
+            Intent::InviteReceived(invite) => self.invite_received(&invite, cx),
+            Intent::ActionResult { action_id, action: _, ok, message } => self.action_result(action_id, ok, &message, cx),
+            Intent::ConnectionLost => {
+                if let Some(t) = self.ui.fail_pending() {
+                    self.push_toast(t, true, cx);
+                }
+                // The daemon cancels its pickers when its UI goes away.
+                if self.ui.picker.is_some() {
+                    self.ui.close_picker(self.vp);
+                    self.close(cx);
+                }
+            }
+            Intent::Quit => self.quit(cx),
         }
         // Game pids / session may have changed what the closed layer shows.
         self.sync_closed_layer(cx);
@@ -285,7 +362,13 @@ impl Overlay {
         self.end_hotkey_capture(None, cx);
         self.drag = None;
         if self.ui.layout.is_open(Panel::Picker) {
-            self.ui.close_picker(self.vp);
+            // A live picker closed with the overlay is a cancel, which the game hears about.
+            match self.ui.submit_picker(false, self.vp) {
+                Some(cmd) => self.send(cmd),
+                None => {
+                    self.ui.close_picker(self.vp);
+                }
+            }
         }
         let keep = self.closed_layer_has_content();
         self.closed_layer_shown = keep;
@@ -386,7 +469,36 @@ impl Overlay {
         }
     }
 
+    /// The daemon relayed a game's picker request: show it over the game (only live; the preview has no daemon).
+    fn show_live_picker(&mut self, picker: FriendPicker, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview {
+            return;
+        }
+        let game_pid = picker.game_pid;
+        self.ui.open_live_picker(picker, self.vp);
+        self.bump_panel(Panel::Picker);
+        self.inputs.picker_search.update(cx, |i, cx| i.clear(cx));
+        if self.model.open {
+            cx.notify();
+        } else {
+            self.open(TriggerSource::InGame { section: 5 }, game_pid, window, cx);
+        }
+    }
+
     fn finish_picker(&mut self, send: bool, cx: &mut Context<Self>) {
+        if self.ui.picker.is_some() {
+            // Live: the daemon answers the game. A send keeps the picker up until it says it's done; a cancel
+            // closes it (and the overlay) at once.
+            if let Some(cmd) = self.ui.submit_picker(send, self.vp) {
+                self.send(cmd);
+            }
+            if send {
+                cx.notify();
+            } else {
+                self.close(cx);
+            }
+            return;
+        }
         let names = self.ui.close_picker(self.vp);
         self.close(cx);
         if send && !names.is_empty() {
@@ -542,7 +654,14 @@ impl Overlay {
     /// Copy the daemon's friends, requests and presence (from the control pipe) into what the panels show. Not in
     /// preview: that keeps its placeholder friends.
     pub fn sync_live(&mut self) {
-        if self.preview || self.model.friends_rev == self.friends_rev {
+        if self.preview {
+            return;
+        }
+        if self.model.invites_rev != self.invites_rev {
+            self.invites_rev = self.model.invites_rev;
+            daisy_app::live::apply_invites(&mut self.ui, &self.model.invites);
+        }
+        if self.model.friends_rev == self.friends_rev {
             return;
         }
         self.friends_rev = self.model.friends_rev;
@@ -550,6 +669,29 @@ impl Overlay {
         if let Some(p) = self.model.presence.filter(|_| !self.presence_picked) {
             self.ui.presence = daisy_app::live::presence_from_ipc(p);
         }
+    }
+
+    /// A friend invited us to a game (the invite card itself comes from [`Overlay::sync_live`]).
+    fn invite_received(&mut self, invite: &GameInviteInfo, cx: &mut Context<Self>) {
+        let game = invite.product_name.clone().unwrap_or_else(|| "their game".into());
+        let t = Toast::new(ToastKind::Invite, format!("{} invited you", invite.from_name), game).with_friend(invite.from_profile_id.clone());
+        self.push_toast(t, false, cx);
+    }
+
+    /// The daemon answered one of our actions: say how it went.
+    fn action_result(&mut self, action_id: u64, ok: bool, message: &str, cx: &mut Context<Self>) {
+        let outcome = self.ui.action_result(action_id, ok, message);
+        match outcome.action {
+            // A cancelled picker needs no toast.
+            Some(PendingAction::Picker { picked: 0, .. }) if ok => {}
+            // Joining: hand the screen back to the game, which takes it from here.
+            Some(PendingAction::RespondInvite { accept: true, .. }) if ok => {
+                self.close(cx);
+                self.push_toast(outcome.toast, true, cx);
+            }
+            _ => self.push_toast(outcome.toast, true, cx),
+        }
+        cx.notify();
     }
 
     /// The presence popover: show it at once, and have the daemon tell Ubisoft.
@@ -573,40 +715,35 @@ impl Overlay {
         cx.notify();
     }
 
-    /// Live mode: a friends action that isn't sent to Ubisoft yet. Says so instead of pretending.
-    fn not_wired(&mut self, what: &str, cx: &mut Context<Self>) {
-        let t = Toast::new(ToastKind::Info, "Not wired yet", format!("{what} isn't sent to Ubisoft yet"));
-        self.push_toast(t, true, cx);
+    /// Send a live action's command (the preview's actions are done locally and return none).
+    fn send_action(&mut self, cmd: Option<UiCommand>, cx: &mut Context<Self>) {
+        if let Some(cmd) = cmd {
+            self.send(cmd);
+        }
+        cx.notify();
     }
 
     fn accept_request(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.ui.accept_request(id).is_err() {
-            self.not_wired("Accepting a friend request", cx);
-        }
-        cx.notify();
+        let cmd = self.ui.accept_request(id);
+        self.send_action(cmd, cx);
     }
 
     fn decline_request(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.ui.decline_request(id).is_err() {
-            self.not_wired("Declining a friend request", cx);
-        }
-        cx.notify();
+        let cmd = self.ui.decline_request(id);
+        self.send_action(cmd, cx);
     }
 
     fn invite_friend(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.ui.invite_friend(id).is_err() {
-            self.not_wired("Inviting a friend", cx);
-        }
-        cx.notify();
+        let cmd = self.ui.invite_friend(id);
+        self.send_action(cmd, cx);
     }
 
     fn submit_add_friend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.inputs.add_friend.read(cx).text().to_string();
         match self.ui.add_friend(&name) {
-            Ok(()) => self.set_add_open(false, window, cx),
-            Err(AddFriendError::NotWired) => {
+            Ok(cmd) => {
                 self.set_add_open(false, window, cx);
-                self.not_wired("Sending a friend request", cx);
+                self.send_action(cmd, cx);
             }
             Err(e) => {
                 tracing::debug!(?e, "add friend rejected");
@@ -646,7 +783,25 @@ impl Overlay {
         cx.notify();
     }
 
+    /// Decline the invite on show: live, Ubisoft hears about it; in the preview it just goes away.
+    fn decline_invite(&mut self, cx: &mut Context<Self>) {
+        if self.ui.data.invite.as_ref().is_some_and(|i| i.invite_id.is_some()) {
+            let cmd = self.ui.respond_invite(false);
+            self.send_action(cmd, cx);
+        } else {
+            self.ui.data.invite = None;
+            cx.notify();
+        }
+    }
+
     fn accept_invite(&mut self, cx: &mut Context<Self>) {
+        if self.ui.data.invite.as_ref().is_some_and(|i| i.invite_id.is_some()) {
+            // Live: the daemon hands the session to the game; the result closes the overlay.
+            let cmd = self.ui.respond_invite(true);
+            self.send_action(cmd, cx);
+            return;
+        }
+        // The preview: pretend to join.
         let Some(from) = self.ui.data.invite.as_ref().filter(|i| !i.joining).map(|i| i.from.clone()) else { return };
         if let Some(inv) = self.ui.data.invite.as_mut() {
             inv.joining = true;
@@ -705,6 +860,7 @@ impl Overlay {
             from: "v".into(),
             detail: "Rainbow Six Siege · casual squad · 1 of 5".into(),
             joining: false,
+            invite_id: None,
         });
         let mut t = Toast::new(ToastKind::Invite, "Vireo invited you", "Rainbow Six Siege · casual squad · 1 of 5").with_friend("v");
         t.life = hold;
@@ -865,6 +1021,11 @@ impl Render for Overlay {
         let vp = window.viewport_size();
         self.vp = (f32::from(vp.width), f32::from(vp.height));
         self.absorb_measurements();
+        // Every settings / layout change ends in a render: save here, but not while a panel is being dragged (the
+        // drop is saved) nor while a new hotkey is being captured.
+        if self.drag.is_none() && !self.ui.capturing_hotkey {
+            self.persist();
+        }
         let open = self.model.open;
 
         div()

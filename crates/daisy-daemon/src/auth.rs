@@ -409,6 +409,31 @@ impl UbiServicesAuth {
 }
 
 #[async_trait]
+impl crate::profiles::ProfileLookup for UbiServicesAuth {
+    async fn find_by_name(&self, session: &AccountSession, name: &str) -> Result<Option<crate::profiles::ProfileMatch>, AuthError> {
+        let rsp = self
+            .client
+            .get(format!("{}/v3/profiles", self.base_url))
+            .query(&[("nameOnPlatform", name.trim()), ("platformType", "uplay")])
+            .header("User-Agent", USER_AGENT)
+            .header("Ubi-AppId", &self.app_id)
+            .header("Ubi-SessionId", &session.session_id)
+            .header("Authorization", format!("Ubi_v1 t={}", session.ticket))
+            .send()
+            .await?;
+        let status = rsp.status();
+        let body = rsp.text().await?;
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(AuthError::HttpStatus(status.as_u16(), short_message(&body)));
+        }
+        Ok(crate::profiles::parse_profiles(&body, name))
+    }
+}
+
+#[async_trait]
 impl AuthProvider for UbiServicesAuth {
     async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
         let ticket = steam.ticket.as_deref().ok_or(AuthError::MissingTicket)?;

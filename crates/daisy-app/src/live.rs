@@ -3,9 +3,9 @@
 //! The daemon sends the list already sorted (`daisy_ipc::sort_friends`: online, in game, away, offline; favourites
 //! first, then by name); [`crate::state::UiState::friend_groups`] keeps that order within each group.
 
-use daisy_ipc::{FriendInfo, FriendRequestInfo, PresenceStatus};
+use daisy_ipc::{FriendInfo, FriendRequestInfo, GameInviteInfo, PresenceStatus};
 
-use crate::data::{AvatarTint, Friend, FriendRequest, Presence};
+use crate::data::{AvatarTint, Friend, FriendRequest, GameInvite, Presence};
 use crate::state::UiState;
 
 pub fn presence_from_ipc(p: PresenceStatus) -> Presence {
@@ -54,6 +54,22 @@ pub fn apply_friends(ui: &mut UiState, friends: &[FriendInfo], requests: &[Frien
     ui.data.requests = requests.iter().map(request).collect();
     let data = &ui.data;
     ui.picks.retain(|id| data.friend(id).is_some());
+}
+
+/// What the invite card shows for a live invite.
+pub fn invite(i: &GameInviteInfo) -> GameInvite {
+    let game = i.product_name.clone().unwrap_or_else(|| format!("Product {}", i.product_id));
+    GameInvite { from: i.from_profile_id.clone(), detail: format!("{game} · game invite"), joining: false, invite_id: Some(i.invite_id) }
+}
+
+/// Show the newest of the daemon's open invites (or none). One being joined keeps its spinner.
+pub fn apply_invites(ui: &mut UiState, invites: &[GameInviteInfo]) {
+    let joining = ui.data.invite.as_ref().filter(|i| i.joining).and_then(|i| i.invite_id);
+    ui.data.invite = invites.last().map(|i| {
+        let mut shown = invite(i);
+        shown.joining = joining == Some(i.invite_id);
+        shown
+    });
 }
 
 #[cfg(test)]
@@ -114,5 +130,28 @@ mod tests {
         assert_eq!(status("3"), "Away");
         assert_eq!(status("4"), "Offline");
         assert_eq!(ui.data.friend("2").unwrap().tint, AvatarTint::for_name("2"));
+    }
+
+    #[test]
+    fn the_newest_invite_is_shown_and_keeps_its_spinner() {
+        let inv = |id: u32, from: &str, name: Option<&str>| GameInviteInfo {
+            invite_id: id,
+            from_profile_id: from.into(),
+            from_name: "x".into(),
+            product_id: 3352,
+            product_name: name.map(Into::into),
+        };
+        let mut ui = UiState::new(OverlayData::default());
+        apply_invites(&mut ui, &[inv(1, "a", Some("UNO"))]);
+        let shown = ui.data.invite.clone().unwrap();
+        assert_eq!((shown.from.as_str(), shown.detail.as_str(), shown.invite_id), ("a", "UNO · game invite", Some(1)));
+        ui.data.invite.as_mut().unwrap().joining = true;
+        apply_invites(&mut ui, &[inv(1, "a", Some("UNO")), inv(2, "b", None)]);
+        let shown = ui.data.invite.clone().unwrap();
+        assert_eq!((shown.invite_id, shown.joining, shown.detail.as_str()), (Some(2), false, "Product 3352 · game invite"));
+        apply_invites(&mut ui, &[inv(1, "a", Some("UNO"))]);
+        assert!(!ui.data.invite.as_ref().unwrap().joining, "only the one being joined spins");
+        apply_invites(&mut ui, &[]);
+        assert_eq!(ui.data.invite, None);
     }
 }

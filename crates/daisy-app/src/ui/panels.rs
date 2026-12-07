@@ -199,7 +199,15 @@ impl Overlay {
     }
 
     fn invite_button(&self, friend_id: &str, cx: &mut Context<Self>) -> AnyElement {
-        if self.ui.invited.contains(friend_id) {
+        if self.ui.invite_pending(friend_id) {
+            btn(sid("inviting", friend_id), Btn::Disabled, true)
+                .h(px(26.))
+                .px(px(11.))
+                .text_size(px(12.))
+                .child(spinner(11.))
+                .child("Inviting")
+                .into_any_element()
+        } else if self.ui.invited.contains(friend_id) {
             btn(sid("invited", friend_id), Btn::Ok, true)
                 .h(px(26.))
                 .px(px(11.))
@@ -292,10 +300,7 @@ impl Overlay {
                     .flex()
                     .gap(px(6.))
                     .child(btn("accept-invite", Btn::White, true).child("Accept").on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx))))
-                    .child(btn("decline-invite", Btn::Quiet, true).child("Decline").on_click(cx.listener(|this, _, _, cx| {
-                        this.ui.data.invite = None;
-                        cx.notify();
-                    })))
+                    .child(btn("decline-invite", Btn::Quiet, true).child("Decline").on_click(cx.listener(|this, _, _, cx| this.decline_invite(cx))))
                     .into_any_element()
             };
             Some(
@@ -357,10 +362,13 @@ impl Overlay {
                     this.ui.requests_open = !this.ui.requests_open;
                     cx.notify();
                 }));
-            let rows = self.ui.data.requests.clone().into_iter().filter(|_| req_open).map(|r| {
+            let pending: Vec<bool> = self.ui.data.requests.iter().map(|r| self.ui.request_pending(&r.id)).collect();
+            let rows = self.ui.data.requests.clone().into_iter().zip(pending).filter(|_| req_open).map(|(r, busy)| {
                 let (a, b) = (r.id.clone(), r.id.clone());
                 row(sid("req", &r.id))
                     .flex_none()
+                    // Waiting for Ubisoft: dimmed (a second click is ignored).
+                    .when(busy, |d| d.opacity(0.5))
                     .child(avatar(&r.name, r.tint, 30., None, hex(CARD)))
                     .child(two_lines(r.name.clone(), r.sub.clone()))
                     .child(spacer())
@@ -1270,19 +1278,33 @@ impl Overlay {
     fn picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let q = self.inputs.picker_search.read(cx).text().trim().to_lowercase();
         let picks = self.ui.picks.clone();
-        let full = picks.len() >= daisy_app::state::MAX_PICKS;
+        let max = self.ui.max_picks();
+        // A single choice swaps on click, so it is never "full".
+        let full = max > 1 && picks.len() >= max;
+        let invites = self.ui.picker_invites();
+        let sending = self.ui.picker_sending();
+        let title = self.ui.picker_title();
+        let badge = if self.ui.picker.as_ref().is_none_or(|p| p.product_id == daisy_app::state::UNO_PRODUCT_ID) { "UNO" } else { "GO" };
         let friends: Vec<Friend> =
             self.ui.data.friends.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).cloned().collect();
+        let pickable: std::collections::HashSet<String> =
+            friends.iter().filter(|f| self.ui.can_pick(f)).map(|f| f.id.clone()).collect();
         let pick_row = |f: &Friend, cx: &mut Context<Self>| {
             let sel = picks.contains(&f.id);
+            let can = pickable.contains(&f.id);
             let offline = f.presence == Presence::Offline;
-            let dim = offline || (full && !sel);
+            let dim = !can || (full && !sel);
             let id = f.id.clone();
+            let sub = match (can, offline && invites) {
+                (true, _) => f.status.clone(),
+                (false, true) => "Offline · can’t receive invites".to_string(),
+                (false, false) => "Can’t be picked here".to_string(),
+            };
             row(sid("pick", &f.id))
                 .flex_none()
                 .when(sel, |d| d.bg(wa(0.04)))
                 .when(dim, |d| d.opacity(0.45))
-                .when(!offline, |d| {
+                .when(can && !sending, |d| {
                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                         this.ui.toggle_pick(&id);
                         cx.notify();
@@ -1305,15 +1327,21 @@ impl Overlay {
                         }),
                 )
                 .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f)))
-                .child(two_lines(
-                    f.name.clone(),
-                    if offline { "Offline · can’t receive invites".to_string() } else { f.status.clone() },
-                ))
+                .child(two_lines(f.name.clone(), sub))
                 .into_any_element()
         };
-        let online: Vec<AnyElement> = friends.iter().filter(|f| f.presence != Presence::Offline).map(|f| pick_row(f, cx)).collect();
-        let offline: Vec<AnyElement> = friends.iter().filter(|f| f.presence == Presence::Offline).map(|f| pick_row(f, cx)).collect();
+        let online: Vec<AnyElement> = friends.iter().filter(|f| pickable.contains(&f.id)).map(|f| pick_row(f, cx)).collect();
+        let offline: Vec<AnyElement> = friends.iter().filter(|f| !pickable.contains(&f.id)).map(|f| pick_row(f, cx)).collect();
+        let unavailable = if invites { "Offline" } else { "Unavailable" };
         let n = picks.len();
+        let send_label = match (sending, invites, n) {
+            (true, _, _) => "Sending…".to_string(),
+            (false, true, 0) => "Send invites".to_string(),
+            (false, true, n) => format!("Send invites ({n})"),
+            (false, false, 0) => "Choose".to_string(),
+            (false, false, n) if max > 1 => format!("Choose ({n})"),
+            (false, false, _) => "Choose".to_string(),
+        };
         let uno = div()
             .size(px(34.))
             .flex_none()
@@ -1327,7 +1355,7 @@ impl Overlay {
             .bg(gradient(0x4c3b3b, 0x271d1d))
             .border_1()
             .border_color(wa(0.08))
-            .child("UNO");
+            .child(badge);
 
         let search = self.field(Icon::Search, &self.inputs.picker_search, None, window, cx);
         div()
@@ -1356,7 +1384,7 @@ impl Overlay {
                                 }),
                             )
                             .child(uno)
-                            .child(div().text_size(px(15.)).font_weight(W600).child("Invite to UNO"))
+                            .child(div().text_size(px(15.)).font_weight(W600).child(title))
                             .child(spacer())
                             .child(self.close_btn(Panel::Picker, cx)),
                     )
@@ -1364,7 +1392,7 @@ impl Overlay {
                     .child(
                         Self::scroll("pk-list")
                             .when(!online.is_empty(), |d| d.child(sec("Available").mt(px(6.))).children(online))
-                            .when(!offline.is_empty(), |d| d.child(sec("Offline")).children(offline)),
+                            .when(!offline.is_empty(), |d| d.child(sec(unavailable)).children(offline)),
                     ),
             )
             .child(
@@ -1379,13 +1407,13 @@ impl Overlay {
                     .bg(hex(CARD))
                     .child(spacer())
                     .child(btn("picker-cancel", Btn::Ghost, false).child("Cancel").on_click(cx.listener(|this, _, _, cx| this.finish_picker(false, cx))))
-                    .child(if n > 0 {
+                    .child(if n > 0 && !sending {
                         btn("picker-send", Btn::White, true)
-                            .child(format!("Send invites ({n})"))
+                            .child(send_label)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_picker(true, cx)))
                             .into_any_element()
                     } else {
-                        btn("picker-send", Btn::Disabled, true).child("Send invites").into_any_element()
+                        btn("picker-send", Btn::Disabled, true).child(send_label).into_any_element()
                     }),
             )
             .into_any_element()

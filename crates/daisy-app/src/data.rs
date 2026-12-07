@@ -84,6 +84,8 @@ pub struct GameInvite {
     pub from: String,
     pub detail: String,
     pub joining: bool,
+    /// The daemon's id for a live invite (`None`: the preview's placeholder).
+    pub invite_id: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +336,7 @@ impl OverlayData {
                 from: "k".into(),
                 detail: "Rainbow Six Siege · ranked squad · 2 of 5".into(),
                 joining: false,
+                invite_id: None,
             }),
             requests: vec![
                 FriendRequest { id: "c".into(), name: "Corvid".into(), tint: Steel, sub: "3 mutual friends".into() },
