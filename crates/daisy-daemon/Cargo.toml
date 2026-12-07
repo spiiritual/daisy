@@ -52,6 +52,11 @@ features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Credentials",
+    # `setup`: Authenticode check (WinVerifyTrust + signer name) of the Ubisoft runtime files.
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
     "Win32_System_Console",
     "Win32_System_Memory",
     "Win32_System_Registry",

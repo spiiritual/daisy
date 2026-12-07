@@ -27,6 +27,7 @@ pub mod overlay;
 pub mod overlay_proto;
 pub mod pipes;
 pub mod proto;
+pub mod runtime;
 pub mod uninstall;
 pub mod uplay_aux;
 pub mod verify;

@@ -97,14 +97,74 @@ impl LauncherRegistry for MemoryRegistry {
 pub struct WindowsLauncherRegistry;
 
 #[cfg(windows)]
-mod win {
+pub(crate) mod win {
     use std::io;
 
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
-        KEY_WOW64_32KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegGetValueW, RegSetValueExW, HKEY,
+        HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_32KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+        RRF_SUBKEY_WOW6432KEY,
     };
+
+    /// Whether this process could write values under `subkey` (32-bit view), without writing or creating anything:
+    /// opens it (or, while it doesn't exist, the nearest existing parent, where it would be created) with write access.
+    /// `PermissionDenied` for an unelevated process.
+    pub fn check_writable(subkey: &str) -> io::Result<()> {
+        use windows_sys::Win32::System::Registry::{RegOpenKeyExW, KEY_CREATE_SUB_KEY};
+        let mut path = subkey.to_owned();
+        loop {
+            let p = wide(&path);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            // SAFETY: valid NUL-terminated subkey and out-pointer.
+            let rc = unsafe {
+                RegOpenKeyExW(HKEY_LOCAL_MACHINE, p.as_ptr(), 0, KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WOW64_32KEY, &mut hkey)
+            };
+            if rc == ERROR_SUCCESS {
+                drop(Key(hkey));
+                return Ok(());
+            }
+            match path.rsplit_once('\\') {
+                Some((parent, _)) if rc == ERROR_FILE_NOT_FOUND => path = parent.to_owned(),
+                _ => return Err(io::Error::from_raw_os_error(rc as i32)),
+            }
+        }
+    }
+
+    /// `subkey`'s string value `name` (32-bit view); `None` if the key or the value doesn't exist.
+    pub fn read_str(subkey: &str, name: &str) -> io::Result<Option<String>> {
+        let key = wide(subkey);
+        let value = wide(name);
+        let mut buf: Vec<u16> = vec![0; 520];
+        loop {
+            let mut bytes = (buf.len() * 2) as u32;
+            // SAFETY: `buf` holds `bytes` bytes; RRF_RT_REG_SZ makes the result NUL-terminated.
+            let rc = unsafe {
+                RegGetValueW(
+                    HKEY_LOCAL_MACHINE,
+                    key.as_ptr(),
+                    value.as_ptr(),
+                    RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            if rc == ERROR_MORE_DATA {
+                buf.resize((bytes as usize).div_ceil(2) + 1, 0);
+                continue;
+            }
+            if rc == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if rc != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+            let s = &buf[..(bytes as usize / 2).min(buf.len())];
+            let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+            return Ok(Some(String::from_utf16_lossy(&s[..end])));
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
@@ -160,6 +220,17 @@ mod win {
             // SAFETY: 4 bytes of DWORD data.
             let rc = unsafe { RegSetValueExW(self.0, n.as_ptr(), 0, REG_DWORD, bytes.as_ptr(), 4) };
             if rc != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(rc as i32));
+            }
+            Ok(())
+        }
+
+        /// Delete the value `name`; a missing one is fine.
+        pub fn delete_value(&self, name: &str) -> io::Result<()> {
+            let n = wide(name);
+            // SAFETY: valid NUL-terminated value name on an open key.
+            let rc = unsafe { RegDeleteValueW(self.0, n.as_ptr()) };
+            if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
                 return Err(io::Error::from_raw_os_error(rc as i32));
             }
             Ok(())

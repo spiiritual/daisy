@@ -69,8 +69,61 @@ pub enum Command {
     Update(InstallArgs),
     /// `uninstall <product_id> [--dir <path>] [--json]`: delete exactly the files the install's manifest lists.
     Uninstall { product_id: u32, dir: Option<std::path::PathBuf>, json: bool },
+    /// `setup [--source auto|cdn|local] [--dir <path>] [--status] [--restore] [--json]`: Zero-Connect mode (see
+    /// [`crate::runtime`]).
+    Setup(SetupArgs),
     /// `help`, `-h`, `--help`.
     Help,
+}
+
+/// What `setup` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupAction {
+    /// Stage the runtime and point `InstallDir` at it.
+    #[default]
+    Setup,
+    /// `--status`: report only (read-only).
+    Status,
+    /// `--restore`: put the original `InstallDir` back.
+    Restore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetupArgs {
+    pub action: SetupAction,
+    pub source: crate::runtime::Source,
+    pub dir: Option<std::path::PathBuf>,
+    pub json: bool,
+}
+
+fn setup_args(rest: impl Iterator<Item = String>) -> Result<SetupArgs, UsageError> {
+    let mut rest = rest;
+    let mut out = SetupArgs::default();
+    let mut source_given = false;
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--json" => out.json = true,
+            "--dir" => out.dir = Some(value("--dir", &mut rest)?.into()),
+            "--source" => {
+                out.source = value("--source", &mut rest)?.parse().map_err(|e| UsageError(format!("setup: {e}")))?;
+                source_given = true;
+            }
+            "--status" | "--restore" => {
+                if out.action != SetupAction::Setup {
+                    return Err(UsageError("setup: --status and --restore don't go together".into()));
+                }
+                out.action = if a == "--status" { SetupAction::Status } else { SetupAction::Restore };
+            }
+            other => return Err(UsageError(format!("setup: unexpected argument {other:?}"))),
+        }
+    }
+    if source_given && out.action != SetupAction::Setup {
+        return Err(UsageError("setup: --source only applies when setting up".into()));
+    }
+    if out.dir.is_some() && out.action == SetupAction::Restore {
+        return Err(UsageError("setup: --restore takes no --dir (the backup says what to restore)".into()));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,6 +217,19 @@ Direct use:
   daisy-daemon uninstall <product_id> [--dir <path>] [--json]
                                                 delete the files the game's manifest lists (saves and other files stay)
   --json on install/update/uninstall prints one event per line (NDJSON) for the Millennium plugin
+
+Zero-Connect mode (no Ubisoft Connect needed to play):
+  daisy-daemon setup [--source auto|cdn|local] [--dir <path>] [--json]
+                                                put the minimal signed Ubisoft runtime + daisy-daemon (as upc.exe)
+                                                in %ProgramFiles%\\Daisy\\runtime (admin-only) and point the launcher's
+                                                InstallDir there (needs an administrator terminal: games read HKLM
+                                                only). local = copy from Ubisoft Connect, cdn = from Ubisoft's official
+                                                installer on its CDN, auto (default) = local if present, else cdn.
+                                                The original InstallDir is saved once to
+                                                %ProgramFiles%\\Daisy\\runtime-backup.json
+  daisy-daemon setup --status [--dir <path>] [--json]
+                                                show the runtime's files, InstallDir and the backup (read-only)
+  daisy-daemon setup --restore [--json]         put the original InstallDir back (administrator terminal)
 ";
 
 /// Remove every `flag` from `args`; whether there was one.
@@ -282,6 +348,7 @@ impl Command {
                 let a = product_args("uninstall", rest, false)?;
                 Ok(Command::Uninstall { product_id: a.product_id, dir: a.dir, json: a.json })
             }
+            "setup" => Ok(Command::Setup(setup_args(rest)?)),
             _ => Ok(Command::Serve(Cli::parse(args))),
         }
     }
@@ -408,6 +475,43 @@ mod tests {
             &["update", "3352", "--force"],
             &["uninstall", "3352", "--account", "Bob"],
             &["uninstall"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn setup_args() {
+        use crate::runtime::Source;
+        assert_eq!(parse(&["setup"]).unwrap(), Command::Setup(SetupArgs::default()));
+        assert_eq!(
+            parse(&["setup", "--source", "cdn", "--dir", r"D:\rt", "--json"]).unwrap(),
+            Command::Setup(SetupArgs { action: SetupAction::Setup, source: Source::Cdn, dir: Some(r"D:\rt".into()), json: true })
+        );
+        assert_eq!(
+            parse(&["setup", "--source", "local"]).unwrap(),
+            Command::Setup(SetupArgs { source: Source::Local, ..Default::default() })
+        );
+        assert_eq!(
+            parse(&["setup", "--status", "--json"]).unwrap(),
+            Command::Setup(SetupArgs { action: SetupAction::Status, json: true, ..Default::default() })
+        );
+        assert_eq!(
+            parse(&["setup", "--status", "--dir", r"D:\rt"]).unwrap(),
+            Command::Setup(SetupArgs { action: SetupAction::Status, dir: Some(r"D:\rt".into()), ..Default::default() })
+        );
+        assert_eq!(
+            parse(&["setup", "--restore"]).unwrap(),
+            Command::Setup(SetupArgs { action: SetupAction::Restore, ..Default::default() })
+        );
+        for bad in [
+            &["setup", "--source"][..],
+            &["setup", "--source", "web"],
+            &["setup", "--status", "--restore"],
+            &["setup", "--restore", "--source", "cdn"],
+            &["setup", "--restore", "--dir", r"D:\rt"],
+            &["setup", "--dir"],
+            &["setup", "3352"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

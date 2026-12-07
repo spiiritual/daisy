@@ -783,6 +783,157 @@ view, as upc.exe writes them (read from UNO's):
 (id matches), `baselib.dll` slice 0 (all checks pass), and a partial `install::install` of `UNO_Data\app.info`
 (14 bytes) into a temporary directory, whose hashes match the manifest.
 
+## Zero-Connect runtime (`daisy-daemon setup`)
+
+The goal is to play without Ubisoft Connect installed. `%ProgramFiles%\Daisy\runtime\` holds `upc.exe` (= daisy-daemon)
+and only the genuine runtime files games load, and the launcher's `InstallDir` points there. The code is in
+`crates/daisy-daemon/src/runtime.rs`. Everything below was checked read-only against launcher build 13423 (2026-12-06).
+
+### Where the runtime lives, and why there
+`HKLM\…\InstallDir` is machine-wide. Every game, including elevated ones and their anti-cheat, loads
+`<InstallDir>\uplay_r264.dll` and starts `<InstallDir>\upc.exe`. A user-writable folder there (such as
+`%LOCALAPPDATA%`) would let any unelevated program swap those files and get code run elevated. It also breaks when
+setup is run with someone else's admin account (UAC over-the-shoulder), whose `%LOCALAPPDATA%` is a different one.
+
+- The default is therefore **`%ProgramFiles%\Daisy\runtime\`**: 64-bit Program Files via `ProgramW6432`, even from a
+  32-bit build. Its inherited ACL gives Administrators, SYSTEM and TrustedInstaller write access and Users read +
+  execute, with no ACL code in Daisy.
+- **The backup is next to it**, at `%ProgramFiles%\Daisy\runtime-backup.json`. A non-admin can't plant the value
+  `--restore` writes back, and `--status`/`--restore` find it from any token.
+- `DAISY_RUNTIME_ROOT` overrides `%ProgramFiles%\Daisy` (for development).
+- **`--dir`** is still accepted.
+  - A folder inside `%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%` or Daisy's data directory gets a warning.
+  - The Ubisoft Connect folder (or any folder inside it) and a folder holding another program's `upc.exe` are refused
+    (see below).
+- Saves never go into the runtime folder; see [Running from the runtime folder](#running-from-the-runtime-folder).
+
+### How games find the runtime (`upc_r2_loader64.dll`)
+`upc_r2_loader64.dll` (games ship it; UNO has it in `UNO_Data\Plugins\x86_64\`) was disassembled. It runs:
+1. `RegOpenKeyExW(HKEY_LOCAL_MACHINE, "SOFTWARE\Ubisoft\Launcher", 0, KEY_READ | KEY_WOW64_32KEY /* 0x20219 */)`.
+   The key is `SOFTWARE\Ubisoft\LauncherCN` in WeGame mode (`-upc_wegame_mode`).
+2. `RegQueryValueExW("InstallDir")`, which must be a REG_SZ.
+3. It appends `uplay_r264.dll`, checks the file with `GetFileAttributesW`, then calls `LoadLibraryW(<full path>)`.
+
+`HKEY_LOCAL_MACHINE` (0x80000002) is the only root it references. There is **no HKCU lookup and no fallback**, so
+switching `InstallDir` needs an elevated process. The key is `HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher` in the
+64-bit view. When the value is missing, the loader has nothing to load and `UPC_Init` fails.
+
+### The minimal runtime file set
+PE imports (normal + delay-load):
+- `uplay_r1/r164/r2/r264.dll`, `uplay_aux_r1/r164.dll` and `ubiorbitapi_r2/r264.dll` import only `KERNEL32`, `USER32`,
+  `ADVAPI32` and `SHELL32`.
+- `UbisoftGameLauncher.exe` also imports `discord-rpc.x86.dll` and `steam_api.dll`.
+- `UbisoftGameLauncher64.exe` also imports `discord-rpc.x64.dll` and `steam_api64.dll`.
+
+There is no MSVC runtime, libcrypto or Qt among the imports; everything is linked statically. The runtime is therefore:
+
+| File | Signer | Why |
+|---|---|---|
+| `uplay_r264.dll` / `uplay_r2.dll` | Ubisoft | UPC API r2 (loaded by `upc_r2_loader[64].dll`) |
+| `uplay_r164.dll` / `uplay_r1.dll` | Ubisoft | Uplay API r1 (`uplay_r1_loader[64].dll`) |
+| `uplay_aux_r164.dll` / `uplay_aux_r1.dll` | Ubisoft | Denuvo activation helper (`uplay_aux_ipc_pipe_`) |
+| `ubiorbitapi_r264.dll` / `ubiorbitapi_r2.dll` | Ubisoft | Orbit API (older titles' cloud saves) |
+| `UbisoftGameLauncher.exe` / `UbisoftGameLauncher64.exe` | Ubisoft | game starter (`game_start` pipe) |
+| `discord-rpc.x86.dll` / `discord-rpc.x64.dll` | Ubisoft | imported by the game starters |
+| `steam_api.dll` / `steam_api64.dll` | Valve Corp. | imported by the game starters |
+| `version.txt` | (data) | launcher build, e.g. `13423` |
+
+That is about 21 MB, against hundreds of MB for Ubisoft Connect. Left out:
+- `upc.exe` (ours replaces it);
+- `UplayWebCore.exe`, `libcef.dll`, `chrome_elf.dll`, the `.pak` files and `locales\` (Chromium);
+- `UplayService.exe`, `UpcElevationService.exe`, `UplayCrashReporter.exe` and `UbisoftExtension.exe`;
+- `overlay*.dll` (Ubisoft's in-game overlay; Daisy has its own);
+- the GL/Vulkan DLLs, `data\`, `shareplay\`, and the installer/uninstaller.
+
+Every PE needs a valid Authenticode signature from its signer above. The check uses `WinVerifyTrust` with no UI and no
+network revocation fetches, then reads the leaf certificate's simple display name.
+
+### Where the files come from
+- **`--source local`:** the files are copied from the Ubisoft Connect folder (the backup's original `InstallDir`, else
+  the current one). Ubisoft Connect is only read. Each copy is checked against the source's size and SHA1, then for its
+  signature.
+- **`--source cdn`:** the files come from Ubisoft's **official installer on its own CDN**,
+  `https://static3.cdn.ubi.com/orbit/launcher_installer/UbisoftConnectInstaller.exe` (263 MB). They are fetched file by
+  file with HTTP range requests (about 1 MiB of header, then each file's block), so Daisy never redistributes Ubisoft
+  binaries.
+- **`--source auto`** (the default): local if every file is there, else cdn. A runtime that is already complete and
+  verified is kept as is (nothing is downloaded); an explicit `--source` always restages.
+
+**Why not the client-patch channel?** demux's `GetPatchInfo` works before authentication. Request:
+`Req{1: 0, 5: {1: "175.2", 2: 0}}`. Answer: `{1: 1, 2: "175.2", 4: "https://static3.cdn.ubi.com/orbit/releases/175.2/patches/",
+5: 13423}`. But every file name tried under that base (`13423`, `13416_13423.zip`, `version.txt`, `manifest.json`,
+…) answers 404. The launcher's log doesn't name the patch file, and `upc.exe` is packed. The patch format is therefore
+unknown, while the installer is public, stable and current (same build, 13423).
+
+### The installer format (NSIS 3, Unicode, non-solid zlib)
+1. **`firstheader`** is 512-byte aligned (at 243 712 in the current build):
+   - `u32 flags` (0);
+   - `EF BE AD DE "NullsoftInst"`;
+   - `u32 header_len` (1 573 008, inflated);
+   - `u32 total_len` (from `firstheader` to the end of the data, 262 915 707).
+2. **Header block** at `firstheader + 28`: a `u32` length word, then the block. Bit 31 of the word means compressed
+   (raw deflate), and the rest is the stored size (0x5463a).
+3. The inflated header starts with `u32 flags` and 8 × `(u32 offset, u32 count)` blocks:
+   - pages, sections, **entries** (28-byte entries: opcode + 6 `i32` parameters);
+   - **strings** (UTF-16; codes 1–4 take one `u16` parameter, and code 3 is a variable, number =
+     `(lo & 0x7F) | (hi & 0x7F) << 7`);
+   - langtables, ctlcolors, bgfont, data.
+4. **Entries:**
+   - `EW_CREATEDIR` (11) with parameter 1 = 1 is `SetOutPath`. The root is `$INSTDIR` (var 21) or `$_OUTDIR` (31,
+     used by `File /r`); `$_OUTDIR\data`, `$_OUTDIR\shareplay`, … are subfolders.
+   - `EW_EXTRACTFILE` (20) is `[overwrite, name, data offset, filetime lo, filetime hi, allow-ignore]`.
+   - Daisy takes only files extracted while the out-path is the root. A `version.txt` or loader in a subfolder doesn't
+     count, and `$PLUGINSDIR\*.dll` installer plugins never do.
+5. **Data block** = header block end (589 402). Each file is its own block at `data start + offset`: a length word as
+   above, then the raw-deflate stream.
+6. A file is accepted only if:
+   - its stream inflates to exactly its end (no truncation, no trailing bytes, ≤ 64 MiB);
+   - it is a PE (`MZ`), or `version.txt` is digits;
+   - it passes the signature check.
+
+   Range answers are checked against `Content-Range`. A server that ignores `Range` (200) is refused rather than read
+   to the end. The HTTP client is HTTPS-only, redirects included, so a redirect to `http://` fails instead of
+   downgrading. There is no per-file hash in NSIS; integrity comes from TLS, the exact deflate end and Authenticode.
+
+The current build has 48 root files. Nothing about the layout is hard-coded beyond the format: a renamed or missing
+runtime file is reported as `installer_format`.
+
+### The registry switch, and undoing it
+- **`setup`:**
+  1. **Refuse, before touching anything** (`would_clobber`):
+     - a runtime folder that is the Ubisoft Connect folder or inside it (that folder is the backup's original
+       `InstallDir`, else the current one). Containment is checked case-insensitively and with `/` = `\`, and again
+       through the real paths (`..`, short names, links);
+     - a folder that already holds a `upc.exe` that isn't Daisy's: no `daisy-runtime.json`, and not byte-for-byte this
+       daisy-daemon. Ubisoft Connect's `upc.exe` is never overwritten.
+  2. **Fail fast without elevation** (`needs_elevation`): open the launcher key for writing (`KEY_SET_VALUE |
+     KEY_CREATE_SUB_KEY`, 32-bit view; while the key doesn't exist, its nearest existing parent) without writing
+     anything, then create the runtime folder under Program Files. An unelevated run stops here: nothing downloaded,
+     no folder created, no backup.
+  3. Stage the files (`<name>.part`, verify, rename) and `daisy-runtime.json` (source, origin, build, and each file's
+     size, SHA1 and signer), and copy daisy-daemon in as `upc.exe`.
+  4. **Unless it already exists**, write `%ProgramFiles%\Daisy\runtime-backup.json`
+     (`{key, value, original, runtime_install_dir, created_unix}`; `original: null` means there was no value). It is
+     created with `create_new`, so a later run never replaces it, even if something else rewrote `InstallDir` in
+     between (that case is reported as a warning).
+  5. Write `InstallDir` = the runtime folder, in the launcher's own form (forward slashes, trailing slash).
+- **`setup --restore`** writes back the backup's original (or deletes the value if there was none), then deletes the
+  backup.
+  - If `InstallDir` is neither the runtime nor the original any more, it is left alone and the backup is kept.
+  - The runtime folder isn't touched.
+- **`setup --status`** is read-only. It re-hashes the files against `daisy-runtime.json`, then shows `InstallDir`,
+  whether games use the runtime, and what `--restore` would put back. `--json` prints one object on every action
+  (`{"ok": false, "error": {kind, message}}` on failure).
+
+### Running from the runtime folder
+- `UbisoftGameLauncher.exe` is found next to `upc.exe` (the first place `run` and launcher mode look).
+- **Saves:**
+  - if the original Ubisoft Connect folder (from the backup) has a `savegames\` folder, it keeps being used, so progress
+    carries over;
+  - otherwise they go to the player's own `%LOCALAPPDATA%\daisy\savegames\`, for both `run` and launcher mode. Games
+    never write into the admin-only runtime folder.
+- The runtime folder is recognised by its `daisy-runtime.json`.
+
 ## Needs dmx?
 - Ticket (`InitRsp.8`): UbiServices session from the Steam ticket — **no dmx**.
 - Account info (`InitRsp.2`): UbiServices profile — **no dmx**.

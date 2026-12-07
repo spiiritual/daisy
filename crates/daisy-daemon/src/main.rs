@@ -1,8 +1,8 @@
 //! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
 //! control pipe. Run directly, it also signs in Ubisoft accounts, lists their games and starts installed non-Steam
-//! games, verifies installed games' files, installs, updates and uninstalls games from the CDN, and lists friends
-//! (`login`, `accounts`, `games`, `library`, `friends`, `run`, `verify`, `install`, `update`, `uninstall`; see
-//! [`daisy_daemon::cli::USAGE`]).
+//! games, verifies installed games' files, installs, updates and uninstalls games from the CDN, lists friends, and
+//! sets up Zero-Connect mode (`login`, `accounts`, `games`, `library`, `friends`, `run`, `verify`, `install`, `update`,
+//! `uninstall`, `setup`; see [`daisy_daemon::cli::USAGE`]).
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -19,7 +19,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use daisy_daemon::cdn::CdnClient;
-use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, RunArgs, USAGE};
+use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, RunArgs, SetupAction, SetupArgs, USAGE};
+use daisy_daemon::runtime::{self, LauncherKey};
 use daisy_daemon::events::{Event, EventSink, NdjsonSink, TextSink};
 use daisy_daemon::launcher_registry::WindowsLauncherRegistry;
 use daisy_daemon::commands;
@@ -155,10 +156,31 @@ fn ubiservices(product_id: u32) -> Arc<UbiServicesAuth> {
     Arc::new(UbiServicesAuth::new(base, app_id))
 }
 
-/// Launcher mode's savegame root: `DAISY_LAUNCHER_DIR`, else daisy-daemon's own directory (it sits at `upc.exe`'s
-/// path, so that is the real launcher's directory, like the real upc.exe's saves).
+/// Launcher mode's savegame root: `DAISY_LAUNCHER_DIR`, else daisy-daemon's own directory (swapped in at `upc.exe`'s
+/// path, that is the real launcher's directory, like the real upc.exe's saves). From a Zero-Connect runtime folder:
+/// the original Ubisoft Connect folder's saves if there are any, else `%LOCALAPPDATA%\daisy` (see
+/// [`runtime::launcher_mode_save_root`]).
 fn launcher_mode_dir() -> Option<PathBuf> {
-    env_var_os("LAUNCHER_DIR").map(PathBuf::from).or_else(|| std::env::current_exe().ok()?.parent().map(PathBuf::from))
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let original = exe_dir.as_deref().is_some_and(runtime::is_runtime_dir).then(original_ubisoft_dir).flatten();
+    runtime::launcher_mode_save_root(env_var_os("LAUNCHER_DIR").map(PathBuf::from), exe_dir, original, daisy_daemon::data_dir())
+}
+
+/// The Ubisoft Connect folder, even after `setup` pointed `InstallDir` at the runtime (from the backup). Read-only.
+fn original_ubisoft_dir() -> Option<PathBuf> {
+    let backup = runtime_backup_path().and_then(|p| runtime::Backup::load(&p).ok().flatten());
+    let current = runtime::WindowsLauncherKey.read_install_dir().ok().flatten();
+    runtime::original_launcher_dir(current.as_deref(), backup.as_ref())
+}
+
+/// `%ProgramFiles%\Daisy` (admin-only): where `setup` puts the runtime and its backup.
+fn machine_root() -> Option<PathBuf> {
+    runtime::machine_root(|k| std::env::var_os(k))
+}
+
+/// `%ProgramFiles%\Daisy\runtime-backup.json`.
+fn runtime_backup_path() -> Option<PathBuf> {
+    machine_root().map(|d| d.join(runtime::BACKUP_FILE))
 }
 
 /// The shared pipe state for `product_id`: avatars as configured, saves under `launcher_dir/savegames/`.
@@ -253,7 +275,7 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
     // %LOCALAPPDATA%\daisy\savegames (never next to the binary, which for a dev build is target\).
     let save_root = commands::run_launcher_dir(
         env_var_os("LAUNCHER_DIR").map(PathBuf::from),
-        games::ubisoft_launcher_dir(),
+        original_ubisoft_dir(),
         daisy_daemon::data_dir(),
         &prepared.session.profile_id,
         prepared.product_id,
@@ -341,6 +363,7 @@ fn game_launcher() -> Option<PathBuf> {
         dirs.push(d);
     }
     dirs.extend(games::ubisoft_launcher_dir());
+    dirs.extend(original_ubisoft_dir());
     let found = commands::find_game_launcher(&dirs);
     if found.is_none() {
         tracing::warn!(searched = ?dirs, "no UbisoftGameLauncher.exe found; starting the game directly");
@@ -489,6 +512,151 @@ fn install_command(args: InstallArgs, update: bool) -> ExitCode {
         }
         Err(e) => fail(&e, e.event_error()),
     }
+}
+
+/// `setup`: Zero-Connect mode. `--json` prints one object: the report, or `{"ok": false, "error": {kind, message}}`.
+fn setup_command(args: SetupArgs) -> ExitCode {
+    ensure_console(false);
+    let Some(root) = machine_root() else {
+        eprintln!("error: cannot locate %ProgramFiles% for Daisy's runtime folder");
+        return ExitCode::FAILURE;
+    };
+    let runtime_dir = args.dir.clone().unwrap_or_else(|| root.join(runtime::RUNTIME_DIR_NAME));
+    let backup = root.join(runtime::BACKUP_FILE);
+    // A --dir a non-admin can write is allowed (the person chose it) but flagged.
+    let user_dirs: Vec<PathBuf> = ["USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"]
+        .iter()
+        .filter_map(|k| std::env::var_os(k).map(PathBuf::from))
+        .chain(daisy_daemon::data_dir())
+        .collect();
+    let user_dir_warning = runtime::user_writable_warning(&runtime_dir, &user_dirs);
+    let key = runtime::WindowsLauncherKey;
+    let r: Result<serde_json::Value, runtime::RuntimeError> = match args.action {
+        SetupAction::Status => runtime::status(&runtime_dir, &backup, &key).map(|s| {
+            if !args.json {
+                print!("{}", format_status(&s));
+            }
+            serde_json::json!({ "ok": true, "status": s })
+        }),
+        SetupAction::Restore => runtime::restore(&backup, &key).map(|rep| {
+            if !args.json {
+                match &rep.install_dir {
+                    Some(d) => println!("Restored InstallDir to {d}."),
+                    None => println!("Removed InstallDir again (there was none before setup)."),
+                }
+                println!("Backup {} removed. The runtime folder was left as is.", rep.backup_removed.display());
+            }
+            serde_json::json!({ "ok": true, "restore": rep })
+        }),
+        SetupAction::Setup => {
+            let daemon_exe = match std::env::current_exe() {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("error: {}", runtime::RuntimeError::NoDaemonExe(e.to_string()));
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let fetcher = runtime::HttpRangeFetcher::new();
+            let env = runtime::SetupEnv {
+                key: &key,
+                fetcher: &fetcher,
+                signatures: &runtime::Authenticode,
+                daemon_exe,
+                installer_url: runtime::INSTALLER_URL.into(),
+            };
+            if !args.json {
+                println!("Setting up the Daisy runtime in {}…", runtime_dir.display());
+            }
+            let r = rt.block_on(runtime::setup(args.source, &runtime_dir, &backup, &env));
+            rt.shutdown_timeout(Duration::from_secs(1));
+            r.map(|mut rep| {
+                rep.warnings.extend(user_dir_warning);
+                if !args.json {
+                    print!("{}", format_setup(&rep));
+                }
+                serde_json::json!({ "ok": true, "setup": rep })
+            })
+        }
+    };
+    match r {
+        Ok(v) => {
+            if args.json {
+                println!("{}", commands::ascii_json(&v));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "setup failed");
+            if args.json {
+                let v = serde_json::json!({ "ok": false, "error": { "kind": e.kind(), "message": e.to_string() } });
+                println!("{}", commands::ascii_json(&v));
+            } else {
+                eprintln!("error: {e}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn format_setup(r: &runtime::SetupReport) -> String {
+    let mut s = String::new();
+    match (&r.source, &r.origin) {
+        (Some(src), Some(origin)) => s += &format!(
+            "Staged {} runtime files (launcher build {}) from {} ({origin}).\n",
+            r.staged.len(),
+            r.version,
+            if *src == runtime::Source::Local { "Ubisoft Connect" } else { "Ubisoft's CDN" }
+        ),
+        _ => s += &format!("The runtime (launcher build {}) was already complete; nothing downloaded.\n", r.version),
+    }
+    if r.upc_exe_updated {
+        s += "Copied daisy-daemon in as upc.exe.\n";
+    }
+    if r.backup_created {
+        s += &format!("Saved the original InstallDir ({:?}) to {}.\n", r.original_install_dir, r.backup_path.display());
+    }
+    if r.registry_changed {
+        s += &format!("InstallDir now points at {}.\n", r.install_dir);
+    } else {
+        s += &format!("InstallDir already pointed at {}.\n", r.install_dir);
+    }
+    for w in &r.warnings {
+        s += &format!("warning: {w}\n");
+    }
+    s += "Undo with: daisy-daemon setup --restore (administrator terminal)\n";
+    s
+}
+
+fn format_status(st: &runtime::Status) -> String {
+    let mut s = format!(
+        "Runtime folder: {}\n  ready: {}{}\n",
+        st.runtime_dir.display(),
+        if st.runtime_ready { "yes" } else { "no" },
+        match (&st.source, &st.version) {
+            (Some(src), Some(v)) => format!(" (from {src}, launcher build {v})"),
+            _ => String::new(),
+        }
+    );
+    for f in &st.files {
+        s += &format!("  {} {}{}\n", if f.ok { "ok     " } else { "PROBLEM" }, f.name, f.problem.as_ref().map(|p| format!(": {p}")).unwrap_or_default());
+    }
+    s += &format!(
+        "{}: {}\n  games use the Daisy runtime: {}\n",
+        st.registry_key,
+        st.install_dir.as_deref().unwrap_or("(not set)"),
+        if st.active { "yes" } else { "no" }
+    );
+    if st.backup_present {
+        s += &format!(
+            "Backup {}: --restore puts back {}\n",
+            st.backup_path.display(),
+            st.backup_original.as_deref().map(|o| format!("{o:?}")).unwrap_or_else(|| "no value (deletes InstallDir)".into())
+        );
+    } else {
+        s += &format!("No backup at {} (setup hasn't changed InstallDir).\n", st.backup_path.display());
+    }
+    s
 }
 
 /// The direct-use subcommands. Everything printed for the person goes to stdout/stderr; the log gets no emails,
@@ -665,6 +833,7 @@ fn direct(cmd: Command) -> ExitCode {
             }
             if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::from(3) }
         }
+        Command::Setup(args) => setup_command(args),
         Command::Install(args) => install_command(args, false),
         Command::Update(args) => install_command(args, true),
         Command::Uninstall { product_id, dir, json } => {
@@ -801,6 +970,7 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Install(a) => write!(f, "install {}", a.product_id),
             Command::Update(a) => write!(f, "update {}", a.product_id),
             Command::Uninstall { product_id, .. } => write!(f, "uninstall {product_id}"),
+            Command::Setup(a) => write!(f, "setup {:?} {:?}", a.action, a.source),
             Command::Help => write!(f, "help"),
         }
     }
