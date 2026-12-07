@@ -126,7 +126,12 @@ class CliHelpers(unittest.TestCase):
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 status, ctype, body = pages.get(self.path.split("/")[1], (500, "text/plain", b"?"))
-                self.send_response(status); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+                if self.path.startswith("/ggg-302/"):  # redirects aren't followed, even to a good picture
+                    status, ctype, body = 302, "text/html", b"moved"
+                    self.send_response(status); self.send_header("Location", "/aaa-png/default_146_146.png")
+                else:
+                    self.send_response(status)
+                self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
                 self.end_headers(); self.wfile.write(body)
 
             def log_message(self, *a):
@@ -149,8 +154,9 @@ class CliHelpers(unittest.TestCase):
             self.assertTrue(self.cli.avatar_data_url_ok(saved))
             r, saved, _ = fetch("bbb-jpg")
             self.assertEqual((r, saved[:23]), ("ok", "data:image/jpeg;base64,"))
-            for pid in ("ccc-html", "ddd-404", "eee-big"):
+            for pid in ("ccc-html", "ddd-404", "eee-big", "ggg-302"):
                 self.assertEqual(fetch(pid), ("missing", None, False), pid)
+            self.assertIn("Tls12", base64.b64decode(self.cli.avatar_fetch_command("aaa-png", "x").split("-EncodedCommand ")[1]).decode("utf-16-le"))
             srv.shutdown(); srv.server_close()
             self.assertEqual(fetch("aaa-png"), ("offline", "data:image/png;base64," + base64.b64encode(png).decode(), False),
                              "offline: the earlier copy stays as it was")
@@ -397,9 +403,16 @@ def real_exec(cmd):
 class LoadsMainLua(unittest.TestCase):
     """Loads main.lua with mocked Millennium modules in a temporary backend folder."""
 
-    def load(self, exec_fn, daisy_cfg=None):
+    def load(self, exec_fn, daisy_cfg=None, plugin_version=None):
+        """main.lua in a temporary backend folder; with `plugin_version`, inside a plugin folder (<tmp>/daisy/backend,
+        <tmp>/daisy/plugin.json at that version)."""
         self.tmp = tempfile.TemporaryDirectory()
         bdir = Path(self.tmp.name)
+        if plugin_version is not None:
+            self.plugin_dir = bdir / "daisy"
+            bdir = self.plugin_dir / "backend"
+            bdir.mkdir(parents=True)
+            (self.plugin_dir / "plugin.json").write_text(json.dumps({"name": "daisy", "version": plugin_version}), encoding="utf-8")
         (bdir / "catalog.json").write_text((BACKEND / "catalog.json").read_text(encoding="utf-8"), encoding="utf-8")
         if daisy_cfg is not None:
             (bdir / "daisy.json").write_text(json.dumps(daisy_cfg), encoding="utf-8")
@@ -1000,6 +1013,513 @@ class Jobs(LoadsMainLua):
                 self.assertEqual((s["kind"], s["state"]), (kind, "failed"), s)
                 self.assertNotEqual(s["error"]["kind"], "Exited", "daisy-daemon reported its own InstallFinished/UninstallFinished")
             self.assertFalse(os.path.exists(os.path.join(target, "uplay_install.state")))
+
+
+# ── Release packaging and self-update ───────────────────────────────────────────────────────────────────────────────
+
+PLUGIN = BACKEND.parent
+REPO = PLUGIN.parent.parent
+UPDATER = BACKEND / "updater.ps1"
+PS = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+API_PATH = "/repos/spiiritual/daisy/releases/latest"
+PING = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE"
+UPDATER_TEST_ENV = {**os.environ, "DAISY_UPDATER_TEST": "1"}  # updater.ps1 ignores -TestApiUrl without it
+
+
+def ps_json(body):
+    """Run PowerShell `body` (with updater.ps1's functions loaded) and parse the JSON it prints."""
+    script = f". '{UPDATER}' -LibraryOnly\n{body}"
+    p = subprocess.run(PS + ["-Command", script], capture_output=True, text=True, timeout=120)
+    if p.returncode:
+        raise AssertionError(p.stderr or p.stdout)
+    return json.loads(p.stdout)
+
+
+def release_zip(version, extra=None, manifest_version=None):
+    """A release zip like package.ps1's (small stand-in files), plus `extra` {entry name: data}."""
+    import io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("plugin.json", json.dumps({"name": "daisy", "version": manifest_version or version}))
+        z.writestr("backend/main.lua", f"-- main v{version}")
+        z.writestr(".millennium/Dist/index.js", f"// v{version}")
+        z.writestr("bin/daisy-daemon.exe", f"NEW DAEMON {version}")
+        z.writestr("bin/daisy-app.exe", f"NEW APP {version}")
+        for name, data in (extra or {}).items():
+            z.writestr(zipfile.ZipInfo(name), data)
+    return buf.getvalue()
+
+
+class ReleaseServer:
+    """A stand-in for the GitHub API and release downloads on 127.0.0.1 (the zip comes through a 302, like GitHub's)."""
+
+    def __init__(self, test):
+        import http.server, threading
+        self.routes, self.hits = {}, []
+        server = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                server.hits.append(self.path)
+                status, headers, body = server.routes.get(self.path, (404, {}, b'{"message":"Not Found"}'))
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                if callable(body):  # writes its own (slow) body; Content-Length is in `headers`
+                    self.end_headers()
+                    try:
+                        body(self.wfile)
+                    except OSError:
+                        pass  # the client gave up, as it should
+                    return
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        test.addCleanup(self.srv.server_close)
+        test.addCleanup(self.srv.shutdown)
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.api = self.base + API_PATH
+
+    def release(self, version, zip_bytes, sha_text=None, tag=None, zip_url=None, prerelease=False):
+        import hashlib
+        name = f"daisy-v{version}.zip"
+        sha = sha_text if sha_text is not None else f"{hashlib.sha256(zip_bytes).hexdigest()}  {name}\n"
+        self.routes[f"/spiiritual/daisy/releases/download/v{version}/{name}"] = (302, {"Location": f"/cdn/{name}"}, b"")
+        self.routes[f"/cdn/{name}"] = (200, {"Content-Type": "application/zip"}, zip_bytes)
+        self.routes[f"/spiiritual/daisy/releases/download/v{version}/{name}.sha256"] = (200, {}, sha.encode())
+        self.routes[API_PATH] = (200, {"Content-Type": "application/json"}, json.dumps({
+            "tag_name": tag or f"v{version}", "draft": False, "prerelease": prerelease,
+            "assets": [
+                {"name": name, "size": len(zip_bytes),
+                 "browser_download_url": zip_url or f"{self.base}/spiiritual/daisy/releases/download/v{version}/{name}"},
+                {"name": name + ".sha256",
+                 "browser_download_url": f"{self.base}/spiiritual/daisy/releases/download/v{version}/{name}.sha256"},
+            ]}).encode())
+
+
+class SelfUpdateLibrary(unittest.TestCase):
+    """updater.ps1's version, URL and zip-entry rules (its functions, dot-sourced)."""
+
+    def test_version_compare(self):
+        pairs = [["0.1.0", "0.2.0"], ["0.2.0", "0.1.0"], ["0.10.0", "0.2.0"], ["0.2.0", "0.10.0"], ["v1.2.3", "1.2.3"],
+                 ["1.0.0", "0.99.99"], ["2.0.0", "10.0.0"], ["v0.1.1", "v0.1.0"], ["1.2.3", "1.2.3"]]
+        bad = ["1.2", "01.2.3", "1.2.3-beta", "v1.2.3.4", "V1.2.3", "x", "", " 1.2.3", "1.2.3 ", "1.-2.3"]
+        r = ps_json(f"""
+            $pairs = '{json.dumps(pairs)}' | ConvertFrom-Json
+            $bad = '{json.dumps(bad)}' | ConvertFrom-Json
+            @{{ cmp = @($pairs | ForEach-Object {{ Compare-DaisyVersion $_[0] $_[1] }});
+               parsed = @($bad | ForEach-Object {{ $null -eq (ConvertTo-DaisyVersion $_) }});
+               v = (ConvertTo-DaisyVersion 'v0.10.2') -join '.' }} | ConvertTo-Json -Compress""")
+        self.assertEqual(r["cmp"], [-1, 1, 1, -1, 0, 1, -1, 1, 0])
+        self.assertEqual(r["parsed"], [True] * len(bad), "none of these is a version")
+        self.assertEqual(r["v"], "0.10.2")
+
+    def test_where_downloads_may_come_from_and_zip_entries(self):
+        asset_ok = ["https://github.com/spiiritual/daisy/releases/download/v0.2.0/daisy-v0.2.0.zip"]
+        asset_bad = ["http://github.com/spiiritual/daisy/releases/download/v0.2.0/daisy-v0.2.0.zip",
+                     "https://github.com/evil/daisy/releases/download/v0.2.0/daisy-v0.2.0.zip",
+                     "https://github.com/spiiritual/daisy-fork/releases/download/x.zip",
+                     "https://github.com.evil.net/spiiritual/daisy/releases/download/x.zip",
+                     "https://github.com:8443/spiiritual/daisy/releases/download/x.zip",
+                     "https://me@github.com/spiiritual/daisy/releases/download/x.zip",
+                     "https://objects.githubusercontent.com/github-production-release-asset/x",
+                     "https://github.com/spiiritual/daisy/releases/download/%2e%2e/%2e%2e/evil/x/releases/download/a.zip",
+                     "https://github.com/spiiritual/daisy/releases/download/v0.2.0/daisy%2Dv0.2.0.zip",
+                     "file:///C:/daisy.zip", "not a url"]
+        redirect_ok = ["https://objects.githubusercontent.com/github-production-release-asset-2e65be/1?x=y",
+                       "https://release-assets.githubusercontent.com/a", "https://github.com/spiiritual/daisy/x",
+                       "https://Objects.GitHubUserContent.com/a"]
+        redirect_bad = ["http://objects.githubusercontent.com/a", "https://evilgithubusercontent.com/a",
+                        "https://githubusercontent.com.evil.net/a", "https://example.com/a", "https://objects.githubusercontent.com:444/a",
+                        "https://raw.githubusercontent.com/someone/repo/main/daisy.zip", "https://gist.githubusercontent.com/a",
+                        "https://evil.githubusercontent.com/a", "https://githubusercontent.com/a"]
+        names_ok = ["plugin.json", "backend/main.lua", "bin/daisy-daemon.exe", ".millennium/Dist/index.js", "backend/",
+                    "bin/console.exe", "backend/com10.lua", "backend/nul_handler.lua", "backend/auxiliary.lua"]
+        names_bad = ["../evil.txt", "backend/../../evil.txt", "/etc/passwd", "C:/Windows/x.dll", "bin\\..\\x", "a/./b",
+                     "backend/data/state.json", "BACKEND/Data/x", "backend/data", "backend/daisy.json", "x/con.", "x/y ", "", "a//b",
+                     "backend/DAISY~1.JSO", "BACKEND/DATA~1/state.json", "bin/CON", "bin/con.txt", "NUL", "lpt1.log", "x/Com9.dll",
+                     "aux .txt", "PRN/x.lua", "bin/CONOUT$", "backend/AUX.tar.gz"]
+        everything = json.dumps({"a": asset_ok + asset_bad, "r": redirect_ok + redirect_bad, "n": names_ok + names_bad})
+        r = ps_json(f"""
+            $t = '{everything}' | ConvertFrom-Json
+            @{{ a = @($t.a | ForEach-Object {{ Test-DaisyAssetUrl $_ }}); r = @($t.r | ForEach-Object {{ Test-DaisyRedirectUrl $_ }});
+               n = @($t.n | ForEach-Object {{ Test-DaisyZipEntryName $_ }}) }} | ConvertTo-Json -Compress""")
+        self.assertEqual(r["a"], [True] * len(asset_ok) + [False] * len(asset_bad))
+        self.assertEqual(r["r"], [True] * len(redirect_ok) + [False] * len(redirect_bad))
+        self.assertEqual(r["n"], [True] * len(names_ok) + [False] * len(names_bad))
+
+    def test_a_stalled_or_trickling_download_times_out(self):
+        server = ReleaseServer(self)
+
+        def stall(w):  # headers and 10 bytes, then nothing
+            w.write(b"x" * 10); w.flush(); time.sleep(8)
+
+        def trickle(w):  # a byte every 0.3 s: never idle for long, never done
+            for _ in range(40):
+                w.write(b"x"); w.flush(); time.sleep(0.3)
+
+        server.routes["/stall"] = (200, {"Content-Length": "100000"}, stall)
+        server.routes["/trickle"] = (200, {"Content-Length": "100000"}, trickle)
+        server.routes["/ok"] = (200, {}, b"y" * 200000)
+        with tempfile.TemporaryDirectory() as d:
+            r = ps_json(f"""
+                $r = @{{}}
+                foreach ($p in 'stall', 'trickle', 'ok') {{
+                    $sw = [Diagnostics.Stopwatch]::StartNew()
+                    try {{
+                        Invoke-DaisyGet -Url ('{server.base}/' + $p) -OutFile (Join-Path '{d}' $p) -MaxBytes 1MB -TimeoutSec 2 -DeadlineSec 4 -FirstUrlOk {{ $true }}
+                        $r[$p] = 'done'
+                    }} catch {{ $r[$p] = $_.Exception.Message }}
+                    $r[$p + '_s'] = $sw.Elapsed.TotalSeconds
+                }}
+                $r | ConvertTo-Json -Compress""")
+        self.assertTrue(r["stall"].startswith("timed out downloading"), r)
+        self.assertLess(r["stall_s"], 4, "the stalled read gave up after its 2 s")
+        self.assertTrue(r["trickle"].startswith("timed out downloading"), r)
+        self.assertGreaterEqual(r["trickle_s"], 3.5)
+        self.assertLess(r["trickle_s"], 6, "the whole download's 4 s deadline")
+        self.assertEqual(r["ok"], "done")
+
+    def test_lua_version_check(self):
+        cli = new_lua().eval('require("daisy_cli")')
+        self.assertTrue(cli.version_ok("0.1.0") and cli.version_ok("10.20.30"))
+        for bad in ("v0.1.0", "0.1", "0.1.0-beta", "0.1.0\n", None, 1):
+            self.assertFalse(cli.version_ok(bad), bad)
+
+
+class SelfUpdater(unittest.TestCase):
+    """The real updater.ps1 against a local stand-in for GitHub (-TestApiUrl), on a fake installed plugin."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "plugins" / "daisy"
+        files = {
+            "plugin.json": json.dumps({"name": "daisy", "version": "0.1.0"}),
+            "backend/main.lua": "-- main v0.1.0",
+            "backend/data/state.json": '{"products":{"3352":{"playtime_minutes":42}},"update_checked_at":1}',
+            "backend/data/avatars/p1.txt": "data:image/png;base64,AAAA",
+            "backend/daisy.json": '{"daemon_path":"C:\\\\dev\\\\daisy-daemon.exe"}',
+            "bin/daisy-app.exe": "OLD APP",
+            "notes.txt": "not part of any release",
+        }
+        for rel, text in files.items():
+            (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / rel).write_text(text, encoding="utf-8")
+        import shutil
+        shutil.copy(PING, self.root / "bin" / "daisy-daemon.exe")  # a real .exe, so it can be running
+        self.server = ReleaseServer(self)
+
+    def snapshot(self):
+        out = {}
+        for p in self.root.rglob("*"):
+            rel = p.relative_to(self.root).as_posix()
+            if p.is_file() and rel != "backend/data/update-status.json":
+                out[rel] = p.read_bytes()
+        return out
+
+    def update(self):
+        p = subprocess.run(PS + ["-File", str(UPDATER), "-PluginDir", str(self.root), "-TestApiUrl", self.server.api],
+                           capture_output=True, text=True, timeout=180, env=UPDATER_TEST_ENV)
+        status = json.loads((self.root / "backend" / "data" / "update-status.json").read_text(encoding="utf-8-sig"))
+        return p.returncode, p.stdout + p.stderr, status
+
+    def assert_refused(self, fragment):
+        before = self.snapshot()
+        code, out, status = self.update()
+        self.assertEqual((code, status["state"]), (1, "error"), out)
+        self.assertIn(fragment, status["error"])
+        self.assertEqual(self.snapshot(), before, "the plugin folder is untouched")
+        return status
+
+    def test_update_replaces_the_plugin_and_keeps_the_users_data(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        user = {k: v for k, v in self.snapshot().items() if k.startswith("backend/data/") or k in ("backend/daisy.json", "notes.txt")}
+        daemon = subprocess.Popen([str(self.root / "bin" / "daisy-daemon.exe"), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        try:
+            code, out, status = self.update()
+            self.assertEqual(code, 0, out)
+            self.assertEqual((status["state"], status["version"], status["from"]), ("updated", "0.2.0", "0.1.0"))
+            after = self.snapshot()
+            self.assertEqual(json.loads(after["plugin.json"])["version"], "0.2.0")
+            self.assertEqual(after["backend/main.lua"], b"-- main v0.2.0")
+            self.assertEqual(after[".millennium/Dist/index.js"], b"// v0.2.0")
+            self.assertEqual(after["bin/daisy-daemon.exe"], b"NEW DAEMON 0.2.0", "the running exe was swapped")
+            self.assertEqual(after["bin/daisy-app.exe"], b"NEW APP 0.2.0")
+            self.assertEqual({k: after[k] for k in user}, user, "state, avatars, daisy.json and other files are untouched")
+            self.assertIn("bin/daisy-daemon.exe.old", after, "the running exe was moved aside")
+            self.assertEqual([k for k in after if k.endswith(".old")], ["bin/daisy-daemon.exe.old"], "other .old files are removed")
+            self.assertIsNone(daemon.poll(), "the running daisy-daemon keeps running")
+            self.assertIn("/cdn/daisy-v0.2.0.zip", self.server.hits, "the download followed the redirect")
+        finally:
+            daemon.kill()
+            daemon.wait()
+        # The next check: nothing newer, and the .old left by the running exe goes.
+        code, out, status = self.update()
+        self.assertEqual((code, status["state"], status["current"], status["latest"]), (0, "current", "0.2.0", "0.2.0"), out)
+        self.assertNotIn("bin/daisy-daemon.exe.old", self.snapshot())
+
+    def test_the_test_url_needs_the_test_switch(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        before = self.snapshot()
+        env = {k: v for k, v in os.environ.items() if k.upper() != "DAISY_UPDATER_TEST"}
+        for value in (None, "0", "true"):
+            if value is not None:
+                env["DAISY_UPDATER_TEST"] = value
+            p = subprocess.run(PS + ["-File", str(UPDATER), "-PluginDir", str(self.root), "-TestApiUrl", self.server.api],
+                               capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+            self.assertIn("only for tests", p.stderr)
+        self.assertEqual(self.server.hits, [], "nothing was fetched")
+        self.assertFalse((self.root / "backend" / "data" / "update-status.json").exists())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_checksum_mismatch_changes_nothing(self):
+        self.server.release("0.2.0", release_zip("0.2.0"), sha_text="0" * 64 + "  daisy-v0.2.0.zip\n")
+        self.assert_refused("checksum mismatch")
+        # A checksum file for another file, or not a checksum file at all.
+        self.server.release("0.2.0", release_zip("0.2.0"), sha_text="a" * 64 + "  daisy-v0.1.0.zip\n")
+        self.assert_refused("is for 'daisy-v0.1.0.zip'")
+        self.server.release("0.2.0", release_zip("0.2.0"), sha_text="<html>")
+        self.assert_refused("isn't a SHA256 checksum file")
+
+    def test_unsafe_zips_are_refused_whole(self):
+        for name in ("../evil.txt", "backend/../../evil.txt", "C:/evil.txt", "backend/data/state.json", "backend/daisy.json",
+                     "backend/DAISY~1.JSO", "bin/CON", "bin/nul.txt"):
+            self.server.release("0.2.0", release_zip("0.2.0", {name: "pwned"}))
+            self.assert_refused("unsafe path")
+        self.assertFalse((self.root.parent / "evil.txt").exists() or (self.root.parent.parent / "evil.txt").exists())
+        self.server.release("0.3.0", release_zip("0.3.0", manifest_version="0.2.0"))
+        self.assert_refused("isn't Daisy v0.3.0")
+
+    def test_only_a_strictly_newer_release_from_the_release_url(self):
+        before = self.snapshot()
+        for version, kw in (("0.1.0", {}), ("0.0.9", {}), ("0.3.0", {"prerelease": True})):
+            self.server.release(version, release_zip(version), **kw)
+            code, out, status = self.update()
+            self.assertEqual((code, status["state"]), (0, "current"), out)
+        self.assertEqual(self.snapshot(), before)
+        self.server.release("0.2.0", release_zip("0.2.0"), tag="release-2")
+        self.assert_refused("isn't vX.Y.Z")
+        other = self.server.base.replace("127.0.0.1", "localhost")
+        self.server.release("0.2.0", release_zip("0.2.0"), zip_url=f"{other}/spiiritual/daisy/releases/download/v0.2.0/daisy-v0.2.0.zip")
+        self.assert_refused("refusing a release asset")
+        # No release published (the API answers 404): nothing to do.
+        self.server.routes.clear()
+        code, out, status = self.update()
+        self.assertEqual((code, status["state"]), (0, "current"), out)
+        self.assertEqual(self.snapshot(), before)
+
+
+class Packaging(unittest.TestCase):
+    """package.ps1 -SkipBuild, and its zip installed by the updater."""
+
+    def test_release_zip_and_checksum_then_self_update_from_it(self):
+        import hashlib, struct, zipfile
+        version = json.loads((PLUGIN / "plugin.json").read_text(encoding="utf-8"))["version"]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "daisy-daemon.exe").write_bytes(b"DAEMON BUILD")
+            (d / "daisy-app.exe").write_bytes(b"APP BUILD")
+            # package.ps1 runs from a copy of the plugin (and the icon's SVG at the same place relative to it), so the
+            # things that must never be packaged can be planted without touching the real backend\.
+            import shutil
+            copy = d / "repo" / "plugins" / "millennium"
+            shutil.copytree(BACKEND, copy / "backend", ignore=shutil.ignore_patterns("data", "daisy.json", "__pycache__"))
+            for rel in ("package.ps1", "plugin.json", ".millennium/Dist/index.js", "tools/make_icon.py"):
+                (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(PLUGIN / rel, copy / rel)
+            svg = Path("crates/daisy-app/assets/soft-2.svg")
+            (d / "repo" / svg).parent.mkdir(parents=True)
+            shutil.copy(REPO / svg, d / "repo" / svg)
+            for rel in ("backend/data/state.json", "backend/data/avatars/p1.txt", "backend/daisy.json", "backend/zz.tmp",
+                        "backend/updater.ps1.old", "backend/update.log", "backend/main.lua~", "backend/__pycache__/x.pyc"):
+                (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+                (copy / rel).write_text("{}")
+            p = subprocess.run(PS + ["-File", str(copy / "package.ps1"), "-SkipBuild", "-OutDir", str(d / "dist"),
+                                     "-DaemonExe", str(d / "daisy-daemon.exe"), "-AppExe", str(d / "daisy-app.exe")],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            name = f"daisy-v{version}.zip"
+            zip_path = d / "dist" / name
+            data = zip_path.read_bytes()
+            sha = (d / "dist" / (name + ".sha256")).read_bytes()
+            self.assertEqual(sha, f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode(), "<hex>  <name>, LF, no BOM")
+            with zipfile.ZipFile(zip_path) as z:
+                names = sorted(z.namelist())
+                self.assertEqual(names, sorted([
+                    "plugin.json", ".millennium/Dist/index.js", "daisy.ico", "bin/daisy-daemon.exe", "bin/daisy-app.exe",
+                    "backend/catalog.json", "backend/daisy_cli.lua", "backend/main.lua", "backend/updater.ps1", "backend/restart_steam.cmd",
+                ]))
+                self.assertEqual(z.read("bin/daisy-daemon.exe"), b"DAEMON BUILD")
+                self.assertEqual(z.read("backend/updater.ps1"), UPDATER.read_bytes())
+                ico = z.read("daisy.ico")
+            reserved, kind, count = struct.unpack("<HHH", ico[:6])
+            sizes = sorted((ico[6 + 16 * i] or 256) for i in range(count))
+            self.assertEqual((reserved, kind, sizes), (0, 1, [16, 24, 32, 48, 64, 128, 256]))
+
+            # A plugin installed at an older version updates itself from exactly this release.
+            root = d / "steam" / "plugins" / "daisy"
+            (root / "backend" / "data").mkdir(parents=True)
+            (root / "plugin.json").write_text(json.dumps({"name": "daisy", "version": "0.0.1"}))
+            (root / "backend" / "data" / "state.json").write_text('{"keep":true}')
+            server = ReleaseServer(self)
+            server.release(version, data, sha_text=sha.decode())
+            r = subprocess.run(PS + ["-File", str(UPDATER), "-PluginDir", str(root), "-TestApiUrl", server.api],
+                               capture_output=True, text=True, timeout=180, env=UPDATER_TEST_ENV)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual((root / "bin" / "daisy-app.exe").read_bytes(), b"APP BUILD")
+            self.assertEqual((root / "backend" / "restart_steam.cmd").read_bytes(), (BACKEND / "restart_steam.cmd").read_bytes())
+            self.assertEqual((root / "backend" / "data" / "state.json").read_text(), '{"keep":true}')
+            self.assertEqual(json.loads((root / "plugin.json").read_text())["version"], version)
+
+
+class UpdaterLua(LoadsMainLua):
+    """CheckForUpdates / GetUpdateStatus / RestartSteam in main.lua (commands faked), and the bin\\ daemon."""
+
+    def setUp(self):
+        import base64
+        self.calls, self.alive, self.spawned = [], set(), 0
+        self.clock = [1_800_000_000]
+
+        def exec_fn(cmd):
+            self.calls.append(cmd)
+            script = base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le") if "-EncodedCommand " in cmd else cmd
+            if "Start-Process" in script:
+                self.spawned += 1
+                pid = 4000 + self.spawned
+                self.alive.add(pid)
+                self.last_spawn = script
+                return f"{pid} 133000000000000000\r\n"
+            if "Get-Process -Id" in script:
+                pid = int(script.split("Get-Process -Id ")[1].split()[0])
+                return "cmd 133000000000000000\r\n" if pid in self.alive else ""
+            if script.startswith("taskkill"):
+                self.alive.discard(int(script.split()[2]))
+            return ""
+
+        self.exec_fn = exec_fn
+
+    def start(self, version="0.1.0"):
+        lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": r"C:\nope\daisy-daemon.exe"}, plugin_version=version)
+        lua.globals().os.time = lambda *a: self.clock[0]
+        for name in ("updater.ps1", "restart_steam.cmd"):  # shipped next to main.lua
+            (bdir / name).write_text("rem stand-in")
+        self.lua, self.g, self.bdir, self.mocks = lua, g, bdir, mocks
+        return g
+
+    def j(self, s):
+        return json.loads(s)
+
+    def status_file(self, **st):
+        (self.bdir / "data").mkdir(exist_ok=True)
+        (self.bdir / "data" / "update-status.json").write_text(json.dumps(st))
+
+    def test_check_is_detached_and_throttled_to_every_six_hours(self):
+        g = self.start()
+        r = self.j(g.CheckForUpdates())
+        self.assertTrue(r["ok"] and r["started"], r)
+        self.assertIn("-File", self.last_spawn)
+        self.assertIn(str(self.bdir / "updater.ps1"), self.last_spawn)
+        self.assertIn(f"-PluginDir", self.last_spawn)
+        self.assertIn(str(self.plugin_dir), self.last_spawn)
+        self.assertNotIn("TestApiUrl", self.last_spawn, "production never overrides the repo")
+        self.assertEqual(self.j(g.CheckForUpdates()), {"ok": True, "running": True}, "one at a time")
+        self.alive.clear()
+        self.clock[0] += 5 * 3600
+        r = self.j(g.CheckForUpdates())
+        self.assertEqual((r.get("throttled"), self.spawned), (True, 1), "within 6 hours: no new check")
+        self.assertEqual(r["next_check"], 1_800_000_000 + 6 * 3600)
+        state = json.loads((self.bdir / "data" / "state.json").read_text())
+        self.assertEqual(state["update_checked_at"], 1_800_000_000, "kept in state.json")
+        self.clock[0] += 3600 + 1
+        self.assertTrue(self.j(g.CheckForUpdates())["started"])
+        self.assertEqual(self.spawned, 2)
+
+    def test_status_and_the_restart_prompt_once_per_version(self):
+        g = self.start()
+        g.CheckForUpdates()
+        self.status_file(state="checking", current="0.1.0")
+        r = self.j(g.GetUpdateStatus())
+        self.assertEqual((r["running"], r["state"], r.get("updated")), (True, "checking", None))
+        self.alive.clear()
+        self.status_file(state="updated", version="0.2.0", **{"from": "0.1.0"}, checked_at=1)
+        r = self.j(g.GetUpdateStatus())
+        self.assertEqual((r["running"], r["state"], r["version"], r["updated"]), (False, "updated", "0.2.0", True))
+        self.assertEqual(r["loaded"], "0.1.0")
+        self.assertNotIn("updated", self.j(g.GetUpdateStatus()), "only once per version")
+        # Garbage in the status file isn't passed on.
+        self.status_file(state="<script>", version="0.3.0")
+        self.assertNotIn("state", self.j(g.GetUpdateStatus()))
+        self.status_file(state="updated", version="0.3.0<img>")
+        r = self.j(g.GetUpdateStatus())
+        self.assertEqual((r.get("version"), r.get("updated")), (None, None))
+
+    def test_no_prompt_when_steam_already_runs_the_new_version(self):
+        g = self.start(version="0.2.0")
+        self.status_file(state="updated", version="0.2.0", **{"from": "0.1.0"})
+        r = self.j(g.GetUpdateStatus())
+        self.assertFalse(r["updated"])
+
+    def test_a_stuck_updater_is_stopped(self):
+        g = self.start()
+        g.CheckForUpdates()
+        self.clock[0] += 16 * 60
+        r = self.j(g.GetUpdateStatus())
+        self.assertFalse(r["running"])
+        self.assertTrue(any(c.startswith("taskkill /PID 4001") for c in self.calls))
+
+    def test_restart_steam_runs_the_script_detached(self):
+        g = self.start()
+        r = self.j(g.RestartSteam())
+        self.assertTrue(r["ok"] and r["started"], r)
+        self.assertIn("restart_steam.cmd", self.last_spawn)
+        self.assertIn("restart-steam.log", self.last_spawn)
+
+    def test_the_plugins_own_bin_daemon_comes_first(self):
+        g = self.start()
+        exe = self.plugin_dir / "bin" / "daisy-daemon.exe"
+        exe.parent.mkdir()
+        exe.write_bytes(b"")
+        (self.bdir / "daisy.json").write_text(json.dumps({"daemon_path": sys.executable}))
+        lib = self.j(g.GetLibrary())
+        self.assertEqual(lib["daemon"], str(exe))
+
+
+class RestartSteamScript(unittest.TestCase):
+    """restart_steam.cmd for real, with a stand-in "steam" (a copy of ping.exe) instead of Steam."""
+
+    def test_waits_for_the_old_one_to_exit_then_starts_it_again(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as d:
+            steam = Path(d) / "Games & Apps & echo INJECTED" / "Steam"  # cmd must never treat the & as "and then"
+            steam.mkdir(parents=True)
+            fake = steam / "fakesteam.exe"
+            shutil.copy(PING, fake)
+            running = subprocess.Popen([str(fake), "-n", "4", "127.0.0.1"], stdout=subprocess.DEVNULL)  # exits in ~3 s
+            t0 = time.monotonic()
+            p = subprocess.run(["cmd.exe", "/d", "/c", str(BACKEND / "restart_steam.cmd"), str(fake)],
+                               capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            elapsed = time.monotonic() - t0
+            running.wait()
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn(f'shutting down "{fake}"', p.stdout)
+            self.assertIn(f'starting "{fake}"', p.stdout)
+            self.assertNotIn("INJECTED", [l.strip() for l in p.stdout.splitlines()], "no second command ran")
+            self.assertNotIn("is not recognized", p.stderr)
+            self.assertGreaterEqual(elapsed, 2, "it waited for the running one to exit")
+            time.sleep(1)  # let the restarted stand-in (ping without arguments) exit
+            missing = subprocess.run(["cmd.exe", "/d", "/c", str(BACKEND / "restart_steam.cmd"), str(steam / "nope.exe")],
+                                     capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("not found", missing.stdout)
+            self.assertNotIn("INJECTED", [l.strip() for l in missing.stdout.splitlines()])
 
 
 if __name__ == "__main__":

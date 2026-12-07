@@ -4,7 +4,8 @@
 -- `install` / `update` / `uninstall --json` as background jobs, `login` as a detached sign-in window) and keeps a
 -- little state of its own (last played, playtime, the PID of a running `run`, job or sign-in, installs into folders of
 -- the user's choosing, the remembered install folder, the account chosen per game) in backend/data/state.json, plus
--- the last library in backend/data/library.json.
+-- the last library in backend/data/library.json. It also keeps itself up to date from GitHub releases (updater.ps1,
+-- see "Self-update"). backend/data/ is the user's: nothing here or in an update ever replaces it.
 --
 -- Every exported function returns a JSON string: Millennium's IPC only carries booleans, strings and numbers.
 -- Frontend calls arrive as one table of named arguments (`Millennium.callServerMethod("daisy", "Launch", {product_id=3352})`).
@@ -77,13 +78,17 @@ local function file_has_marker(path)
     return okr and type(content) == "string" and content:find(LITE_MARKER, 1, true) ~= nil
 end
 
+--- The plugin's own folder (plugin.json, backend\, bin\, .millennium\).
+local function plugin_dir() return cli.dirname(backend_path()) end
+
 local daemon_cache = nil
 
---- The daisy-daemon executable: backend/daisy.json `daemon_path` (written by install.ps1), %DAISY_DAEMON%,
+--- The daisy-daemon executable: the plugin's own bin\daisy-daemon.exe (release zips and install.ps1 put it there,
+--- next to bin\daisy-app.exe), else (development setups) backend/daisy.json `daemon_path`, %DAISY_DAEMON%,
 --- %LOCALAPPDATA%\daisy\daisy-daemon.exe, or the Ubisoft launcher's upc.exe when it is a Daisy build.
 local function daemon_path()
     if daemon_cache and fs.exists(daemon_cache) then return daemon_cache end
-    local candidates = {}
+    local candidates = { fs.join(plugin_dir(), "bin", "daisy-daemon.exe") }
     local cfg = read_json(backend_path("daisy.json"))
     if cfg and type(cfg.daemon_path) == "string" and cfg.daemon_path ~= "" then candidates[#candidates + 1] = cfg.daemon_path end
     local env = utils.getenv("DAISY_DAEMON")
@@ -864,6 +869,123 @@ function SetGameAccount(args)
     return ok({ account = account_for(g, ps, accounts), account_choice = ps.account })
 end
 
+-- ── Self-update ───────────────────────────────────────────────────────────────────────────────────────────────────
+--
+-- Releases come from the GitHub repo hardcoded here and in updater.ps1 (no setting can point them elsewhere).
+-- CheckForUpdates (the frontend calls it once after Steam starts) runs backend\updater.ps1 detached and hidden, at
+-- most once every UPDATE_INTERVAL; the script checks, downloads, verifies (SHA256) and swaps in a newer release by
+-- itself and reports in backend\data\update-status.json. GetUpdateStatus reads that (and whether the script still
+-- runs); `updated` is true once per version, when the frontend should offer RestartSteam.
+
+local UPDATE_REPO = "spiiritual/daisy"
+local UPDATE_INTERVAL = 6 * 3600
+local UPDATER_GIVE_UP_SECONDS = 15 * 60
+local UPDATE_STATES = { checking = true, current = true, updated = true, error = true }
+local loaded_version = nil -- the version this Lua code is (plugin.json when it was loaded)
+
+--- plugin.json's version (X.Y.Z), or nil.
+local function installed_version()
+    local p = read_json(fs.join(plugin_dir(), "plugin.json"))
+    local v = type(p) == "table" and p.version or nil
+    return cli.version_ok(v) and v or nil
+end
+
+local function updater_alive(u)
+    if type(u) ~= "table" or not u.pid or type(u.start) ~= "string" then return false end
+    return cli.process_is(capture(cli.process_check_command(u.pid)), JOB_PROCESS, u.start)
+end
+
+--- backend\data\update-status.json, keeping only well-formed fields.
+local function read_update_status()
+    local s = read_json(backend_path("data", "update-status.json"))
+    if type(s) ~= "table" or not UPDATE_STATES[s.state] then return nil end
+    local out = { state = s.state, checked_at = tonumber(s.checked_at) }
+    for _, k in ipairs({ "current", "latest", "version", "from" }) do
+        if cli.version_ok(s[k]) then out[k] = s[k] end
+    end
+    if type(s.error) == "string" then out.error = s.error:sub(1, 300) end
+    return out
+end
+
+--- Start a background update check (and update) unless one ran in the last UPDATE_INTERVAL or is running.
+--- { started, pid } | { throttled, next_check } | { running }.
+function CheckForUpdates()
+    local s = load_state()
+    local now = os.time()
+    if s.updater and updater_alive(s.updater) then return ok({ running = true }) end
+    local last = tonumber(s.update_checked_at)
+    if last and last <= now and now - last < UPDATE_INTERVAL then
+        return ok({ throttled = true, next_check = last + UPDATE_INTERVAL })
+    end
+    if not installed_version() then return err("plugin.json has no X.Y.Z version") end
+    local script, dir = backend_path("updater.ps1"), plugin_dir()
+    if not fs.exists(script) then return err("backend\\updater.ps1 is missing") end
+    if not (cli.cmd_arg_ok(script) and cli.cmd_arg_ok(dir)) then return err("the plugin's path contains a character cmd.exe can't take: " .. dir) end
+    local data = backend_path("data")
+    if not fs.exists(data) then fs.create_directories(data) end
+    local text = capture(cli.updater_spawn_command(script, dir, backend_path("data", "update.log"), backend_path("data", "update.err")))
+    local pid, start = cli.parse_pid_start(text)
+    if not pid then
+        warn("CheckForUpdates: no PID from Start-Process: " .. text)
+        return err("could not start the updater")
+    end
+    s.update_checked_at = now
+    s.updater = { pid = pid, start = start, started = now }
+    save_state()
+    log(("CheckForUpdates: checking %s for a release newer than v%s (pid %d)"):format(UPDATE_REPO, installed_version(), pid))
+    return ok({ started = true, pid = pid })
+end
+
+--- { running, state = checking|current|updated|error, current (installed version), latest / version, error,
+--- updated }: `updated` is true (once per version) when a newer version was installed and Steam hasn't been restarted
+--- since.
+function GetUpdateStatus()
+    local s = load_state()
+    local running = false
+    if s.updater then
+        running = updater_alive(s.updater)
+        if running and os.time() - (tonumber(s.updater.started) or 0) > UPDATER_GIVE_UP_SECONDS then
+            warn("GetUpdateStatus: the updater has run for 15 minutes; stopping it")
+            if updater_alive(s.updater) then capture(cli.taskkill_command(s.updater.pid)) end
+            running = false
+        end
+        if not running then
+            s.updater = nil
+            save_state()
+        end
+    end
+    local st = read_update_status()
+    local r = { running = running, current = installed_version(), loaded = loaded_version }
+    if st and not (st.state == "checking" and not running) then
+        r.state, r.latest, r.version, r.error, r.checked_at = st.state, st.latest, st.version, st.error, st.checked_at
+    end
+    if not running and st and st.state == "updated" and st.version and s.update_prompted ~= st.version then
+        s.update_prompted = st.version
+        save_state()
+        -- Already running that version (Steam was restarted before the prompt): nothing to offer.
+        r.updated = st.version ~= loaded_version
+    end
+    return ok(r)
+end
+
+--- Restart Steam (to load an installed update): backend\restart_steam.cmd, detached, asks Steam to shut down, waits
+--- for it to exit and starts it again.
+function RestartSteam()
+    local script = backend_path("restart_steam.cmd")
+    if not fs.exists(script) then return err("backend\\restart_steam.cmd is missing") end
+    if not cli.cmd_arg_ok(script) then return err("the plugin's path contains a character cmd.exe can't take: " .. script) end
+    local data = backend_path("data")
+    if not fs.exists(data) then fs.create_directories(data) end
+    local text = capture(cli.job_spawn_command(script, {}, backend_path("data", "restart-steam.log"), backend_path("data", "restart-steam.err")))
+    local pid = cli.parse_pid_start(text)
+    if not pid then
+        warn("RestartSteam: no PID from Start-Process: " .. text)
+        return err("could not start restart_steam.cmd")
+    end
+    log(("RestartSteam: restarting Steam (pid %d)"):format(pid))
+    return ok({ started = true })
+end
+
 --- Frontend log lines end up in Millennium's log for this plugin.
 function Log(args)
     local msg = type(args) == "table" and (args.message or "") or tostring(args or "")
@@ -874,7 +996,8 @@ end
 -- ── Lifecycle ───────────────────────────────────────────────────────────────────────────────────────────────────
 
 local function on_load()
-    log("loading, Millennium " .. tostring(millennium.version and millennium.version() or "?"))
+    loaded_version = installed_version()
+    log(("loading v%s, Millennium %s"):format(tostring(loaded_version), tostring(millennium.version and millennium.version() or "?")))
     local exe = daemon_path()
     if exe then log("daisy-daemon: " .. exe) else warn("daisy-daemon not found; set daemon_path in backend/daisy.json") end
     millennium.ready()

@@ -1467,6 +1467,70 @@ function createDaisy() {
     if (skipped.length) log('already in Steam, not added:', skipped.join(', '));
   }
 
+  // ── Self-update ───────────────────────────────────────────────────────────────────────────────────────────────
+  //
+  // Once per Steam start: CheckForUpdates (the backend throttles it to every 6 hours and does everything in a
+  // detached script), then GetUpdateStatus every few seconds while that runs. When a newer Daisy has been installed,
+  // Steam's own dialog offers to restart Steam (once per version: the backend only says `updated` once).
+
+  let updateTimer = null;
+  let updatePolls = 0;
+  const UPDATE_POLL_MS = 4000;
+  const UPDATE_MAX_POLLS = 240; // 16 minutes; the backend stops a stuck updater after 15
+
+  async function checkForUpdates() {
+    if (disposed) return;
+    let r;
+    try {
+      r = await backend('CheckForUpdates');
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) console.warn(TAG, 'update check not started:', r.error);
+    updatePolls = 0;
+    pollUpdate();
+  }
+
+  async function pollUpdate() {
+    clearTimeout(updateTimer);
+    updateTimer = null;
+    if (disposed) return;
+    let r;
+    try {
+      r = await backend('GetUpdateStatus');
+    } catch (e) {
+      return;
+    }
+    if (disposed || !r.ok) return;
+    if (r.running) {
+      if (++updatePolls < UPDATE_MAX_POLLS) updateTimer = setTimeout(pollUpdate, UPDATE_POLL_MS);
+      return;
+    }
+    if (r.state === 'error') console.warn(TAG, 'update check failed:', r.error);
+    if (r.updated && r.version) offerRestart(r.version);
+  }
+
+  function offerRestart(version) {
+    log('updated to', version);
+    confirmDialog({
+      title: `Daisy updated to v${version}`,
+      description: 'Restart Steam to finish applying the update.',
+      okText: 'Restart Steam',
+      cancelText: 'Later',
+      width: 520,
+      height: 230,
+      onOK: async () => {
+        let r;
+        try {
+          r = await backend('RestartSteam');
+        } catch (e) {
+          r = { ok: false, error: String(e) };
+        }
+        if (!r.ok) notice("Couldn't restart Steam", sentence(r.error || 'Restart Steam yourself to finish the update.'));
+      },
+    });
+  }
+
   async function start() {
     await waitFor(
       () => window.appStore?.m_mapApps?.size > 0 && window.appDetailsStore?.m_mapAppData && window.collectionStore && window.SteamClient?.Apps && overviewClass(),
@@ -1479,6 +1543,7 @@ function createDaisy() {
     if (disposed) return;
     watchAccountPickers();
     fetchIcons();
+    checkForUpdates(); // in the background: never holds up the library
   }
 
   function dispose() {
@@ -1491,6 +1556,8 @@ function createDaisy() {
     unwatchAccountPickers();
     clearInterval(loginTimer);
     loginTimer = null;
+    clearTimeout(updateTimer);
+    updateTimer = null;
     for (const appid of [...games.keys()]) removeApp(appid);
     while (undo.length) undo.pop()();
     setAccounts({ adding: false }); // a settings panel still on screen re-renders as "Daisy isn't running"
@@ -1499,7 +1566,7 @@ function createDaisy() {
   // `keptAway`: SteamClient calls for synthetic ids that were answered here instead of by the native client.
   // `deduped`: library games left out because Steam already has them (see applyLibrary).
   const self = {
-    start, dispose, refresh, games, appIdFor, productIdFor, poll, pollJobs, install, uninstall, startUpdate, accountsUI,
+    start, dispose, refresh, games, appIdFor, productIdFor, poll, pollJobs, install, uninstall, startUpdate, accountsUI, checkForUpdates,
     keptAway: unknownCalls, deduped, ownedInSteam,
   };
   return self;

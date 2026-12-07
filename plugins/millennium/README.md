@@ -17,10 +17,16 @@ Manage → Uninstall runs `daisy-daemon uninstall`.
 ## Install and test
 
 ```powershell
-cargo build -p daisy-daemon                    # or --release; install.ps1 prefers target\release
+cargo build -j 4 -p daisy-daemon -p daisy-app  # or --release; install.ps1 prefers target\release
 .\plugins\millennium\install.ps1               # builds the frontend, copies to <Steam>\millennium\plugins\daisy,
-                                               # writes backend\daisy.json with the daisy-daemon path
+                                               # and daisy-daemon.exe / daisy-app.exe into its bin\
 ```
+
+The installed folder has the same layout as a release zip (see [Release packaging](#release-packaging)). The plugin
+runs `bin\daisy-daemon.exe` when present, which finds the overlay `bin\daisy-app.exe` next to itself. Without a
+`bin\` daemon it falls back to `backend\daisy.json` (`daemon_path`), `%DAISY_DAEMON%`, `%LOCALAPPDATA%\daisy` and the
+Ubisoft launcher, in that order. A running `daisy-daemon.exe` / `daisy-app.exe` is moved aside to `<name>.old`
+instead of failing the copy. `backend\data\` (your state) is kept across reinstalls.
 
 Then in Steam open **Millennium → Plugins**, enable **Daisy**, and let Steam reload. Alternatively, close Steam and
 run `install.ps1 -Enable`, then start Steam. Millennium rewrites `config.json` on exit, so the script refuses to
@@ -63,21 +69,125 @@ per-game account passed as `--account` to `run` / `install` / `update`. Helper t
 `DAISY_DAEMON=<path to daisy-daemon.exe>` to also run it against the real daemon: `library --json` and
 `accounts --json` (this signs the stored accounts in), a detached `run 999999`, and `install` / `uninstall` jobs for
 product 999999, which fail with `NotOwned` / `NotInstalled` without downloading or deleting anything. The daemon side:
-`cargo test -p daisy-daemon` (`tests/library.rs`).
+`cargo test -j 4 -p daisy-daemon` (`tests/library.rs`).
+
+Self-update tests:
+- **The real `updater.ps1`** runs against a local stand-in for the GitHub API and release downloads (`-TestApiUrl`,
+  a test-only parameter; the zip comes through a 302 like GitHub's). The fake installed plugin has a running
+  `bin\daisy-daemon.exe`. The tests check that:
+  - a valid v0.2.0 replaces the plugin, moves the running exe aside and keeps `backend\data\` (state, avatars),
+    `backend\daisy.json` and unrelated files;
+  - a SHA256 mismatch, a checksum file for another name, zip-slip (`../`, `C:/`), `backend/data/…` or
+    `backend/daisy.json` entries, a manifest version that doesn't match the tag, a non-`vX.Y.Z` tag, or an asset
+    URL from another origin each leave the folder byte-for-byte unchanged;
+  - an equal, older or prerelease version, or no release at all (404), does nothing;
+  - `-TestApiUrl` without `DAISY_UPDATER_TEST=1` fetches nothing.
+- **Semver, URL and zip-entry rules** are checked by dot-sourcing the same script (`-LibraryOnly`), and so are
+  the download timeouts, against a server that stalls and one that trickles a byte at a time.
+- **`main.lua`:** the 6-hour throttle (with a fake clock), one updater at a time, a stuck updater killed after
+  15 minutes, the restart prompt once per version (and never when Steam already runs it), sanitised status, and
+  `RestartSteam`.
+- **`restart_steam.cmd`** runs for real with a copy of `ping.exe` standing in for Steam, in a folder named
+  `Games & Apps & echo INJECTED` (no second command may run).
+- **`package.ps1 -SkipBuild`** runs from a temporary copy of the plugin with user data and temp files planted in
+  it (the real `backend\` is never touched), and the test checks that its zip contains exactly the release files (no data,
+  `daisy.json` or temp files), that the `.sha256` file is correct and that the 7-size `daisy.ico` is there. The
+  updater then installs that exact zip.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
-| `plugin.json` | Millennium manifest (`backendType: "lua"`; Millennium 3.x dropped Python backends) |
-| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUpdate`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `GetAccounts`, `AddAccount`, `GetLoginStatus`, `SetDefaultAccount`, `RemoveAccount`, `SetGameAccount`, `Log`; lifecycle `on_load` → `millennium.ready()` |
+| `plugin.json` | Millennium manifest (`backendType: "lua"`; Millennium 3.x dropped Python backends); its `version` is the release version |
+| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUpdate`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `GetAccounts`, `AddAccount`, `GetLoginStatus`, `SetDefaultAccount`, `RemoveAccount`, `SetGameAccount`, `GetAvatar`, `CheckForUpdates`, `GetUpdateStatus`, `RestartSteam`, `Log`; lifecycle `on_load` → `millennium.ready()` |
+| `backend/updater.ps1` | The self-updater (run detached by `CheckForUpdates`) |
+| `backend/restart_steam.cmd` | `steam.exe -shutdown`, wait for it to exit (up to 90 s), start it again (the **Restart Steam** button) |
+| `bin/` | `daisy-daemon.exe`, `daisy-app.exe` (installed / released; not in the repo) |
+| `package.ps1` | Builds the release zip and its `.sha256` into `dist/` (git-ignored) |
+| `tools/make_icon.py` | Pure-Python renderer of the Mark #2 SVG to a multi-size `daisy.ico` (used by `package.ps1`) |
 | `backend/daisy_cli.lua` | Pure helpers: pick the JSON out of `--json` output, map `library` games for the frontend (art, catalog overrides), build the detached-spawn / background-job / sign-in / tasklist / taskkill commands, summarise a job's NDJSON, validate install folders and profile ids |
 | `backend/catalog.json` | Optional per-game overrides (`name`, `steam_app_id`, `developer`, `art`, `hidden`); empty by default, adds no games |
-| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID, jobs, the open sign-in window, installs into folders of your choosing, the remembered install folder, the account chosen per game), `library.json` (last good library, used offline), `job-<id>.jsonl` / `.err` (the running or last job's events and stderr) |
+| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID, jobs, the open sign-in window, installs into folders of your choosing, the remembered install folder, the account chosen per game), `library.json` (last good library, used offline), `job-<id>.jsonl` / `.err` (the running or last job's events and stderr), `avatars/` (cached account pictures), `update-status.json` / `update.log` (the self-updater). Never shipped, packaged or replaced by an update |
 | `frontend/index.js` | Frontend module body (all library integration) |
 | `build.mjs` | Wraps the frontend into `.millennium/Dist/index.js` in the installed Millennium's loader format (no npm deps) |
 | `.millennium/Dist/index.js` | Built bundle, committed so the folder is drop-in |
 | `install.ps1` | Install / enable / uninstall |
+
+## Release packaging
+
+```powershell
+# 1. Bump "version" in plugins\millennium\plugin.json (X.Y.Z, no prefix).
+.\plugins\millennium\package.ps1               # cargo build --release -j 4 (daisy-daemon, daisy-app) + node build.mjs
+.\plugins\millennium\package.ps1 -SkipBuild    # package what target\release and .millennium\Dist already hold
+```
+
+This writes two files to `plugins\millennium\dist\`:
+
+- **`daisy-v<version>.zip`** is the plugin folder, ready to unzip into `<Steam>\millennium\plugins\daisy`. It
+  contains `plugin.json`, `.millennium/Dist/index.js`, `backend/` (without `backend/data/`, `backend/daisy.json` or
+  temp files such as `*.tmp`, `*.old` or `*.log`), `bin/daisy-daemon.exe`, `bin/daisy-app.exe` and `daisy.ico`.
+  `daisy.ico` is Mark #2 at 16–256 px, rendered from `crates/daisy-app/assets/soft-2.svg` by `tools/make_icon.py`;
+  it's left out, with a warning, when Python isn't found or `-NoIcon` is passed.
+- **`daisy-v<version>.zip.sha256`** contains `<lowercase sha256>  daisy-v<version>.zip`.
+
+To publish, create a GitHub Release of **`spiiritual/daisy`** tagged **`v<version>`** (not a draft or prerelease)
+and upload both files with exactly these names. Installed plugins pick it up within six hours of their next Steam
+start.
+
+## Self-update
+
+The update source is hardcoded: `spiiritual/daisy`, in `UPDATE_REPO` in `main.lua` and `$UpdateRepo` in
+`updater.ps1`. There is no setting or config file that points the plugin anywhere else. The only override,
+`-TestApiUrl`, is a parameter that only the tests pass, and the updater refuses it (exit 2, nothing fetched) unless
+`DAISY_UPDATER_TEST=1` is also set.
+
+1. **Check:** when Steam starts, the frontend calls `CheckForUpdates()`, which never blocks.
+   - It checks at most once every 6 hours (`update_checked_at` in `backend/data/state.json`) and runs one updater at
+     a time.
+   - It starts `backend/updater.ps1 -PluginDir <plugin>` detached and hidden, using the same `Start-Process` + PID /
+     StartTime tracking as game jobs. Its output goes to `backend/data/update.log` / `.err`.
+   - An updater still running after 15 minutes is killed.
+2. **Find the release:** the updater reads `https://api.github.com/repos/spiiritual/daisy/releases/latest` over
+   HTTPS, with a 10 s timeout and a 2 MB cap.
+   - The tag must be strict `vX.Y.Z` and newer than `plugin.json`'s version, compared numerically (`0.10.0` >
+     `0.2.0`). Equal, older, draft and prerelease releases are ignored.
+   - It needs both `daisy-v<version>.zip` and `.zip.sha256`.
+3. **Download:** asset URLs must be `https://github.com/spiiritual/daisy/releases/download/…`, with no `%`
+   anywhere (so no encoded `..` or `/`).
+   - Redirects are followed by hand, and each hop must be HTTPS on the default port to exactly `github.com`,
+     `objects.githubusercontent.com` or `release-assets.githubusercontent.com` (not `raw.` or any other
+     user-content host).
+   - The zip is capped at 300 MB.
+   - Every step (the response headers, each read of the body) must make progress within 60 s, and the whole zip
+     download must finish within 12 minutes. A stalled or trickling server ends in a clean "timed out" error
+     instead of a hung updater.
+4. **Verify:** the zip's SHA256 must match the `.sha256` file, and the name in that file must match the zip.
+   Otherwise the updater aborts before touching the plugin.
+5. **Unpack to a temp folder:** every entry is checked first.
+   - Refused: absolute paths, drive letters, `..` or `.` segments, reserved characters, `~` (8.3 short names such
+     as `DAISY~1.JSO` could alias a protected file), device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`,
+     `LPT1`–`LPT9`, with or without an extension), and anything under `backend/data/` or `backend/daisy.json`.
+   - Limits: at most 5000 entries and 1 GB unpacked.
+   - The unpacked `plugin.json` must say `daisy` at the tag's version.
+6. **Swap:** each file is moved aside to `<file>.old` and the new one copied in, with `plugin.json` last.
+   - A running `daisy-daemon.exe` / `daisy-app.exe` can't be overwritten but can be renamed, so a game in progress
+     isn't interrupted.
+   - If any copy fails, everything already swapped is put back.
+   - `.old` files are deleted afterwards; any still locked are deleted on the next check.
+   - `backend/data/` (state, library cache, avatars, jobs) and `backend/daisy.json` are never touched, and files not
+     in the release are left alone.
+7. **Report:** the updater writes `backend/data/update-status.json`: `checking`, then `current` (with `latest`),
+   `updated` (with `version`, `from`) or `error` (with a short message).
+8. **Prompt:** the frontend polls `GetUpdateStatus()` every 4 s while the updater runs.
+   - Once per version, it shows Steam's own dialog **"Daisy updated to vX.Y.Z"** / *Restart Steam to finish applying
+     the update.* with **Restart Steam** and **Later**.
+   - **Restart Steam** runs `backend/restart_steam.cmd` detached. It runs `steam.exe -shutdown`, waits for Steam to
+     exit and starts it again, which loads the new version.
+   - **Later** leaves the update applied on disk; it takes effect on the next Steam start.
+
+To check by hand without waiting, run
+`powershell -ExecutionPolicy Bypass -File backend\updater.ps1 -PluginDir <Steam>\millennium\plugins\daisy`
+and read `backend\data\update-status.json`.
 
 ## How it works (verified on this machine: Millennium 3.x, frontend lib 1.1.2, Steam client of Nov 2026)
 

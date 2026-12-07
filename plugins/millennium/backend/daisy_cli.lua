@@ -237,6 +237,19 @@ function M.profile_id_ok(s)
     return type(s) == "string" and #s <= 64 and s:match("^[%w][%w%-]*$") ~= nil and not s:find("[\128-\255]")
 end
 
+--- Whether `v` is a plain X.Y.Z version (what plugin.json and release tags carry; updater.ps1 compares them).
+function M.version_ok(v)
+    return type(v) == "string" and #v <= 32 and v:match("^%d+%.%d+%.%d+$") ~= nil
+end
+
+--- The detached command (see job_spawn_command) that runs backend\updater.ps1 for the plugin in `plugin_dir`.
+function M.updater_spawn_command(script, plugin_dir, out_file, err_file)
+    return M.job_spawn_command("powershell.exe", {
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+        "-File", script, "-PluginDir", plugin_dir,
+    }, out_file, err_file)
+end
+
 --- Ubisoft's public avatar CDN (no sign-in needed; a profile without its own picture gets Ubisoft's default one).
 M.AVATAR_URL = "https://ubisoft-avatars.akamaized.net/%s/default_146_146.png"
 M.AVATAR_MAX_BYTES = 1048576
@@ -249,10 +262,12 @@ function M.avatar_fetch_command(profile_id, out_file)
     local url = M.AVATAR_URL:format(profile_id)
     return M.encoded_powershell(table.concat({
         "$ProgressPreference = 'SilentlyContinue'",
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12",
         "$o = " .. M.ps_quote(out_file) .. "; $t = $o + '.part'",
         "try {",
         "  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($o))",
-        "  Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -Uri " .. M.ps_quote(url) .. " -OutFile $t -ErrorAction Stop",
+        -- No redirects: the picture must come from the avatar CDN itself (a 3xx counts as "missing").
+        "  Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 0 -Uri " .. M.ps_quote(url) .. " -OutFile $t -ErrorAction Stop",
         "  $b = [IO.File]::ReadAllBytes($t); Remove-Item -LiteralPath $t -Force",
         "  $m = $null",
         "  if ($b.Length -ge 8 -and $b[0] -eq 137 -and $b[1] -eq 80 -and $b[2] -eq 78 -and $b[3] -eq 71) { $m = 'image/png' }",
@@ -264,18 +279,19 @@ function M.avatar_fetch_command(profile_id, out_file)
         "} catch {",
         "  Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue",
         "  $s = $null; try { $s = [int]$_.Exception.Response.StatusCode } catch {}",
-        "  if ($s) { 'http ' + $s } else { 'offline' }",
+        "  if ($_.FullyQualifiedErrorId -like 'MaximumRedirectExceeded*') { 'redirect' }",
+        "  elseif ($s) { 'http ' + $s } else { 'offline' }",
         "}",
     }, "\n"))
 end
 
---- What avatar_fetch_command printed: "ok", "missing" (the CDN has no such avatar, or it isn't an image) or
+--- What avatar_fetch_command printed: "ok", "missing" (the CDN has no such avatar, redirects elsewhere, or it isn't an image) or
 --- "offline" (no answer: try again later, keep any older copy).
 function M.avatar_result(text)
     for _, line in ipairs(lines(text or "")) do
         local l = line:match("^%s*(.-)%s*$")
         if l == "ok" then return "ok" end
-        if l == "bad" or l:match("^http 4%d%d$") then return "missing" end
+        if l == "bad" or l == "redirect" or l:match("^http 4%d%d$") then return "missing" end
         if l == "offline" or l:match("^http %d+$") then return "offline" end
     end
     return "offline"

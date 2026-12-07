@@ -4,7 +4,9 @@
 
 .DESCRIPTION
   Copies plugin.json, backend\ and .millennium\Dist\ to <Steam>\millennium\plugins\daisy, keeping the plugin's
-  saved state (backend\data\) across reinstalls, and writes backend\daisy.json with the daisy-daemon path.
+  saved state (backend\data\) across reinstalls, and copies daisy-daemon.exe (and daisy-app.exe, the overlay, when it
+  is built next to it) into the plugin's bin\, the same layout as a release zip from package.ps1. The plugin prefers
+  bin\daisy-daemon.exe; backend\daisy.json (daemon_path) is only a fallback for setups without one.
 
   Enabling: either toggle "Daisy" in Steam > Millennium > Plugins (recommended; Steam asks to reload), or pass
   -Enable while Steam is closed (Millennium rewrites config.json on exit, so editing it under a running Steam
@@ -21,7 +23,8 @@
 param(
     # Steam's install directory. Default: HKCU\Software\Valve\Steam SteamPath.
     [string]$SteamDir,
-    # daisy-daemon.exe to launch games with. Default: the repo's target\release, then target\debug build.
+    # daisy-daemon.exe to copy into the plugin's bin\ (with daisy-app.exe from the same folder, if there).
+    # Default: the repo's target\release, then target\debug build.
     [string]$DaemonPath,
     # Add "daisy" to Millennium's enabledPlugins (only while Steam is closed).
     [switch]$Enable,
@@ -91,6 +94,26 @@ if (-not $DaemonPath) {
 }
 if ($DaemonPath) { $DaemonPath = (Resolve-Path $DaemonPath).Path }
 else { Write-Warning 'No daisy-daemon.exe found (cargo build -p daisy-daemon); the plugin will look in %DAISY_DAEMON%, %LOCALAPPDATA%\daisy and the Ubisoft launcher.' }
+$AppPath = $null
+if ($DaemonPath) {
+    $AppPath = Join-Path (Split-Path $DaemonPath) 'daisy-app.exe'
+    if (-not (Test-Path $AppPath)) {
+        Write-Warning "No daisy-app.exe next to $DaemonPath (cargo build -p daisy-app); installing without the overlay UI."
+        $AppPath = $null
+    }
+}
+
+# Copy an executable that may be running (daisy-daemon / daisy-app during a game): a running .exe can't be
+# overwritten but can be renamed, so the old one moves aside to <name>.old (removed by the next install or update).
+function Copy-Executable([string]$From, [string]$To) {
+    $old = "$To.old"
+    if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $To) {
+        try { Copy-Item $From $To -Force; return }
+        catch { Move-Item $To $old -Force }
+    }
+    Copy-Item $From $To -Force
+}
 
 if ($PSCmdlet.ShouldProcess($Target, 'install')) {
     New-Item -ItemType Directory -Force (Join-Path $Target 'backend'), (Join-Path $Target '.millennium\Dist') | Out-Null
@@ -99,10 +122,13 @@ if ($PSCmdlet.ShouldProcess($Target, 'install')) {
         Copy-Item -Destination (Join-Path $Target 'backend') -Force
     Copy-Item (Join-Path $Here '.millennium\Dist\index.js') (Join-Path $Target '.millennium\Dist') -Force
     if ($DaemonPath) {
-        Write-Utf8 (Join-Path $Target 'backend\daisy.json') (@{ daemon_path = $DaemonPath } | ConvertTo-Json)
+        New-Item -ItemType Directory -Force (Join-Path $Target 'bin') | Out-Null
+        Copy-Executable $DaemonPath (Join-Path $Target 'bin\daisy-daemon.exe')
+        if ($AppPath) { Copy-Executable $AppPath (Join-Path $Target 'bin\daisy-app.exe') }
     }
     Write-Host "Installed to $Target"
-    if ($DaemonPath) { Write-Host "daisy-daemon: $DaemonPath" }
+    if ($DaemonPath) { Write-Host "daisy-daemon: $DaemonPath -> bin\daisy-daemon.exe" }
+    if ($AppPath) { Write-Host "daisy-app:    $AppPath -> bin\daisy-app.exe" }
 }
 
 if ($Enable) { Set-PluginEnabled $true }
