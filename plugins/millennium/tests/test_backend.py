@@ -178,6 +178,26 @@ class CliHelpers(unittest.TestCase):
             subprocess.run(f"taskkill /PID {p.pid} /T /F", capture_output=True)
             p.wait(timeout=20)
 
+    def test_profile_ids_and_login_spawn(self):
+        ok = self.cli.profile_id_ok
+        for good in ["1946d051-30a5-4323-821f-72c3e3b3e528", "p1", "ABC-123", "x" * 64]:
+            self.assertTrue(ok(good), good)
+        for bad in ["", "-json", "--account", "a b", "a;b", "a&b", "a|b", 'a"b', "a'b", "a%b", "a\\b", "a/b", "a.b", "a_b",
+                    "a\nb", "p\u00e9", "\u0661\u0662", "x" * 65, None, 42]:
+            self.assertFalse(ok(bad), repr(bad))
+        self.assertEqual(self.cli.process_name("C:\\x y\\daisy-daemon.exe"), "daisy-daemon")
+        self.assertEqual(self.cli.process_name("C:\\x\\UPC.EXE"), "UPC")
+        self.assertEqual(self.cli.process_name("C:\\x\\daisy-daemon.cmd"), "cmd")
+        script = self.run_ps_decode(self.cli.login_spawn_command("C:\\Program Files\\Daisy's\\daisy-daemon.exe"))
+        self.assertIn("Start-Process -FilePath 'C:\\Program Files\\Daisy''s\\daisy-daemon.exe' -ArgumentList 'login'", script)
+        self.assertNotIn("Hidden", script, "the sign-in window must be visible")
+        self.assertIn("-PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()", script)
+
+    @staticmethod
+    def run_ps_decode(cmd):
+        import base64
+        return base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le")
+
     def test_read_job_window(self):
         lua = self.lua
         lua.globals().json_decode = lambda s: py_to_lua(lua, json.loads(s))
@@ -422,8 +442,32 @@ with open(os.path.join(here, "calls.txt"), "a") as f:
 cmd = args[0] if args else ""
 if cmd == "library":
     sys.stdout.write(open(os.path.join(here, "library.json")).read()); sys.exit(0)
+accounts_file = os.path.join(here, "accounts.json")
+def load_accounts():
+    return json.load(open(accounts_file)) if os.path.exists(accounts_file) else []
+def find(sel):
+    return next((a for a in load_accounts() if sel in (a["profile_id"], a["display_name"])), None)
 if cmd == "accounts":
-    print("[]"); sys.exit(0)
+    accts = load_accounts()
+    if len(args) >= 3 and args[1] in ("default", "remove"):
+        a = find(args[2])
+        if a is None:
+            sys.stderr.write("error: no stored account matches\n"); sys.exit(1)
+        if args[1] == "default":
+            for x in accts:
+                x["default"] = x["profile_id"] == a["profile_id"]
+        else:
+            accts = [x for x in accts if x["profile_id"] != a["profile_id"]]
+        json.dump(accts, open(accounts_file, "w"))
+        print("ok"); sys.exit(0)
+    print(json.dumps(accts)); sys.exit(0)
+if cmd == "login":
+    # login.json: {"sleep": seconds, "add": account or null}
+    plan = json.load(open(os.path.join(here, "login.json")))
+    time.sleep(plan.get("sleep", 0))
+    if plan.get("add"):
+        accts = load_accounts(); accts.append(plan["add"]); json.dump(accts, open(accounts_file, "w"))
+    sys.exit(0)
 if cmd == "install" and "--dir" in args:
     d = args[args.index("--dir") + 1]
     os.makedirs(os.path.join(d, "Bin"), exist_ok=True)
@@ -640,6 +684,180 @@ class Jobs(LoadsMainLua):
         self.assertEqual((s["state"], s["error"]["kind"]), ("failed", "Exited"))
         self.assertIn("no stored account owns product 720", s["error"]["message"])
         self.assertIn("pending_dir", self.state()["products"]["720"], "a failed install can be resumed")
+
+    # ── updates and accounts ──
+
+    P1, P2, P3 = "1946d051-30a5-4323-821f-72c3e3b3e528", "00000000-1111-2222-3333-444444444444", "abcdef12-0000-4000-8000-000000000003"
+
+    def accounts(self, *accts):
+        (self.fake_dir / "accounts.json").write_text(json.dumps([
+            {"profile_id": p, "user_id": "u", "username": n.lower(), "display_name": n, "default": d} for p, n, d in accts]), encoding="ascii")
+
+    def library(self, *games):
+        (self.fake_dir / "library.json").write_text(json.dumps({"games": list(games)}), encoding="ascii")
+
+    def daemon_calls(self):
+        p = self.fake_dir / "calls.txt"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def test_update_of_a_tracked_install(self):
+        self.accounts((self.P1, "One", True), (self.P2, "Two", False))
+        g = self.start()
+        # An install of ours (the registry doesn't know its folder)...
+        self.script("install", STARTED, ev(type="InstallFinished", product_id=720, ok=True, install_dir=self.dir, downloaded=800))
+        g.StartInstall(self.t(product_id=720, install_dir=self.dir))
+        self.wait(lambda s: s["kind"] == "install" and s["state"] == "finished")
+        # ...that daisy-daemon, told about the folder, says is behind the latest build. Both accounts own the game.
+        self.library({"product_id": 720, "name": "Assassin's Creed Unity", "owned": True, "installed": True, "platform": "ubisoft",
+                      "install_dir": self.dir, "accounts": [self.P1, self.P2], "start_exe": "Bin\\game.exe",
+                      "latest_manifest": "B" * 40, "installed_manifest": "A" * 40, "update_available": True})
+        game = json.loads(g.GetLibrary())["games"][0]
+        self.assertIn(f'library --install "720={self.dir}" --json', self.daemon_calls())
+        self.assertEqual((game["installed"], game["update_available"], game["account"]), (True, True, self.P1), "the default account")
+        self.assertTrue(json.loads(g.SetGameAccount(self.t(product_id=720, profile_id=self.P2)))["ok"])
+
+        self.script("update", ev(type="InstallStarted", product_id=720, manifest="B" * 40, bytes_total=4000, download_total=800, files_total=3, update=True),
+                    ev(type="Phase", product_id=720, phase="downloading"),
+                    ev(type="Progress", product_id=720, downloaded=336, download_total=800, written=0, bytes_total=4000, files_done=0, files_total=3, bps=1),
+                    "SLEEP 3", ev(type="Phase", product_id=720, phase="finalizing"),
+                    ev(type="InstallFinished", product_id=720, ok=True, manifest="B" * 40, install_dir=self.dir, downloaded=800))
+        r = json.loads(g.StartUpdate(self.t(product_id=720)))
+        self.assertTrue(r["ok"], r)
+        s = self.wait(lambda s: s["percent"] == 42)
+        self.assertEqual((s["kind"], s["state"], s["phase"], s["update"]), ("update", "running", "downloading", True))
+        self.assertIn(f'update 720 --dir "{self.dir}" --account {self.P2} --json', self.daemon_calls())
+        # One job at a time.
+        self.assertTrue(json.loads(g.StartUpdate(self.t(product_id=720)))["already_running"])
+        self.assertIn("updating", json.loads(g.StartInstall(self.t(product_id=720, install_dir=self.dir)))["error"])
+        self.assertIn("updating", json.loads(g.StartUninstall(self.t(product_id=720)))["error"])
+
+        s = self.wait(lambda s: s["state"] != "running")
+        self.assertEqual((s["state"], s["percent"], s["update_available"]), ("finished", 100, False), s)
+        p = self.state()["products"]["720"]
+        self.assertEqual((p["installed"], p["install_dir"]), (True, self.dir), "still installed where it was")
+        cached = json.loads((self.bdir / "data" / "library.json").read_text())["games"][0]
+        self.assertEqual((cached["update_available"], cached["installed_manifest"]), (False, "B" * 40))
+
+    def test_update_lets_the_daemon_find_a_registry_install_and_refuses_uninstalled_games(self):
+        self.accounts((self.P1, "One", True))
+        self.library({"product_id": 3352, "name": "UNO", "owned": True, "installed": True, "install_dir": "C:\\g\\UNO",
+                      "accounts": [self.P1], "update_available": True},
+                     {"product_id": 720, "name": "Assassin's Creed Unity", "owned": True, "installed": False, "accounts": [self.P1]})
+        g = self.start()
+        lib = json.loads(g.GetLibrary())
+        self.assertIn("library --json", self.daemon_calls(), "no tracked installs: no --install")
+        self.assertEqual([x["account"] for x in lib["games"]], [self.P1, self.P1], "the only owner, without asking")
+        self.assertIn("isn't installed", json.loads(g.StartUpdate(self.t(product_id=720)))["error"])
+        self.assertFalse(json.loads(g.StartUpdate(self.t(product_id="3352; calc")))["ok"])
+        self.script("update", ev(type="InstallFinished", product_id=3352, ok=True, up_to_date=True, install_dir="C:\\g\\UNO", downloaded=0))
+        self.assertTrue(json.loads(g.StartUpdate(self.t(product_id=3352)))["ok"])
+        s = None
+        for _ in range(60):
+            s = json.loads(g.GetJobStatus(self.t(product_id=3352)))["job"]
+            if s and s["state"] != "running":
+                break
+            time.sleep(0.3)
+        self.assertEqual((s["kind"], s["state"], s["up_to_date"]), ("update", "finished", True), s)
+        self.assertIn(f"update 3352 --account {self.P1} --json", self.daemon_calls())
+
+    def test_add_account_set_default_remove(self):
+        self.accounts((self.P1, "One", True))
+        (self.fake_dir / "login.json").write_text(json.dumps({"sleep": 2, "add": {
+            "profile_id": self.P2, "user_id": "u2", "username": "two", "display_name": "Two", "default": False}}), encoding="ascii")
+        g = self.start()
+        a = json.loads(g.GetAccounts())
+        self.assertEqual((a["accounts"], a["adding"]), ([{"profile_id": self.P1, "display_name": "One", "default": True}], False))
+        self.assertEqual(json.loads(g.GetLoginStatus())["state"], "none")
+
+        t0 = time.monotonic()
+        r = json.loads(g.AddAccount())
+        self.assertTrue(r["ok"], r)
+        self.assertLess(time.monotonic() - t0, 10, "AddAccount must not wait for the sign-in")
+        self.assertEqual(json.loads(g.GetLoginStatus())["state"], "running")
+        self.assertTrue(json.loads(g.AddAccount())["already_running"], "one sign-in window at a time")
+        self.assertTrue(json.loads(g.GetAccounts())["adding"])
+        end = time.monotonic() + 30
+        while (st := json.loads(g.GetLoginStatus()))["state"] == "running" and time.monotonic() < end:
+            time.sleep(0.3)
+        self.assertEqual((st["state"], [x["profile_id"] for x in st["added"]]), ("finished", [self.P2]), st)
+        self.assertIn("login", self.daemon_calls())
+
+        # Set Default / Remove: only well-formed ids of stored accounts ever reach the command line.
+        before = len(self.daemon_calls())
+        for bad in ["", "-json", "--account", f"{self.P2} --json", f"{self.P2}&calc", f'{self.P2}"', "..\\x", "a b", "p\u00e9", "x" * 65, 42, None]:
+            for fn in (g.SetDefaultAccount, g.RemoveAccount):
+                r = json.loads(fn(self.t(profile_id=bad)))
+                self.assertFalse(r["ok"], (fn, bad))
+                self.assertEqual(r["error"], "That isn't a Ubisoft profile id.", bad)
+        r = json.loads(g.SetDefaultAccount(self.t(profile_id=self.P3)))
+        self.assertEqual(r["error"], "No stored account has that profile id.")
+        self.assertFalse(any(c.startswith("accounts default") or c.startswith("accounts remove") for c in self.daemon_calls()[before:]))
+
+        r = json.loads(g.SetDefaultAccount(self.t(profile_id=self.P2)))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual({x["profile_id"]: x["default"] for x in r["accounts"]}, {self.P1: False, self.P2: True})
+        self.assertIn(f"accounts default {self.P2}", self.daemon_calls())
+
+        # A game set to play as P1 goes back to the automatic choice once P1 is removed.
+        self.library({"product_id": 4000, "name": "Both", "owned": True, "installed": True, "accounts": [self.P1, self.P2]})
+        g.GetLibrary()
+        self.assertTrue(json.loads(g.SetGameAccount(self.t(product_id=4000, profile_id=self.P1)))["ok"])
+        r = json.loads(g.RemoveAccount(self.t(profile_id=self.P1)))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([x["profile_id"] for x in r["accounts"]], [self.P2])
+        self.assertIn(f"accounts remove {self.P1}", self.daemon_calls())
+        self.assertNotIn("account", self.state()["products"]["4000"])
+
+    def test_login_window_closed_without_signing_in(self):
+        self.accounts((self.P1, "One", True))
+        (self.fake_dir / "login.json").write_text(json.dumps({"sleep": 0, "add": None}), encoding="ascii")
+        g = self.start()
+        self.assertTrue(json.loads(g.AddAccount())["ok"])
+        end = time.monotonic() + 30
+        while (st := json.loads(g.GetLoginStatus()))["state"] == "running" and time.monotonic() < end:
+            time.sleep(0.3)
+        self.assertEqual((st["state"], len(st["added"])), ("finished", 0), "an empty Lua table may encode as {}")
+        self.assertEqual(json.loads(g.GetLoginStatus())["state"], "none", "reported once")
+
+    def test_per_game_account_choice_and_account_flag(self):
+        self.accounts((self.P1, "One", True), (self.P2, "Two", False), (self.P3, "Three", False))
+        self.library({"product_id": 4000, "name": "Both", "owned": True, "installed": True, "install_dir": "C:\\g\\Both", "accounts": [self.P1, self.P2]},
+                     {"product_id": 3352, "name": "UNO", "owned": True, "installed": True, "install_dir": "C:\\g\\UNO", "accounts": [self.P3]},
+                     {"product_id": 9999, "name": "Nobody's", "owned": False, "installed": True, "install_dir": "C:\\g\\X", "accounts": []})
+        g = self.start()
+        lib = {x["product_id"]: x for x in json.loads(g.GetLibrary())["games"]}
+        self.assertEqual((lib[4000]["account"], lib[3352]["account"], lib[9999].get("account")), (self.P1, self.P3, None))
+
+        # Only an account that owns the game, and only a well-formed id.
+        self.assertEqual(json.loads(g.SetGameAccount(self.t(product_id=4000, profile_id=self.P3)))["error"], "That account doesn't own this game.")
+        self.assertEqual(json.loads(g.SetGameAccount(self.t(product_id=4000, profile_id="x; calc")))["error"], "That isn't a Ubisoft profile id.")
+        r = json.loads(g.SetGameAccount(self.t(product_id=4000, profile_id=self.P2)))
+        self.assertEqual((r["ok"], r["account"]), (True, self.P2))
+        self.assertEqual(json.loads(g.GetLibrary())["games"][0]["account_choice"], self.P2)
+
+        def launched_with(pid):
+            self.calls.clear()
+            self.assertTrue(json.loads(g.Launch(self.t(product_id=pid)))["ok"])
+            self.assertFalse([c for c in self.calls if "accounts --json" in c], "Launch reads the cached account list")
+            return next(c for c in self.calls if "Start-Process" in c)
+
+        self.assertIn(f"'run','4000','--account','{self.P2}'", launched_with(4000), "the chosen account")
+        self.assertIn(f"'run','3352','--account','{self.P3}'", launched_with(3352), "the only owner")
+        self.assertNotIn("--account", launched_with(9999), "nobody stored owns it: daisy-daemon decides")
+        # Removing an account refreshes the cache: the game it was chosen for goes back to the default.
+        self.assertTrue(json.loads(g.RemoveAccount(self.t(profile_id=self.P2)))["ok"])
+        self.assertIn(f"'run','4000','--account','{self.P1}'", launched_with(4000), "the cache saw the removal")
+        self.assertTrue(json.loads(g.RemoveAccount(self.t(profile_id=self.P3)))["ok"])
+        self.assertNotIn("--account", launched_with(3352), "its only owner is gone")
+        self.accounts((self.P1, "One", True), (self.P2, "Two", False), (self.P3, "Three", False))
+        g.GetAccounts()
+        self.assertTrue(json.loads(g.SetGameAccount(self.t(product_id=4000, profile_id=self.P2)))["ok"])
+        # Back to automatic: the default account (it owns the game).
+        self.assertEqual(json.loads(g.SetGameAccount(self.t(product_id=4000, profile_id="")))["account"], self.P1)
+        # INSTALL passes the account too.
+        g.StartInstall(self.t(product_id=4000, install_dir=str(self.fake_dir / "games" / "Both")))
+        time.sleep(1.5)
+        self.assertTrue(any(c.startswith("install 4000 --dir") and f"--account {self.P1} --json" in c for c in self.daemon_calls()), self.daemon_calls())
 
     @unittest.skipUnless(os.environ.get("DAISY_DAEMON"), "set DAISY_DAEMON to run against a real daisy-daemon")
     def test_real_daemon_detached_spawn(self):

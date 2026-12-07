@@ -288,6 +288,31 @@ pub struct LibraryGame {
     pub logo_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_image: Option<String>,
+    /// The current build's manifest id (`OwnedGame.latest_manifest`, upper-case hex SHA1), when demux sends one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_manifest: Option<String>,
+    /// The manifest the install holds completely (`uplay_install.state`'s `manifest_sha1`, upper-case).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_manifest: Option<String>,
+    /// Installed, and the install isn't the latest build: its manifest differs from `latest_manifest`
+    /// (case-insensitively), or an update download was left unfinished (`downloading_sha1`). `daisy-daemon update`
+    /// brings it up to date.
+    pub update_available: bool,
+}
+
+/// What an install directory's `uplay_install.state` says about updates: (complete manifest, update needed).
+/// `(None, false)` without a readable state file: nothing to compare, so no update is claimed.
+pub fn install_update_state(install_dir: &Path, latest: Option<&str>) -> (Option<String>, bool) {
+    let Ok(s) = crate::manifest::read_install_state(&install_dir.join(crate::manifest::INSTALL_STATE)) else {
+        return (None, false);
+    };
+    let installed = s.manifest_sha1.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_ascii_uppercase);
+    let interrupted = s.downloading_sha1.as_deref().is_some_and(|d| !d.trim().is_empty());
+    let update = match latest {
+        None => false,
+        Some(l) => interrupted || installed.as_deref().is_some_and(|m| !m.eq_ignore_ascii_case(l)),
+    };
+    (installed, update)
 }
 
 /// An image file name from the configuration as a CDN URL; a value that is already a URL is kept.
@@ -331,6 +356,9 @@ fn candidate(owned: &OwnedGame, cfg: &ProductConfig, product_id: u32) -> Candida
             thumb_image: image_url(cfg, "root.thumb_image"),
             logo_image: image_url(cfg, "root.logo_image"),
             background_image: image_url(cfg, "root.background_image"),
+            latest_manifest: owned.latest_manifest_id(),
+            installed_manifest: None,
+            update_available: false,
         },
         steam_copy_of,
     }
@@ -374,6 +402,9 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
         for (g, cfg) in account_games(games) {
             let Some(id) = g.product_id else { continue };
             let c = by_id.entry(id).or_insert_with(|| candidate(&g, &cfg, id));
+            if c.game.latest_manifest.is_none() {
+                c.game.latest_manifest = g.latest_manifest_id(); // another owner's list may have it
+            }
             if !c.game.accounts.contains(&account.profile_id) {
                 c.game.accounts.push(account.profile_id.clone());
             }
@@ -418,6 +449,9 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
                 thumb_image: None,
                 logo_image: None,
                 background_image: None,
+                latest_manifest: None,
+                installed_manifest: None,
+                update_available: false,
             },
             steam_copy_of: None,
         });
@@ -428,6 +462,9 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
         c.game.install_dir = Some(inst.install_dir.display().to_string());
         c.game.exe = installed_exe(&inst.install_dir, c.game.start_exe.as_deref(), inst.executable.as_ref())
             .map(|p| p.display().to_string());
+        let (installed_manifest, update) = install_update_state(&inst.install_dir, c.game.latest_manifest.as_deref());
+        c.game.installed_manifest = installed_manifest;
+        c.game.update_available = update;
     }
 
     let mut out: Vec<LibraryGame> = by_id.into_values().map(|c| c.game).collect();
@@ -450,7 +487,8 @@ pub fn format_library(games: &[LibraryGame]) -> String {
             };
             let steam = g.steam_app_id.map(|s| format!("  steam:{s}")).unwrap_or_default();
             let platform = if g.platform == "steam" { "  (Steam copy)" } else { "" };
-            format!("{:>6}  {:<40} {:<9}{steam}{platform}\n", g.product_id, g.name, state)
+            let update = if g.update_available { "  update available" } else { "" };
+            format!("{:>6}  {:<40} {:<9}{steam}{platform}{update}\n", g.product_id, g.name, state)
         })
         .collect()
 }

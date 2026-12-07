@@ -231,6 +231,30 @@ function M.parse_pid_start(text)
     return nil
 end
 
+--- Whether `s` is a well-formed Ubisoft profile id: ASCII letters, digits and `-` only (a UUID is), starting with a
+--- letter or digit (so it can never read as a command-line flag), at most 64 characters.
+function M.profile_id_ok(s)
+    return type(s) == "string" and #s <= 64 and s:match("^[%w][%w%-]*$") ~= nil and not s:find("[\128-\255]")
+end
+
+--- A cmd.exe command line that starts `"exe" login` (Ubisoft's sign-in page in daisy-daemon's own window) detached
+--- and prints "<pid> <start>" like job_spawn_command. The window is left visible: it is the whole point.
+function M.login_spawn_command(exe)
+    assert(M.cmd_arg_ok(exe), "path not allowed")
+    local dir = M.dirname(exe)
+    return M.encoded_powershell("$p = Start-Process -FilePath " .. M.ps_quote(exe) .. " -ArgumentList 'login'"
+        .. " -WorkingDirectory " .. M.ps_quote(dir ~= "" and dir or ".")
+        .. " -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()")
+end
+
+--- The process name Get-Process reports for what Start-Process started from `exe` (`C:\x\daisy-daemon.exe` →
+--- `daisy-daemon`; a `.cmd`/`.bat` script runs in `cmd`).
+function M.process_name(exe)
+    local base = M.basename(exe)
+    if base:lower():match("%.cmd$") or base:lower():match("%.bat$") then return "cmd" end
+    return (base:gsub("%.[eE][xX][eE]$", ""))
+end
+
 --- A command printing "<process name> <StartTime.ToFileTimeUtc()>" for `pid`, or nothing when there is no such
 --- process (or its start time can't be read).
 function M.process_check_command(pid)

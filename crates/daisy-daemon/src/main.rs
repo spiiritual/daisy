@@ -679,7 +679,7 @@ fn direct(cmd: Command) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Command::Library { account, json } => {
+        Command::Library { account, json, installs } => {
             ensure_console(false);
             let store = match account_store() {
                 Ok(s) => s,
@@ -689,7 +689,14 @@ fn direct(cmd: Command) -> ExitCode {
             let auth = ubiservices(0);
             let dmx = dmx_from_env();
             let provider = dmx.as_ref().map(|d| d as &dyn OwnedGamesProvider);
-            let r = rt.block_on(commands::library(&store, auth.as_ref(), provider, &WindowsInstallRegistry, account.as_deref()));
+            let r = rt.block_on(commands::library(
+                &store,
+                auth.as_ref(),
+                provider,
+                &WindowsInstallRegistry,
+                account.as_deref(),
+                &installs,
+            ));
             let Some(lib) = report(r) else { return ExitCode::FAILURE };
             if json {
                 println!("{}", commands::ascii_json(&lib));

@@ -22,6 +22,13 @@ const MILLENNIUM_IS_CLIENT_MODULE=!0,pluginName="daisy";(window.PLUGIN_LIST||={}
 //     `status_percentage` ("<name> - 42%" in the list), and the details page's status block (its class patched for
 //     Daisy apps only) shows Steam's own "42% Complete" with Steam's progress bar. Its PAUSE button
 //     (Downloads.EnableAllDownloads(false)) offers to stop the Daisy download instead of pausing Steam's.
+//   * Updates: an installed game whose build isn't the latest (`update_available` from `library --json`) shows Steam's
+//     UPDATE REQUIRED (20) with the blue UPDATE button, which calls Downloads.ResumeAppUpdate: that runs
+//     `daisy-daemon update` as a job, shown as UPDATING (6) with the same progress, then back to PLAY.
+//   * Ubisoft accounts: managed in Daisy's panel in Millennium's settings sidebar (stored accounts with ★ default,
+//     Set Default, Remove, Add Ubisoft account → daisy-daemon's sign-in window). On a game's page, only when 2+
+//     stored accounts own it, an "<account> ▾" button beside the gear picks which one plays it (saved per game by
+//     the backend, passed as `--account` to run / install / update); with one owner the page is untouched.
 //     Steam's bottom Downloads bar and Downloads page are left alone: they show the native client's download queue.
 //   * Artwork: the URL builder every library image goes through (B7.BuildLibraryAssetURL) maps synthetic ids to
 //     catalog art (or to a Steam app's art via `steam_app_id`); icons come from the community icon hash.
@@ -39,7 +46,10 @@ const ID_BASE = 0x7a000000; // 2046820352: far above real app ids, below the 2^3
 const ID_SPAN = 0x01000000;
 // EDisplayStatus values as Steam's library renders them (checked one by one against the client: 2 "UNINSTALLING",
 // 3 "INSTALLING", 7 "DOWNLOADING" with the PAUSE button and "<name> - NN%" in the game list).
-const DS = { Launching: 1, Uninstalling: 2, Installing: 3, Running: 4, Downloading: 7, ReadyToInstall: 9, ReadyToLaunch: 11 };
+const DS = {
+  Launching: 1, Uninstalling: 2, Installing: 3, Running: 4, Updating: 6, Downloading: 7, ReadyToInstall: 9, ReadyToLaunch: 11,
+  UpdateRequired: 20,
+};
 const JOB_POLL_MS = 1000;
 const APP_TYPE_GAME = 1;
 // SteamClient namespaces whose calls take an app/game id first; synthetic ids must never reach them natively.
@@ -203,6 +213,9 @@ function createDaisy() {
   const handledJobs = new Set(); // "<product id>:<started>" of finished jobs already acted on
   let lastLibrary = []; // GetLibrary's games, re-applied when Steam's own library may have changed
   let recheckTimer = null;
+  // Set by dispose(): nothing may add games, patches, timers or page elements afterwards, even from a call that was
+  // already waiting on the backend, or from a settings panel that is still on screen.
+  let disposed = false;
   const deduped = []; // "<name> (<product id> → Steam <app id>)" for games Steam already has
   let icons = {};
   try {
@@ -244,10 +257,12 @@ function createDaisy() {
     const j = activeJob(g);
     if (j) {
       if (j.kind === 'uninstall') return DS.Uninstalling;
+      if (j.kind === 'update') return DS.Updating;
       return j.phase === 'finalizing' || j.phase === 'post_install' ? DS.Installing : DS.Downloading;
     }
     if (g.running) return DS.Running;
     if (g.launching) return DS.Launching;
+    if (g.installed && g.update_available === true) return DS.UpdateRequired;
     return g.installed ? DS.ReadyToLaunch : DS.ReadyToInstall;
   }
 
@@ -385,6 +400,7 @@ function createDaisy() {
 
   /** (Re)publish a game: a fresh overview object, so Steam's observers re-render (overviews aren't observable). */
   function upsert(g) {
+    if (disposed) return;
     const appid = appIdFor(g.product_id);
     games.set(appid, g);
     const ov = makeOverview(g);
@@ -610,15 +626,35 @@ function createDaisy() {
     });
   }
 
-  /** Steam's PAUSE on a Daisy download: offer to stop it (the downloaded data stays; INSTALL resumes). */
+  /** UPDATE (Steam's Downloads.ResumeAppUpdate) on an installed Daisy game: `daisy-daemon update` in the background. */
+  async function startUpdate(appid) {
+    const g = games.get(appid);
+    if (!g || !g.installed || activeJob(g)) return;
+    let r;
+    try {
+      r = await backend('StartUpdate', { product_id: g.product_id });
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) {
+      notice(`Couldn't update ${g.name}`, sentence(r.error || 'daisy-daemon did not start.'));
+      return;
+    }
+    log('update', g.product_id, 'pid', r.pid);
+    update(appid, { job: { kind: 'update', state: 'running', started: r.started, phase: 'ownership', percent: 0, install_dir: r.install_dir || g.install_dir } });
+    startJobPolling();
+  }
+
+  /** Steam's PAUSE on a Daisy download: offer to stop it (the downloaded data stays; INSTALL/UPDATE resumes). */
   function cancelDownload(appid) {
     const g = games.get(appid);
     const j = activeJob(g);
-    if (!j || j.kind !== 'install') return;
+    if (!j || (j.kind !== 'install' && j.kind !== 'update')) return;
+    const updating = j.kind === 'update';
     confirmDialog({
-      title: `Stop downloading ${g.name}?`,
-      description: `What is already downloaded stays in ${j.install_dir || 'the install folder'}. Click INSTALL to resume.`,
-      okText: 'Stop download',
+      title: updating ? `Stop updating ${g.name}?` : `Stop downloading ${g.name}?`,
+      description: `What is already downloaded stays in ${j.install_dir || g.install_dir || 'the install folder'}. Click ${updating ? 'UPDATE' : 'INSTALL'} to resume.`,
+      okText: updating ? 'Stop update' : 'Stop download',
       cancelText: 'Keep downloading',
       width: 560,
       height: 250,
@@ -628,6 +664,342 @@ function createDaisy() {
         await pollJobs();
       },
     });
+  }
+
+  // ── Ubisoft accounts ──────────────────────────────────────────────────────────────────────────────────────────
+  //
+  // Managing accounts (★ default, Set Default, Remove, Add Ubisoft account → daisy-daemon's sign-in window, polled
+  // until it closes, then the library is reloaded) lives in Daisy's panel in Millennium's settings sidebar
+  // (`SettingsPanel`, returned by the plugin's default export). A game page only gets the account picker, and only
+  // when 2+ stored accounts own that game.
+
+  const accounts = { list: [], adding: false, message: '', listeners: new Set() };
+  let loginTimer = null;
+
+  function setAccounts(changes) {
+    Object.assign(accounts, changes);
+    for (const f of accounts.listeners) {
+      try {
+        f();
+      } catch {}
+    }
+  }
+
+  async function loadAccounts() {
+    let r;
+    try {
+      r = await backend('GetAccounts');
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) return setAccounts({ message: sentence(r.error || 'daisy-daemon did not answer.') });
+    setAccounts({ list: asList(r.accounts), adding: !!r.adding });
+    if (r.adding) watchLogin();
+  }
+
+  function watchLogin() {
+    if (loginTimer || disposed) return;
+    loginTimer = setInterval(async () => {
+      let r;
+      try {
+        r = await backend('GetLoginStatus');
+      } catch {
+        return;
+      }
+      if (r.state === 'running' || disposed) return;
+      clearInterval(loginTimer);
+      loginTimer = null;
+      const added = asList(r.added);
+      const list = r.accounts ? asList(r.accounts) : accounts.list;
+      if (r.state !== 'finished') return setAccounts({ adding: false, list });
+      setAccounts({
+        adding: false,
+        list,
+        message: added.length
+          ? `Signed in as ${added.map((a) => a.display_name).join(', ')}. Its games are being added to your library.`
+          : 'The sign-in window was closed. No account was added.',
+      });
+      if (added.length) refresh();
+    }, 1500);
+  }
+
+  async function addAccount() {
+    if (disposed) return;
+    setAccounts({ message: '' });
+    let r;
+    try {
+      r = await backend('AddAccount');
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) return setAccounts({ message: sentence(r.error || 'daisy-daemon did not start.') });
+    setAccounts({ adding: true, message: 'Sign in to Ubisoft in the window that opened.' });
+    watchLogin();
+  }
+
+  async function accountAction(method, profileId) {
+    if (disposed) return;
+    let r;
+    try {
+      r = await backend(method, { profile_id: profileId });
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) return setAccounts({ message: sentence(r.error || 'daisy-daemon did not answer.') });
+    setAccounts({ list: asList(r.accounts), message: '' });
+    refresh(); // owners, the account each game uses, and (after a removal) which games are listed
+  }
+
+  function removeAccount(a) {
+    if (disposed) return;
+    confirmDialog({
+      title: `Remove ${a.display_name}?`,
+      description: `Daisy forgets this Ubisoft account and its saved sign-in. Games only this account owns leave your library.`,
+      okText: 'Remove',
+      destructive: true,
+      width: 560,
+      height: 250,
+      onOK: () => accountAction('RemoveAccount', a.profile_id),
+    });
+  }
+
+  /** The account game `appid` plays as: the picker's label changes at once, and back if the backend refuses. */
+  async function setGameAccount(appid, profileId) {
+    const g = games.get(appid);
+    if (!g) return;
+    const before = g.account;
+    g.account = profileId;
+    syncAccountPickers();
+    let r;
+    try {
+      r = await backend('SetGameAccount', { product_id: g.product_id, profile_id: profileId });
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (!r.ok) {
+      g.account = before;
+      syncAccountPickers();
+      notice(`Couldn't change the account for ${g.name}`, sentence(r.error || 'daisy-daemon did not answer.'));
+      return;
+    }
+    update(appid, { account: r.account, account_choice: r.account_choice || null });
+    syncAccountPickers();
+  }
+
+  /** The stored accounts that own game `g` (in the accounts' order). */
+  function ownersOf(g) {
+    const owners = new Set(asList(g && g.accounts));
+    return accounts.list.filter((a) => owners.has(a.profile_id));
+  }
+
+  // What the Millennium settings panel (see `SettingsPanel` below) uses: the shared account state and its actions.
+  const accountsUI = {
+    state: accounts,
+    get disposed() {
+      return disposed;
+    },
+    subscribe(f) {
+      accounts.listeners.add(f);
+      return () => accounts.listeners.delete(f);
+    },
+    load: loadAccounts,
+    add: addAccount,
+    setDefault: (profileId) => accountAction('SetDefaultAccount', profileId),
+    remove: removeAccount,
+  };
+
+  // ── The per-game account picker ───────────────────────────────────────────────────────────────────────────────
+  //
+  // On a Daisy game's page, and only when 2+ stored accounts own the game: a "<account> ▾" button at the start of
+  // the gear / info / favourite row (it takes the gear's own classes, so Steam's height, fill and hover apply). It
+  // opens a menu drawn like Steam's, listing the owning accounts with a check on the one in use;
+  // picking one saves it (SetGameAccount) and relabels the button. With one owner nothing is added to the page.
+
+  const CARET =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="10" height="10" fill="currentColor" style="flex:none">' +
+    '<path d="M2.3 5.3a1 1 0 0 1 1.4 0L8 9.6l4.3-4.3a1 1 0 1 1 1.4 1.4l-5 5a1 1 0 0 1-1.4 0l-5-5a1 1 0 0 1 0-1.4z"/></svg>';
+  let pickerObserver = null;
+  let pickerCheck = null;
+  let openMenu = null; // { el, appid, close }
+
+  /** The owning accounts of Daisy app `appid` when there's a choice (2+), else null. */
+  function pickerOwners(appid) {
+    const owners = appid === null ? [] : ownersOf(games.get(appid));
+    return owners.length >= 2 ? owners : null;
+  }
+
+  function accountName(profileId) {
+    const a = accounts.list.find((x) => x.profile_id === profileId);
+    return a ? a.display_name : 'Ubisoft account';
+  }
+
+  function closeAccountMenu() {
+    if (!openMenu) return;
+    const m = openMenu;
+    openMenu = null;
+    m.close();
+  }
+
+  function openAccountMenu(btn, appid) {
+    if (openMenu && openMenu.appid === appid) return closeAccountMenu();
+    closeAccountMenu();
+    const doc = btn.ownerDocument;
+    const g = games.get(appid);
+    const owners = pickerOwners(appid);
+    if (!g || !owners) return;
+    // Steam's own menu look (its context-menu rules: the gradient, the shadow, #b8bcbf text, a white highlight),
+    // inline: Steam's desktop menus are separate popup windows whose classes don't paint inside the page.
+    const menu = doc.createElement('div');
+    menu.setAttribute('data-daisy-account-menu', '');
+    menu.setAttribute('role', 'menu');
+    const r = btn.getBoundingClientRect();
+    Object.assign(menu.style, {
+      position: 'fixed', top: `${Math.round(r.bottom + 4)}px`, left: '0px', minWidth: `${Math.max(220, Math.round(r.width))}px`,
+      zIndex: 1600, padding: '4px', boxSizing: 'border-box', userSelect: 'none',
+      background: 'radial-gradient(at 50% 0%, rgb(60, 64, 71) 0%, rgb(60, 64, 71) 50%, rgb(51, 54, 61) 100%)',
+      boxShadow: 'rgba(0, 0, 0, 0.67) 0px 10px 32px 0px', fontFamily: '"Motiva Sans", Arial, sans-serif',
+    });
+    const header = doc.createElement('div');
+    header.textContent = `Play ${g.name} as`;
+    Object.assign(header.style, {
+      padding: '6px 12px 4px', fontSize: '11px', letterSpacing: '0.06em', textTransform: 'uppercase', color: 'rgb(139, 146, 154)', whiteSpace: 'nowrap',
+    });
+    menu.appendChild(header);
+    for (const a of owners) {
+      const on = g.account === a.profile_id;
+      const item = doc.createElement('div');
+      item.setAttribute('role', 'menuitemradio');
+      item.setAttribute('aria-checked', String(on));
+      item.setAttribute('data-profile-id', a.profile_id);
+      const idle = { background: 'transparent', color: on ? 'rgb(255, 255, 255)' : 'rgb(184, 188, 191)' };
+      Object.assign(item.style, {
+        display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 12px', fontSize: '14px', lineHeight: '20px',
+        cursor: 'pointer', whiteSpace: 'nowrap', ...idle,
+      });
+      const check = doc.createElement('span');
+      check.textContent = on ? '✓' : '';
+      Object.assign(check.style, { width: '14px', flex: 'none', textAlign: 'center', color: on ? 'rgb(26, 159, 255)' : 'inherit' });
+      const name = doc.createElement('span');
+      name.textContent = a.display_name;
+      name.style.flex = '1';
+      item.append(check, name);
+      if (a.default) {
+        const badge = doc.createElement('span');
+        badge.textContent = 'Default';
+        Object.assign(badge.style, { fontSize: '11px', opacity: '0.6', marginLeft: '16px' });
+        item.appendChild(badge);
+      }
+      item.addEventListener('mouseenter', () => Object.assign(item.style, { background: 'rgb(220, 222, 223)', color: 'rgb(14, 20, 27)' }));
+      item.addEventListener('mouseleave', () => Object.assign(item.style, idle));
+      item.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAccountMenu();
+        if (!on) setGameAccount(appid, a.profile_id);
+      });
+      menu.appendChild(item);
+    }
+    doc.body.appendChild(menu);
+    // Right-aligned under the button (it sits at the right edge of the page), kept inside the window.
+    const vw = doc.documentElement.clientWidth;
+    menu.style.left = `${Math.round(Math.max(8, Math.min(r.right - menu.offsetWidth, vw - menu.offsetWidth - 8)))}px`;
+    const outside = (e) => {
+      if (!menu.contains(e.target) && !btn.contains(e.target)) closeAccountMenu();
+    };
+    const esc = (e) => {
+      if (e.key === 'Escape') closeAccountMenu();
+    };
+    doc.addEventListener('mousedown', outside, true);
+    doc.addEventListener('keydown', esc, true);
+    btn.setAttribute('aria-expanded', 'true');
+    openMenu = {
+      el: menu,
+      appid,
+      close: () => {
+        doc.removeEventListener('mousedown', outside, true);
+        doc.removeEventListener('keydown', esc, true);
+        btn.setAttribute('aria-expanded', 'false');
+        menu.remove();
+      },
+    };
+  }
+
+  function syncAccountPickers() {
+    pickerCheck = null;
+    if (disposed) return;
+    let doc;
+    try {
+      doc = mainWindow().document;
+    } catch {
+      return;
+    }
+    if (!doc) return;
+    const appid = shownDaisyApp();
+    const owners = pickerOwners(appid);
+    if (openMenu && openMenu.appid !== appid) closeAccountMenu();
+    for (const row of doc.querySelectorAll('.AppButtonsContainer')) {
+      let btn = row.querySelector(':scope > [data-daisy-account-picker]');
+      if (!owners) {
+        if (btn) btn.remove();
+        continue;
+      }
+      if (!btn) {
+        const like = row.querySelector('.MenuButton:not(.FavoriteButton):not([data-daisy-account-picker])'); // the gear
+        btn = doc.createElement('div');
+        btn.className = like ? like.className : 'MenuButton Focusable';
+        btn.setAttribute('data-daisy-account-picker', '');
+        btn.setAttribute('role', 'button');
+        btn.setAttribute('tabindex', '0');
+        btn.setAttribute('aria-haspopup', 'menu');
+        btn.setAttribute('aria-expanded', 'false');
+        btn.title = 'Ubisoft account for this game';
+        Object.assign(btn.style, {
+          width: 'auto', minWidth: '0', padding: '0 10px 0 12px', display: 'flex', alignItems: 'center', gap: '8px',
+          fontSize: '13px', fontWeight: '500', letterSpacing: '0.02em', whiteSpace: 'nowrap', cursor: 'pointer',
+        });
+        btn.innerHTML = `<span data-label></span>${CARET}`;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const id = shownDaisyApp();
+          if (id !== null) openAccountMenu(btn, id);
+        });
+        btn.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            btn.click();
+          }
+        });
+        row.insertBefore(btn, row.firstChild);
+      }
+      const label = accountName(games.get(appid).account);
+      const span = btn.querySelector('[data-label]');
+      if (span && span.textContent !== label) span.textContent = label;
+    }
+  }
+
+  function watchAccountPickers() {
+    let doc;
+    try {
+      doc = mainWindow().document;
+    } catch {}
+    if (!doc || pickerObserver || disposed) return;
+    pickerObserver = new MutationObserver((records) => {
+      // Our own button and menu changing don't need another pass.
+      if (records.every((r) => r.target.closest?.('[data-daisy-account-picker],[data-daisy-account-menu]'))) return;
+      if (!pickerCheck) pickerCheck = setTimeout(syncAccountPickers, 150);
+    });
+    pickerObserver.observe(doc.body, { childList: true, subtree: true });
+    syncAccountPickers();
+  }
+
+  function unwatchAccountPickers() {
+    closeAccountMenu();
+    if (pickerObserver) pickerObserver.disconnect();
+    pickerObserver = null;
+    clearTimeout(pickerCheck);
+    pickerCheck = null;
+    try {
+      for (const b of mainWindow().document.querySelectorAll('[data-daisy-account-picker],[data-daisy-account-menu]')) b.remove();
+    } catch {}
   }
 
   /** A job update from GetJobStatus: progress while it runs; once it is over, flip the game's state (once). */
@@ -654,6 +1026,14 @@ function createDaisy() {
       } else {
         update(appid, { job: null });
         if (job.state === 'failed') notice(`Couldn't install ${g.name}`, `${err} Click INSTALL to try again: the download resumes where it stopped.`);
+      }
+    } else if (job.kind === 'update') {
+      if (job.state === 'finished') {
+        // On the latest build: back to PLAY.
+        update(appid, { job: null, installed: true, update_available: false, install_dir: job.install_dir || g.install_dir });
+      } else {
+        update(appid, { job: null });
+        if (job.state === 'failed') notice(`Couldn't update ${g.name}`, `${err} Click UPDATE to try again: the download resumes where it stopped.`);
       }
     } else if (job.state === 'finished') {
       update(appid, { job: null, installed: false, install_dir: '', exe: null, running: false });
@@ -684,7 +1064,7 @@ function createDaisy() {
   }
 
   function startJobPolling() {
-    if (!jobTimer) jobTimer = setInterval(pollJobs, JOB_POLL_MS);
+    if (!jobTimer && !disposed) jobTimer = setInterval(pollJobs, JOB_POLL_MS);
   }
   function stopJobPolling() {
     if (jobTimer) clearInterval(jobTimer);
@@ -723,7 +1103,7 @@ function createDaisy() {
   }
 
   function startPolling() {
-    if (!pollTimer) pollTimer = setInterval(poll, POLL_MS);
+    if (!pollTimer && !disposed) pollTimer = setInterval(poll, POLL_MS);
   }
   function stopPolling() {
     if (pollTimer) clearInterval(pollTimer);
@@ -759,6 +1139,14 @@ function createDaisy() {
       case 'Installs.OpenUninstallWizard':
         uninstall(appid);
         return undefined;
+      // UPDATE on an "Update Required" (20) game calls ResumeAppUpdate(appid, clientid) (checked in the client).
+      case 'Downloads.ResumeAppUpdate':
+      case 'Downloads.QueueAppUpdate':
+        startUpdate(appid);
+        return Promise.resolve(true);
+      case 'Downloads.SuspendAppUpdate':
+        cancelDownload(appid);
+        return Promise.resolve(true);
     }
     if (!unknownCalls.has(`${ns}.${key}`)) {
       unknownCalls.add(`${ns}.${key}`);
@@ -769,6 +1157,7 @@ function createDaisy() {
   }
 
   function installPatches() {
+    if (disposed) return;
     // SteamClient: synthetic ids never reach the native client.
     for (const ns of NAMESPACES) {
       const obj = SteamClient[ns];
@@ -790,7 +1179,8 @@ function createDaisy() {
       patch(SteamClient.Downloads, 'EnableAllDownloads', (orig) =>
         function (enable, ...rest) {
           const appid = enable === false ? shownDaisyApp() : null;
-          if (appid !== null && activeJob(games.get(appid))?.kind === 'install') {
+          const kind = appid !== null ? activeJob(games.get(appid))?.kind : null;
+          if (kind === 'install' || kind === 'update') {
             cancelDownload(appid);
             return Promise.resolve();
           }
@@ -805,25 +1195,33 @@ function createDaisy() {
       (e) => typeof e === 'function' && e.prototype && typeof e.prototype.GetProgressBarPct === 'function' && typeof e.prototype.GetDetailsText === 'function',
     );
     if (StatusPanel) {
-      const jobOf = (self) => activeJob(games.get(self?.props?.overview?.appid));
+      const gameOf = (self) => games.get(self?.props?.overview?.appid);
+      const jobOf = (self) => activeJob(gameOf(self));
+      // UPDATE REQUIRED with no job yet: Steam's panel would read a native download that doesn't exist ("0% Complete"
+      // and an empty bar); the title alone says it.
+      const awaitingUpdate = (self) => {
+        const g = gameOf(self);
+        return !!g && !activeJob(g) && statusOf(g) === DS.UpdateRequired;
+      };
       const proto = StatusPanel.prototype;
       patch(proto, 'GetDetailsText', (orig) =>
         function () {
           const j = jobOf(this);
-          return j ? jobDetailsText(j) : orig.apply(this, arguments);
+          if (j) return jobDetailsText(j);
+          return awaitingUpdate(this) ? '' : orig.apply(this, arguments);
         },
       );
       patch(proto, 'GetProgressBarPct', (orig) =>
         function () {
           const j = jobOf(this);
-          if (!j) return orig.apply(this, arguments);
-          return j.kind === 'install' && j.phase === 'downloading' ? Number(j.percent) || 0 : -1;
+          if (!j) return awaitingUpdate(this) ? -1 : orig.apply(this, arguments);
+          return (j.kind === 'install' || j.kind === 'update') && j.phase === 'downloading' ? Number(j.percent) || 0 : -1;
         },
       );
       if (typeof proto.GoToDownloads === 'function') {
         patch(proto, 'GoToDownloads', (orig) =>
           function () {
-            if (jobOf(this)) return undefined;
+            if (gameOf(this)) return undefined;
             return orig.apply(this, arguments);
           },
         );
@@ -977,7 +1375,7 @@ function createDaisy() {
 
   async function refresh() {
     let lib = {};
-    for (let attempt = 0; attempt < 10; attempt++) {
+    for (let attempt = 0; attempt < 10 && !disposed; attempt++) {
       try {
         lib = await backend('GetLibrary');
         if (lib.ok) break;
@@ -986,14 +1384,17 @@ function createDaisy() {
       }
       await sleep(1000);
     }
+    if (disposed) return;
     if (!lib.ok) {
       console.warn(TAG, 'GetLibrary failed', lib.error);
       return;
     }
     log('daisy-daemon:', lib.daemon || '(not found)', '| accounts:', asList(lib.accounts).length, '| source:', lib.source || '?');
     for (const e of asList(lib.errors)) console.warn(TAG, 'account skipped:', e.display_name, e.error);
+    setAccounts({ list: asList(lib.accounts) });
     lastLibrary = asList(lib.games);
     applyLibrary(lastLibrary);
+    syncAccountPickers(); // owners or labels may have changed
     // Steam may still be filling its library when we start: check the duplicates again once it has settled.
     clearTimeout(recheckTimer);
     recheckTimer = setTimeout(() => applyLibrary(lastLibrary), 20000);
@@ -1015,6 +1416,7 @@ function createDaisy() {
    * `steam_app_id` the user owns in Steam (Siege, a Steam-bought Watch_Dogs 2) would otherwise appear twice.
    */
   function applyLibrary(list) {
+    if (disposed) return;
     const seen = new Set();
     const skipped = [];
     for (const raw of list) {
@@ -1029,7 +1431,10 @@ function createDaisy() {
       const prev = games.get(appid) || {};
       // A job keeps showing until pollJobs sees how it ended (GetLibrary only reports running jobs).
       const job = raw.job || (activeJob(prev) ? prev.job : null);
-      upsert({ ...prev, ...raw, job, product_id: id, name: String(raw.name || `Ubisoft ${id}`), running: !!(prev.running || raw.running), launching: false });
+      upsert({
+        ...prev, ...raw, job, product_id: id, name: String(raw.name || `Ubisoft ${id}`), running: !!(prev.running || raw.running), launching: false,
+        update_available: raw.update_available === true, account: raw.account || null, account_choice: raw.account_choice || null,
+      });
     }
     for (const appid of [...games.keys()]) if (!seen.has(appid)) removeApp(appid);
     deduped.splice(0, deduped.length, ...skipped);
@@ -1045,22 +1450,157 @@ function createDaisy() {
       180000,
       'Steam library stores',
     );
+    if (disposed) return;
     installPatches();
     await refresh();
+    if (disposed) return;
+    watchAccountPickers();
     fetchIcons();
   }
 
   function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (window.__DAISY === self) window.__DAISY = null;
     clearTimeout(recheckTimer);
     stopPolling();
     stopJobPolling();
+    unwatchAccountPickers();
+    clearInterval(loginTimer);
+    loginTimer = null;
     for (const appid of [...games.keys()]) removeApp(appid);
     while (undo.length) undo.pop()();
+    setAccounts({ adding: false }); // a settings panel still on screen re-renders as "Daisy isn't running"
   }
 
   // `keptAway`: SteamClient calls for synthetic ids that were answered here instead of by the native client.
   // `deduped`: library games left out because Steam already has them (see applyLibrary).
-  return { start, dispose, refresh, games, appIdFor, productIdFor, poll, pollJobs, install, uninstall, keptAway: unknownCalls, deduped, ownedInSteam };
+  const self = {
+    start, dispose, refresh, games, appIdFor, productIdFor, poll, pollJobs, install, uninstall, startUpdate, accountsUI,
+    keptAway: unknownCalls, deduped, ownedInSteam,
+  };
+  return self;
+}
+
+// ── Millennium settings panel ─────────────────────────────────────────────────────────────────────────────────────
+//
+// Millennium 3.x lists a plugin under "Plugin Settings" in its desktop sidebar (and as configurable on its Plugins
+// page) when the plugin's default export resolves to `{ title, icon, content }`: the loader stores it in
+// window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[<plugin name>], and the sidebar renders `content` (with `titleView` as
+// its header). Daisy's panel is Ubisoft account management. It reads the running instance (window.__DAISY) at render
+// time, so a reloaded bundle's panel follows the new instance.
+
+const h = (...a) => React.createElement(...a);
+
+function UbisoftIcon() {
+  return h(
+    'svg',
+    { xmlns: 'http://www.w3.org/2000/svg', viewBox: '0 0 36 36', width: '1em', height: '1em', fill: 'currentColor', className: 'SVGIcon_Button' },
+    h('circle', { cx: 18, cy: 11.5, r: 6.5 }),
+    h('path', { d: 'M5 31.5c0-7 5.8-11.5 13-11.5s13 4.5 13 11.5c0 .8-.7 1.5-1.5 1.5h-23C5.7 33 5 32.3 5 31.5z' }),
+  );
+}
+
+const PANEL = {
+  star: { color: '#ffc82c', marginRight: 6 },
+  buttons: { display: 'flex', gap: 4, flex: 'none' },
+  small: { width: 'auto', minWidth: 0, padding: '0 9px', height: 28, lineHeight: '28px', fontSize: 12 },
+  note: { color: '#8b929a', fontSize: 12, lineHeight: '17px', padding: '6px 0' },
+};
+
+// Millennium's own components, or plain stand-ins if a Millennium build doesn't export one (the panel then still
+// renders and works, just without Steam's exact look).
+const isComponent = (c) => typeof c === 'function' || (typeof c === 'object' && c !== null);
+const pickUI = (name, fallback) => (API && isComponent(API[name]) ? API[name] : fallback);
+const UI = {
+  PanelSection: pickUI('PanelSection', ({ title, children }) =>
+    h(
+      'div',
+      { style: { padding: '0 0 12px' } },
+      title && h('div', { style: { color: '#dcdedf', fontSize: 14, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', padding: '8px 0' } }, title),
+      children,
+    ),
+  ),
+  PanelSectionRow: pickUI('PanelSectionRow', ({ children }) => h('div', null, children)),
+  Field: pickUI('Field', ({ label, description, children }) =>
+    h(
+      'div',
+      { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '10px 0', borderBottom: '1px solid rgba(255,255,255,0.1)' } },
+      h('div', { style: { minWidth: 0 } }, h('div', { style: { color: '#dcdedf', fontSize: 14 } }, label), description && h('div', { style: PANEL.note }, description)),
+      children,
+    ),
+  ),
+  DialogButton: pickUI('DialogButton', ({ children, style, disabled, onClick }) =>
+    h(
+      'button',
+      {
+        type: 'button',
+        disabled,
+        onClick,
+        style: {
+          background: '#3d4450', color: '#dcdedf', border: 'none', borderRadius: 2, padding: '0 14px', height: 32, fontSize: 13,
+          cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.5 : 1, width: '100%', ...style,
+        },
+      },
+      children,
+    ),
+  ),
+};
+
+function SettingsPanel() {
+  // The running instance; none once Daisy is disabled or reloading (dispose() clears window.__DAISY).
+  const daisy = window.__DAISY;
+  const ui = daisy && daisy.accountsUI && !daisy.accountsUI.disposed ? daisy.accountsUI : null;
+  const [, setTick] = React.useState(0);
+  React.useEffect(() => {
+    if (!ui) return undefined;
+    const off = ui.subscribe(() => setTick((t) => t + 1));
+    ui.load();
+    return off;
+  }, [ui]);
+  if (!ui) {
+    return h(UI.PanelSection, { title: 'Ubisoft accounts' }, h(UI.PanelSectionRow, null, h('div', { style: PANEL.note }, "Daisy isn't running. Enable the Daisy plugin to manage your Ubisoft accounts.")));
+  }
+  const acc = ui.state;
+  const rows = acc.list.map((a) =>
+    h(
+      UI.PanelSectionRow,
+      { key: a.profile_id },
+      h(
+        UI.Field,
+        {
+          label: h('span', null, a.default && h('span', { style: PANEL.star, title: 'Default account' }, '★'), a.display_name),
+          description: a.default ? 'Default account' : undefined,
+          bottomSeparator: 'standard',
+        },
+        h(
+          'div',
+          { style: PANEL.buttons },
+          !a.default && h(UI.DialogButton, { style: PANEL.small, disabled: acc.adding, onClick: () => ui.setDefault(a.profile_id) }, 'Set Default'),
+          h(UI.DialogButton, { style: PANEL.small, disabled: acc.adding, onClick: () => ui.remove(a) }, 'Remove'),
+        ),
+      ),
+    ),
+  );
+  return h(
+    UI.PanelSection,
+    { title: 'Ubisoft accounts' },
+    ...(rows.length ? rows : [h(UI.PanelSectionRow, { key: 'none' }, h('div', { style: PANEL.note }, 'No Ubisoft account is signed in yet.'))]),
+    h(
+      UI.PanelSectionRow,
+      { key: 'add' },
+      h(
+        UI.DialogButton,
+        { style: { marginTop: 10 }, disabled: acc.adding, onClick: ui.add },
+        acc.adding ? 'Waiting for the Ubisoft sign-in window…' : 'Add Ubisoft account',
+      ),
+    ),
+    h(
+      UI.PanelSectionRow,
+      { key: 'note' },
+      h('div', { style: PANEL.note }, acc.message || 'Games several of your accounts own get an account picker next to the gear on their page.'),
+    ),
+  );
 }
 
 exports.default = async function () {
@@ -1074,6 +1614,13 @@ exports.default = async function () {
   window.__DAISY = daisy;
   // Don't hold up Millennium's plugin loader: the library may take a while to load.
   daisy.start().catch((e) => console.error(TAG, 'start failed', e));
+  // Daisy's entry in Millennium's settings sidebar (Plugin Settings → Daisy).
+  return {
+    title: 'Daisy',
+    titleView: h('div', null, 'Daisy · Ubisoft accounts'),
+    icon: h(UbisoftIcon),
+    content: h(SettingsPanel),
+  };
 };
 
 Object.defineProperty(exports,"__esModule",{value:!0});return exports})({},window.MILLENNIUM_API,window.SP_REACT);return e};(async()=>{const e=PluginEntryPointMain();Object.assign(window.PLUGIN_LIST[pluginName],{...e,__millennium_internal_plugin_name_do_not_use_or_change__:pluginName});const t=await e.default();t&&void 0!==t.content&&void 0!==t.icon&&(window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[pluginName]=t),MILLENNIUM_BACKEND_IPC.postMessage(1,{pluginName})})();

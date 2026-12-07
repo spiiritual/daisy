@@ -55,7 +55,11 @@ Tests: `python -m pip install lupa` then `python plugins/millennium/tests/test_b
 LuaJIT with Millennium's modules mocked). The job tests run real background jobs against a stand-in daemon (a `.cmd`
 running a small Python script that prints scripted NDJSON), so the spawn, `tasklist`, `taskkill` and file tailing are
 the real ones: start → poll → cancel → resume → finish → PLAY with `--exe` (and a caller-supplied `start_exe` ignored), a PID reused by another `cmd` treated as dead and not killed, uninstall failing on a locked file then
-succeeding, a daemon that dies without a result, the remembered folder, and folder validation. Helper tests run PowerShell to show that curly-quote injection (`Tom Clancy’; Write-Output INJECTED; ’x`) works against naive quoting and not against `ps_quote`, and check the bounded read of a multi-MB job file. Set
+succeeding, a daemon that dies without a result, the remembered folder, and folder validation; UPDATE of a tracked
+install (`library --install "<id>=<dir>"`, then `update <id> --dir … --account … --json` to the end, clearing
+`update_available`) and of a registry install (no `--dir`); Add account (a detached `login`, polled, with and without
+a new account), Set Default and Remove (malformed or unknown profile ids never reach a command line), and the
+per-game account passed as `--account` to `run` / `install` / `update`. Helper tests run PowerShell to show that curly-quote injection (`Tom Clancy’; Write-Output INJECTED; ’x`) works against naive quoting and not against `ps_quote`, and check the bounded read of a multi-MB job file. Set
 `DAISY_DAEMON=<path to daisy-daemon.exe>` to also run it against the real daemon: `library --json` and
 `accounts --json` (this signs the stored accounts in), a detached `run 999999`, and `install` / `uninstall` jobs for
 product 999999, which fail with `NotOwned` / `NotInstalled` without downloading or deleting anything. The daemon side:
@@ -66,10 +70,10 @@ product 999999, which fail with `NotOwned` / `NotInstalled` without downloading 
 | Path | What it is |
 |---|---|
 | `plugin.json` | Millennium manifest (`backendType: "lua"`; Millennium 3.x dropped Python backends) |
-| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `Log`; lifecycle `on_load` → `millennium.ready()` |
-| `backend/daisy_cli.lua` | Pure helpers: pick the JSON out of `--json` output, map `library` games for the frontend (art, catalog overrides), build the detached-spawn / background-job / tasklist / taskkill commands, summarise a job's NDJSON, validate install folders |
+| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUpdate`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `GetAccounts`, `AddAccount`, `GetLoginStatus`, `SetDefaultAccount`, `RemoveAccount`, `SetGameAccount`, `Log`; lifecycle `on_load` → `millennium.ready()` |
+| `backend/daisy_cli.lua` | Pure helpers: pick the JSON out of `--json` output, map `library` games for the frontend (art, catalog overrides), build the detached-spawn / background-job / sign-in / tasklist / taskkill commands, summarise a job's NDJSON, validate install folders and profile ids |
 | `backend/catalog.json` | Optional per-game overrides (`name`, `steam_app_id`, `developer`, `art`, `hidden`); empty by default, adds no games |
-| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID, jobs, installs into folders of your choosing, the remembered install folder), `library.json` (last good library, used offline), `job-<id>.jsonl` / `.err` (the running or last job's events and stderr) |
+| `backend/data/` | Runtime state (not shipped): `state.json` (last played, play time, running PID, jobs, the open sign-in window, installs into folders of your choosing, the remembered install folder, the account chosen per game), `library.json` (last good library, used offline), `job-<id>.jsonl` / `.err` (the running or last job's events and stderr) |
 | `frontend/index.js` | Frontend module body (all library integration) |
 | `build.mjs` | Wraps the frontend into `.millennium/Dist/index.js` in the installed Millennium's loader format (no npm deps) |
 | `.millennium/Dist/index.js` | Built bundle, committed so the folder is drop-in |
@@ -112,7 +116,43 @@ failure with the stderr tail; a cancelled one is `cancelled`. `CancelJob` checks
 (`GetInstallDefaults` offers it again) resumes from them. daisy-daemon can't register an install in HKLM without
 elevation (a `Warning`), so the plugin keeps its own record (`installed`, `install_dir`, `exe` = folder + `start_exe`
 from the backend's cached library, never from the frontend) and merges it into `GetLibrary`; `Launch` passes `--exe`
-for such installs, and `StartUninstall` passes `--dir`.
+for such installs, `StartUninstall` and `StartUpdate` pass `--dir`, and `library` gets `--install "<id>=<dir>"` for
+each of them.
+
+**Updates.** `library --json` compares each install's `uplay_install.state` (`manifest_sha1`, case-insensitively)
+with the owned list's latest manifest (`OwnedGame.21`) and reports `latest_manifest`, `installed_manifest` and
+`update_available` (also true when an update was interrupted: `downloading_sha1` still set; never claimed without a
+state file or a latest id). Such a game shows Steam's own **Update Required** (`EDisplayStatus` 20): the blue UPDATE
+button and "UPDATE REQUIRED" (the details line and bar are blanked, since there is no native download behind them).
+UPDATE calls `SteamClient.Downloads.ResumeAppUpdate(appid, "0")` (checked in the client), which for a Daisy id runs
+`StartUpdate`: `daisy-daemon update <id> [--dir <dir>] [--account <profile_id>] --json` through the same job runner
+(PID + start time, bounded tail read). While it runs the game is UPDATING (6) with PAUSE and the same
+Starting Download / Validating / "42% Complete" / Finalizing line and bar; PAUSE offers to stop the update (UPDATE
+resumes it). On `InstallFinished { ok: true }` the game stays installed, `update_available` is cleared (also in the
+cached library) and it is back to PLAY.
+
+**Ubisoft accounts (Millennium settings).** Account management lives in Millennium's own settings sidebar, not on
+game pages. Millennium 3.6's loader stores what a plugin's default export resolves to in
+`window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[<plugin name>]` when it has `content` and `icon`; the desktop sidebar's
+**Plugin Settings** list then marks the plugin configurable, and selecting it renders `content` under `titleView` (the
+Plugins page also marks it configurable). Daisy's default export returns `{ title, titleView, icon, content }`, the
+content being **Ubisoft accounts**: the stored accounts (`accounts --json`, gold ★ and "Default account" on the
+default) with **Set Default** (`accounts default <profile_id>`) and **Remove** (`accounts remove <profile_id>`, after
+Steam's confirm dialog), and **Add Ubisoft account**: `AddAccount` starts `daisy-daemon login` detached (its WebView2
+sign-in window, visible; PID + start time recorded) and returns at once; the panel polls `GetLoginStatus` until the
+window closes, reports the new account(s) and reloads the library. Every profile id is checked before it reaches a
+command line: ASCII letters, digits and `-` only, not starting with `-`, at most 64 characters, and it must be a stored
+account.
+
+**Per-game account.** On a Daisy game's page, only when two or more stored accounts own the game, Daisy puts an
+"`<account>` ▾" button at the start of the gear / info / favourite row. It takes the gear's own classes, so Steam's
+32 px height, slate fill and hover apply. It opens a menu drawn with Steam's context-menu look (inline: Steam's desktop
+menus are separate popup windows whose classes don't paint in the page) listing only the owning accounts, with a check
+on the one in use; picking one relabels the button at once, saves it per product (`SetGameAccount` →
+`products[id].account` in `state.json`) and closes the menu (Esc or a click elsewhere closes it too). With one owner
+the page is left exactly as Steam draws it. `Launch`, `StartInstall` and `StartUpdate` pass `--account <profile_id>`:
+the chosen account, else the only owner, else the default account if it owns the game, else the first owner (none when
+no stored account owns it, and daisy-daemon decides as before). Removing an account clears the games set to it.
 
 **Where the games come from.** `GetLibrary` runs `daisy-daemon library --json` and `accounts --json` (one line of
 JSON each, non-ASCII escaped). `library` signs each stored account in from its remember-me ticket, opens demux
@@ -124,8 +164,8 @@ Steam copy (`third_party_platform: Steam`, e.g. Siege's 1843) is folded into its
 `override_uplayid`, which is also where Siege's `steam_app_id` comes from. Other Steam ids come from a small table in
 daisy-daemon (`library::STEAM_APP_IDS`) or `catalog.json`. Each game carries `product_id`, `name`, `owned`,
 `installed`, `install_dir`, `exe`, `start_exe` (the executable relative to the install folder), `app_id`,
-`steam_app_id`, `platform`, `accounts` (owning profile ids),
-`publisher`, `brand` and the Ubisoft CDN images (`icon_image`, `thumb_image`, `logo_image`, `background_image`). An
+`steam_app_id`, `platform`, `accounts` (owning profile ids), `latest_manifest` / `installed_manifest` /
+`update_available` (see Updates), `publisher`, `brand` and the Ubisoft CDN images (`icon_image`, `thumb_image`, `logo_image`, `background_image`). An
 account that can't be signed in is reported in `errors` (and Millennium's log) while the others still count. The
 last good answer is cached in `backend/data/library.json` for when daisy-daemon can't reach Ubisoft. `library` takes
 1–2 s per account, and Millennium's `utils.exec` blocks the backend meanwhile; it runs once per frontend start.

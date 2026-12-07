@@ -1,9 +1,10 @@
 -- Daisy Millennium plugin: Lua backend.
 --
--- Talks to daisy-daemon through its command line (`library --json`, `accounts --json`, `run`, and `install` /
--- `uninstall --json` as background jobs) and keeps a little state of its own (last played, playtime, the PID of a
--- running `run` or job, installs into folders of the user's choosing, the remembered install folder) in
--- backend/data/state.json, plus the last library in backend/data/library.json.
+-- Talks to daisy-daemon through its command line (`library --json`, `accounts --json|default|remove`, `run`,
+-- `install` / `update` / `uninstall --json` as background jobs, `login` as a detached sign-in window) and keeps a
+-- little state of its own (last played, playtime, the PID of a running `run`, job or sign-in, installs into folders of
+-- the user's choosing, the remembered install folder, the account chosen per game) in backend/data/state.json, plus
+-- the last library in backend/data/library.json.
 --
 -- Every exported function returns a JSON string: Millennium's IPC only carries booleans, strings and numbers.
 -- Frontend calls arrive as one table of named arguments (`Millennium.callServerMethod("daisy", "Launch", {product_id=3352})`).
@@ -166,12 +167,31 @@ local library_cache = function() return backend_path("data", "library.json") end
 
 local job_status -- (defined with the install/uninstall jobs below)
 
---- The Ubisoft library: `daisy-daemon library --json` (what the stored accounts own + what is installed). It signs
---- every account in and asks demux, so it takes a second or two per account; the last good answer is cached in
---- backend/data/library.json and used when the daemon can't answer (offline, say). Without `library` (an older
---- daisy-daemon), installed games from `games --json`.
+--- `--install "<id>=<dir>"` for every install this plugin made into a folder the registry doesn't know, so
+--- daisy-daemon lists them as installed and compares their build with the latest one (`update_available`).
+local function tracked_install_args()
+    local found = {}
+    for key, ps in pairs(load_state().products) do
+        local id = tonumber(key)
+        local dir = ps.installed and type(ps.install_dir) == "string" and cli.install_dir(ps.install_dir) or nil
+        if id and id > 0 and id == math.floor(id) and dir then found[#found + 1] = { id = id, dir = dir } end
+    end
+    table.sort(found, function(a, b) return a.id < b.id end)
+    local parts = {}
+    for _, t in ipairs(found) do parts[#parts + 1] = "--install " .. cli.cmd_quote(("%d=%s"):format(t.id, t.dir)) end
+    return table.concat(parts, " ")
+end
+
+--- The Ubisoft library: `daisy-daemon library --json` (what the stored accounts own + what is installed, with
+--- `update_available` for installs that aren't on the latest build). It signs every account in and asks demux, so it
+--- takes a second or two per account; the last good answer is cached in backend/data/library.json and used when the
+--- daemon can't answer (offline, say). Without `library` (an older daisy-daemon), installed games from `games --json`.
 local function fetch_library()
-    local lib, e = daemon_json("library --json")
+    local installs = tracked_install_args()
+    local lib, e = daemon_json(installs ~= "" and ("library " .. installs .. " --json") or "library --json")
+    if installs ~= "" and not (type(lib) == "table" and type(lib.games) == "table") then
+        lib, e = daemon_json("library --json") -- a daisy-daemon without `--install`
+    end
     if type(lib) == "table" and type(lib.games) == "table" then
         for _, f in ipairs(lib.errors or {}) do
             warn(("library: account %s skipped: %s"):format(tostring(f.display_name), tostring(f.error)))
@@ -189,19 +209,103 @@ local function fetch_library()
     return cli.installed_as_library(type(installed) == "table" and installed or {}), {}, "installed only"
 end
 
+--- The game `id` in the last library daisy-daemon gave (backend/data/library.json), or nil.
+local function cached_game(id)
+    local cached = read_json(library_cache())
+    for _, g in ipairs((cached and cached.games) or {}) do
+        if tonumber(g.product_id) == id then return g, cached end
+    end
+    return nil, cached
+end
+
+-- ── Ubisoft accounts ─────────────────────────────────────────────────────────────────────────────────────────────
+--
+-- `daisy-daemon accounts --json` lists the stored accounts; `accounts default|remove <profile_id>` change them and
+-- `login` adds one (Ubisoft's sign-in page in daisy-daemon's own window, started detached and polled). Every profile id
+-- that reaches a command line is checked by cli.profile_id_ok (letters, digits, `-`) and must be a stored account.
+-- products[id].account is the account chosen for a game several stored accounts own.
+
+-- The last account list daisy-daemon gave. Launch / StartInstall / StartUpdate read it (`list_accounts(true)`) so they
+-- don't wait on another daisy-daemon process; every uncached read (GetLibrary, GetAccounts, Set Default, Remove, the
+-- end of a sign-in, SetGameAccount) refreshes it; AddAccount and Set Default / Remove drop it first.
+local accounts_cache = nil
+
+local function copy_accounts(list)
+    local out = {}
+    for i, a in ipairs(list) do out[i] = { profile_id = a.profile_id, display_name = a.display_name, default = a.default } end
+    return out
+end
+
+--- The stored accounts ({ profile_id, display_name, default }), or nil and why not. `cached`: the last list, when
+--- there is one, instead of asking daisy-daemon.
+local function list_accounts(cached)
+    -- While a sign-in window is open an account can appear at any moment, so ask daisy-daemon then.
+    if cached and accounts_cache and not load_state().login then return copy_accounts(accounts_cache) end
+    local a, e = daemon_json("accounts --json")
+    if type(a) ~= "table" then return nil, e or "daisy-daemon gave no account list" end
+    local out = {}
+    for _, acct in ipairs(a) do
+        if type(acct) == "table" and cli.profile_id_ok(acct.profile_id) then
+            out[#out + 1] = {
+                profile_id = acct.profile_id,
+                display_name = tostring(acct.display_name or acct.username or acct.profile_id),
+                default = acct.default and true or false,
+            }
+        end
+    end
+    accounts_cache = copy_accounts(out)
+    return out
+end
+
+local function find_account(accounts, profile_id)
+    for _, a in ipairs(accounts or {}) do
+        if a.profile_id == profile_id then return a end
+    end
+    return nil
+end
+
+--- The profile id in a frontend call's arguments, if it is a well-formed one.
+local function profile_arg(args)
+    local p = args
+    if type(args) == "table" then p = args.profile_id or args.profileId end
+    return cli.profile_id_ok(p) and p or nil
+end
+
+--- The account daisy-daemon should use for game `g` (a library entry): the stored accounts that own it, then the
+--- one chosen for it (products[id].account), else the only owner, else the default account if it owns it, else the
+--- first owner. nil when no stored account owns it (daisy-daemon then picks, as without this plugin).
+local function account_for(g, ps, accounts)
+    local owners = {}
+    for _, p in ipairs((g and g.accounts) or {}) do
+        if cli.profile_id_ok(p) and (accounts == nil or find_account(accounts, p)) then owners[#owners + 1] = p end
+    end
+    local function owns(p) for _, o in ipairs(owners) do if o == p then return true end end return false end
+    if #owners == 0 then return nil end
+    if ps.account and owns(ps.account) then return ps.account end
+    if #owners == 1 then return owners[1] end
+    for _, a in ipairs(accounts or {}) do
+        if a.default and owns(a.profile_id) then return a.profile_id end
+    end
+    return owners[1]
+end
+
+--- `--account <profile_id>` for game `id` appended to `cmd`, when some stored account owns it.
+local function add_account_arg(cmd, id, ps)
+    local acct = account_for(cached_game(id), ps, list_accounts(true))
+    if acct and cli.profile_id_ok(acct) then
+        cmd[#cmd + 1] = "--account"; cmd[#cmd + 1] = acct
+    end
+    return acct
+end
+
 --- Everything the frontend needs to build the library: games, accounts, daemon.
 function GetLibrary()
     local exe = daemon_path()
     local library, errors, source = {}, {}, nil
-    local accounts = {}
+    local accounts = nil
     if exe then
         library, errors, source = fetch_library()
-        local a = daemon_json("accounts --json")
-        if type(a) == "table" then
-            for _, acct in ipairs(a) do
-                accounts[#accounts + 1] = { display_name = acct.display_name, profile_id = acct.profile_id, default = acct.default and true or false }
-            end
-        end
+        accounts = list_accounts()
     end
     local catalog = read_json(backend_path("catalog.json")) or {}
     local games = cli.library_games(library, catalog)
@@ -217,11 +321,15 @@ function GetLibrary()
             g.installed, g.install_dir, g.exe = false, nil, nil
         end
         if status and status.state == "running" then g.job = status end
+        if not g.installed then g.update_available = false end
         g.running = refresh_running(g.product_id, ps)
         g.last_played = ps.last_played or 0
         g.playtime_minutes = ps.playtime_minutes or 0
+        -- The account a launch/install/update uses; the frontend offers a choice only when 2+ stored accounts own it.
+        g.account = account_for(g, ps, accounts)
+        g.account_choice = (ps.account and g.account == ps.account) and ps.account or nil
     end
-    return ok({ daemon = exe or "", games = games, accounts = accounts, errors = errors, source = source or "daemon" })
+    return ok({ daemon = exe or "", games = games, accounts = accounts or {}, errors = errors, source = source or "daemon" })
 end
 
 --- Start `daisy-daemon run <product_id>` detached; returns its PID.
@@ -233,6 +341,7 @@ function Launch(args)
     local ps = product_state(id)
     if refresh_running(id, ps) then return ok({ pid = ps.pid, already_running = true }) end
     local run_args = { "run", tostring(id) }
+    add_account_arg(run_args, id, ps)
     if ps.installed and type(ps.exe) == "string" and ps.exe ~= "" then
         -- An install of our own: daisy-daemon's registry lookup won't find it, so name the executable.
         run_args[#run_args + 1] = "--exe"; run_args[#run_args + 1] = ps.exe
@@ -275,9 +384,9 @@ function Stop(args)
     return ok({ stopped = true })
 end
 
--- ── Install / uninstall jobs ─────────────────────────────────────────────────────────────────────────────────────
+-- ── Install / update / uninstall jobs ────────────────────────────────────────────────────────────────────────────
 --
--- `daisy-daemon install|uninstall <id> --json` runs in the background (cmd.exe started through Start-Process, so
+-- `daisy-daemon install|update|uninstall <id> --json` runs in the background (cmd.exe started through Start-Process, so
 -- nothing blocks this Lua thread), its NDJSON events going to backend/data/job-<id>.jsonl and stderr to job-<id>.err.
 -- state.products[id].job = { kind, pid (the cmd.exe), start (its StartTime.ToFileTimeUtc(), a string), dir,
 -- start_exe, started, cancelled, result, finished_at }. The process counts as the job only while that PID is a `cmd`
@@ -346,6 +455,17 @@ local function finalize_job(id, ps, status)
         ps.exe = (job.start_exe and job.start_exe ~= "") and fs.join(ps.install_dir, job.start_exe) or nil
         ps.uninstalled, ps.pending_dir = nil, nil
         status.install_dir, status.exe = ps.install_dir, ps.exe
+    elseif status.state == "finished" and job.kind == "update" then
+        -- Still installed, now on the latest build: the cached library stops offering UPDATE right away (the next
+        -- `library` reads the new build from uplay_install.state anyway).
+        local g, cached = cached_game(tonumber(id))
+        if g then
+            g.update_available = false
+            if g.latest_manifest then g.installed_manifest = g.latest_manifest end
+            write_json(library_cache(), cached)
+        end
+        status.update_available = false
+        status.install_dir = (f and f.install_dir) or status.install_dir or job.dir
     elseif status.state == "finished" and job.kind == "uninstall" then
         ps.installed, ps.install_dir, ps.exe, ps.pending_dir = nil, nil, nil, nil
         ps.uninstalled = true
@@ -452,13 +572,46 @@ function StartInstall(args)
     local running, current = job_running(id, ps)
     if running then
         if current.kind == "install" then return ok({ pid = current.pid, kind = "install", already_running = true, install_dir = current.install_dir }) end
-        return err("Daisy is still uninstalling this game.")
+        return err(current.kind == "update" and "Daisy is still updating this game." or "Daisy is still uninstalling this game.")
     end
     if refresh_running(id, ps) then return err("The game is running. Close it before installing.") end
     local s = load_state()
     s.install_root = cli.dirname(dir) ~= "" and cli.dirname(dir) or s.install_root
     ps.pending_dir = dir
-    return start_job(id, ps, "install", { "install", tostring(id), "--dir", dir, "--json" }, { dir = dir, start_exe = start_exe })
+    local cmd = { "install", tostring(id), "--dir", dir }
+    add_account_arg(cmd, id, ps)
+    cmd[#cmd + 1] = "--json"
+    return start_job(id, ps, "install", cmd, { dir = dir, start_exe = start_exe })
+end
+
+--- Start `daisy-daemon update <product_id> [--dir <dir>] [--account <profile_id>] --json` in the background: brings
+--- an installed game to the latest build (only what changed is downloaded). `--dir` for a folder this plugin installed
+--- into; otherwise daisy-daemon finds the install itself. The game stays installed throughout.
+function StartUpdate(args)
+    local id = product_arg(args)
+    if not id then return err("StartUpdate: missing product_id") end
+    local ps = product_state(id)
+    local running, current = job_running(id, ps)
+    if running then
+        if current.kind == "update" then return ok({ pid = current.pid, kind = "update", already_running = true, install_dir = current.install_dir }) end
+        return err(current.kind == "install" and "Daisy is still installing this game." or "Daisy is still uninstalling this game.")
+    end
+    local g = cached_game(id)
+    local dir = nil
+    if ps.installed and type(ps.install_dir) == "string" then
+        local why
+        dir, why = cli.install_dir(ps.install_dir)
+        if not dir then return err(why) end
+    elseif not (g and g.installed) then
+        return err("This game isn't installed. Click INSTALL instead.")
+    end
+    if refresh_running(id, ps) then return err("The game is running. Close it before updating.") end
+    local cmd = { "update", tostring(id) }
+    if dir then cmd[#cmd + 1] = "--dir"; cmd[#cmd + 1] = dir end
+    add_account_arg(cmd, id, ps)
+    cmd[#cmd + 1] = "--json"
+    local where = dir or (g and type(g.install_dir) == "string" and g.install_dir) or nil
+    return start_job(id, ps, "update", cmd, { dir = where })
 end
 
 --- Start `daisy-daemon uninstall <product_id> --json` in the background, with `--dir` for a folder this plugin
@@ -470,7 +623,7 @@ function StartUninstall(args)
     local running, current = job_running(id, ps)
     if running then
         if current.kind == "uninstall" then return ok({ pid = current.pid, kind = "uninstall", already_running = true }) end
-        return err("Daisy is still installing this game. Cancel the download first.")
+        return err(("Daisy is still %s this game. Cancel the download first."):format(current.kind == "update" and "updating" or "installing"))
     end
     if refresh_running(id, ps) then return err("The game is running. Close it, then uninstall again.") end
     local cmd = { "uninstall", tostring(id) }
@@ -495,7 +648,7 @@ function CancelJob(args)
     ps.job.cancelled = true
     save_state()
     local after = job_status(id, ps)
-    return ok({ cancelled = after == nil or after.state ~= "running", resumable = current.kind == "install", job = after })
+    return ok({ cancelled = after == nil or after.state ~= "running", resumable = current.kind == "install" or current.kind == "update", job = after })
 end
 
 --- The job of `product_id` ({ job = status|nil }), or every running or recently finished job ({ jobs = [...] }).
@@ -510,6 +663,132 @@ function GetJobStatus(args)
         if s then jobs[#jobs + 1] = s end
     end
     return ok({ jobs = jobs })
+end
+
+-- ── Account management ──────────────────────────────────────────────────────────────────────────────────────────
+
+local LOGIN_GIVE_UP_SECONDS = 30 * 60
+
+--- Whether the `login` started by AddAccount (state.login = { pid, start, process, started, before }) still runs.
+local function login_alive(login)
+    if type(login) ~= "table" or not login.pid or type(login.start) ~= "string" then return false end
+    return cli.process_is(capture(cli.process_check_command(login.pid)), login.process or "daisy-daemon", login.start)
+end
+
+--- The stored accounts: { accounts = [{ profile_id, display_name, default }], adding (a sign-in window is open) }.
+function GetAccounts()
+    if not daemon_path() then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
+    local accounts, e = list_accounts()
+    if not accounts then return err(e) end
+    return ok({ accounts = accounts, adding = login_alive(load_state().login) })
+end
+
+--- Open Ubisoft's sign-in page (`daisy-daemon login`, its own window) without waiting for it; GetLoginStatus tells
+--- when it is done. One at a time.
+function AddAccount()
+    local exe = daemon_path()
+    if not exe then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
+    if not cli.cmd_arg_ok(exe) then return err("daisy-daemon's path contains a character cmd.exe can't take: " .. exe) end
+    local s = load_state()
+    if login_alive(s.login) then return ok({ already_running = true, pid = s.login.pid }) end
+    local before = {}
+    for _, a in ipairs(list_accounts() or {}) do before[#before + 1] = a.profile_id end
+    local text = capture(cli.login_spawn_command(exe))
+    local pid, start = cli.parse_pid_start(text)
+    if not pid then
+        warn("AddAccount: no PID from Start-Process: " .. text)
+        return err("could not open the Ubisoft sign-in window: " .. text)
+    end
+    s.login = { pid = pid, start = start, process = cli.process_name(exe), started = os.time(), before = before }
+    save_state()
+    accounts_cache = nil -- the sign-in window may add an account at any moment
+    log(("AddAccount: daisy-daemon login started, pid %d"):format(pid))
+    return ok({ pid = pid, started = s.login.started })
+end
+
+--- How the sign-in AddAccount opened is going: { state = none|running|finished, added = [new accounts], accounts }.
+--- "finished" once the window has closed, whether or not an account was added (`added` says).
+function GetLoginStatus()
+    local s = load_state()
+    local login = s.login
+    if type(login) ~= "table" then return ok({ state = "none" }) end
+    if login_alive(login) then
+        if os.time() - (login.started or 0) < LOGIN_GIVE_UP_SECONDS then return ok({ state = "running", started = login.started }) end
+        -- A window left open for half an hour: stop it (only if it's still the process we started).
+        if login_alive(login) then capture(cli.taskkill_command(login.pid)) end
+    end
+    s.login = nil
+    save_state()
+    local accounts = list_accounts() or {}
+    local had, added = {}, {}
+    for _, p in ipairs(login.before or {}) do had[p] = true end
+    for _, a in ipairs(accounts) do
+        if not had[a.profile_id] then added[#added + 1] = a end
+    end
+    log(("AddAccount: sign-in window closed, %d account(s) added"):format(#added))
+    return ok({ state = "finished", added = added, accounts = accounts })
+end
+
+--- `daisy-daemon accounts default|remove <profile_id>` for a stored account; returns the accounts afterwards.
+local function account_command(verb, args)
+    local p = profile_arg(args)
+    if not p then return nil, "That isn't a Ubisoft profile id." end
+    local before, e = list_accounts()
+    if not before then return nil, e end
+    if not find_account(before, p) then return nil, "No stored account has that profile id." end
+    accounts_cache = nil
+    local out, de = daemon(("accounts %s %s"):format(verb, p)) -- p: letters, digits and `-` only
+    if not out then return nil, de end
+    local after, ae = list_accounts()
+    if not after then return nil, ae end
+    return after, nil, out
+end
+
+--- Make a stored account the default (the one daisy-daemon uses when a game doesn't name one).
+function SetDefaultAccount(args)
+    local accounts, e, out = account_command("default", args)
+    if not accounts then return err(e) end
+    local a = find_account(accounts, profile_arg(args))
+    if not (a and a.default) then return err("daisy-daemon didn't change the default account: " .. tostring(out):sub(1, 200)) end
+    return ok({ accounts = accounts })
+end
+
+--- Forget a stored account and its saved sign-in; games that were set to play under it go back to the default.
+function RemoveAccount(args)
+    local accounts, e, out = account_command("remove", args)
+    if not accounts then return err(e) end
+    local p = profile_arg(args)
+    if find_account(accounts, p) then return err("daisy-daemon didn't remove the account: " .. tostring(out):sub(1, 200)) end
+    for _, ps in pairs(load_state().products) do
+        if ps.account == p then ps.account = nil end
+    end
+    save_state()
+    return ok({ accounts = accounts })
+end
+
+--- Choose which stored account plays `product_id` (one of the accounts that own it); an empty profile_id goes back to
+--- the automatic choice. Returns { account } (the account now used).
+function SetGameAccount(args)
+    local id = product_arg(args)
+    if not id then return err("SetGameAccount: missing product_id") end
+    local ps = product_state(id)
+    local raw = type(args) == "table" and args.profile_id or nil
+    local accounts, e = list_accounts()
+    if not accounts then return err(e) end
+    local g = cached_game(id)
+    if raw == nil or raw == "" then
+        ps.account = nil
+    else
+        local p = profile_arg(args)
+        if not p then return err("That isn't a Ubisoft profile id.") end
+        if not find_account(accounts, p) then return err("No stored account has that profile id.") end
+        local owns = false
+        for _, o in ipairs((g and g.accounts) or {}) do owns = owns or o == p end
+        if not owns then return err("That account doesn't own this game.") end
+        ps.account = p
+    end
+    save_state()
+    return ok({ account = account_for(g, ps, accounts), account_choice = ps.account })
 end
 
 --- Frontend log lines end up in Millennium's log for this plugin.

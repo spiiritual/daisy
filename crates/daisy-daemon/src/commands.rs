@@ -338,8 +338,23 @@ pub async fn library<S: SecretStore>(
     owned_games: Option<&dyn crate::dmx::OwnedGamesProvider>,
     registry: &dyn InstallRegistry,
     account: Option<&str>,
+    extra_installs: &[(u32, std::path::PathBuf)],
 ) -> Result<LibraryReport, CommandError> {
-    let installed = games::discover(registry)?;
+    let mut installed = games::discover(registry)?;
+    // Installs the registry doesn't know (`install --dir` without admin rights), named by the caller
+    // (`library --install <id>=<dir>`). Taken only if the folder holds that product's `uplay_install.state`.
+    for (id, dir) in extra_installs {
+        if installed.iter().any(|g| g.product_id == *id) {
+            continue;
+        }
+        match crate::manifest::read_install_state(&dir.join(crate::manifest::INSTALL_STATE)) {
+            Ok(s) if s.uplay_id.is_none_or(|u| u == *id) => {
+                installed.push(games::InstalledGame { product_id: *id, install_dir: dir.clone(), executable: None });
+            }
+            Ok(s) => tracing::warn!(product_id = id, dir = %dir.display(), state_for = ?s.uplay_id, "library: --install folder belongs to another product"),
+            Err(e) => tracing::warn!(product_id = id, dir = %dir.display(), error = %e, "library: --install folder has no install state"),
+        }
+    }
     let accounts = match account {
         Some(sel) => vec![store.resolve(Some(sel))?],
         None => store.list()?,

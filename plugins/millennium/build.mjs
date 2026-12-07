@@ -36,7 +36,11 @@ console.log(`wrote ${out} (${dist.length} bytes)`);
 
 const devIdx = process.argv.indexOf('--dev');
 if (devIdx > 0 && process.argv[devIdx + 1]) {
-  const dev = `(${moduleFn})({},window.MILLENNIUM_API,window.SP_REACT).default();\n`;
+  // Like the real loader, register the settings panel the default export returns (Millennium's sidebar reads it).
+  const dev =
+    `(async()=>{const t=await (${moduleFn})({},window.MILLENNIUM_API,window.SP_REACT).default();` +
+    `t&&void 0!==t.content&&void 0!==t.icon&&window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS&&` +
+    `(window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[${JSON.stringify(name)}]=t)})();\n`;
   writeFileSync(process.argv[devIdx + 1], dev);
   console.log(`wrote dev bundle ${process.argv[devIdx + 1]}`);
 }

@@ -15,6 +15,7 @@ use daisy_daemon::dmx::{self, DmxError, OwnedGame, OwnedGames, OwnedGamesProvide
 use daisy_daemon::framing::{read_frame, write_frame};
 use daisy_daemon::games::{InstallEntry, InstalledGame};
 use daisy_daemon::library::{self, LibraryGame, ProductConfig, ASSET_CDN};
+use daisy_daemon::manifest::{self, DownloadInstallState};
 use prost::Message;
 
 // ───────────────────────────── fixtures (shapes of the live list) ─────────────────────────────
@@ -208,6 +209,87 @@ fn nothing_owned_lists_the_installs() {
     assert!(library::build(&[], &[]).is_empty());
 }
 
+// ───────────────────────────── updates ─────────────────────────────
+
+const BUILD_OLD: &str = "1111111111111111111111111111111111111111";
+const BUILD_NEW: &str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+
+/// Writes `<dir>/uplay_install.state` the way the launcher (and `install`) leaves it.
+fn write_state(dir: &Path, manifest: Option<&str>, downloading: Option<&str>, uplay_id: Option<u32>) {
+    let state = DownloadInstallState {
+        manifest_sha1: manifest.map(Into::into),
+        downloading_sha1: downloading.map(Into::into),
+        uplay_id,
+        ..Default::default()
+    };
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join(manifest::INSTALL_STATE), state.encode_to_vec()).unwrap();
+}
+
+fn uno_with_latest(latest: &str) -> OwnedGames {
+    OwnedGames { games: vec![OwnedGame { latest_manifest: Some(latest.as_bytes().to_vec()), ..owned(3352, UNO_CONFIG) }] }
+}
+
+#[test]
+fn flags_an_install_that_is_not_the_latest_build() {
+    let root = tempfile::tempdir().unwrap();
+    let uno = install(root.path(), 3352, "UNO", r"Executables\Exe\uno.exe");
+    let lib_with = |installed: &InstalledGame| library::build(&[(acct("p1", "One"), uno_with_latest(BUILD_NEW))], std::slice::from_ref(installed));
+
+    // An older build installed: update available, both ids reported (upper case).
+    write_state(&uno.install_dir, Some(BUILD_OLD), None, Some(3352));
+    let g = lib_with(&uno).remove(0);
+    assert!(g.installed && g.update_available, "{g:#?}");
+    assert_eq!(g.latest_manifest.as_deref(), Some(BUILD_NEW));
+    assert_eq!(g.installed_manifest.as_deref(), Some(BUILD_OLD));
+    let json = serde_json::to_value(&g).unwrap();
+    assert_eq!((json["update_available"].as_bool(), json["latest_manifest"].as_str(), json["installed_manifest"].as_str()), (Some(true), Some(BUILD_NEW), Some(BUILD_OLD)));
+    assert!(library::format_library(&[g]).contains("update available"));
+
+    // The latest build, recorded in lower case: up to date (the comparison ignores case).
+    write_state(&uno.install_dir, Some(&BUILD_NEW.to_lowercase()), None, Some(3352));
+    let g = lib_with(&uno).remove(0);
+    assert!(!g.update_available, "{g:#?}");
+    assert_eq!(g.installed_manifest.as_deref(), Some(BUILD_NEW));
+    assert_eq!(serde_json::to_value(&g).unwrap()["update_available"], false);
+
+    // An update that was interrupted (downloading_sha1 still set): needs finishing.
+    write_state(&uno.install_dir, Some(BUILD_NEW), Some(BUILD_NEW), Some(3352));
+    assert!(lib_with(&uno)[0].update_available);
+
+    // No state file: nothing to compare, no update claimed.
+    fs::remove_file(uno.install_dir.join(manifest::INSTALL_STATE)).unwrap();
+    let g = lib_with(&uno).remove(0);
+    assert!(g.installed && !g.update_available && g.installed_manifest.is_none());
+
+    // No latest manifest in the owned list (or not a SHA1): no update claimed, the field is absent.
+    write_state(&uno.install_dir, Some(BUILD_OLD), None, Some(3352));
+    for latest in [None, Some(&b"not-a-sha1"[..])] {
+        let list = OwnedGames { games: vec![OwnedGame { latest_manifest: latest.map(<[u8]>::to_vec), ..owned(3352, UNO_CONFIG) }] };
+        let g = library::build(&[(acct("p1", "One"), list)], std::slice::from_ref(&uno)).remove(0);
+        assert!(!g.update_available && g.latest_manifest.is_none(), "{latest:?}");
+        assert!(serde_json::to_value(&g).unwrap().get("latest_manifest").is_none());
+    }
+
+    // Not installed: never an update.
+    let g = library::build(&[(acct("p1", "One"), uno_with_latest(BUILD_NEW))], &[]).remove(0);
+    assert!(!g.installed && !g.update_available && g.installed_manifest.is_none());
+    assert_eq!(g.latest_manifest.as_deref(), Some(BUILD_NEW));
+}
+
+#[test]
+fn the_latest_manifest_comes_from_any_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let uno = install(root.path(), 3352, "UNO", r"Executables\Exe\uno.exe");
+    write_state(&uno.install_dir, Some(BUILD_OLD), None, None);
+    // The first owner's list has no manifest id; the second's does.
+    let lib = library::build(
+        &[(acct("p1", "One"), OwnedGames { games: vec![owned(3352, UNO_CONFIG)] }), (acct("p2", "Two"), uno_with_latest(&BUILD_NEW.to_lowercase()))],
+        &[uno],
+    );
+    assert_eq!((lib[0].latest_manifest.as_deref(), lib[0].update_available), (Some(BUILD_NEW), true));
+}
+
 #[test]
 fn skip_reasons() {
     let cases: &[(OwnedGame, Option<&str>)] = &[
@@ -349,7 +431,7 @@ async fn library_command_reads_every_account_and_reports_failures() {
     // p4 signs in but demux fails for it.
     let owned = FakeOwned(HashMap::from([("TICKET_p1".to_string(), account_one()), ("TICKET_p2".to_string(), account_two())]));
 
-    let r = commands::library(&store, &auth, Some(&owned), &reg, None).await.unwrap();
+    let r = commands::library(&store, &auth, Some(&owned), &reg, None, &[]).await.unwrap();
     let ids: Vec<u32> = r.games.iter().map(|g| g.product_id).collect();
     assert_eq!(ids, [720, 635, 3352, 3619]);
     let uno = by_id(&r.games, 3352);
@@ -371,16 +453,16 @@ async fn library_command_for_one_account_or_without_demux() {
     let owned = FakeOwned(HashMap::from([("TICKET_p1".to_string(), account_one()), ("TICKET_p2".to_string(), account_two())]));
 
     let auth = FakeAuth::default();
-    let r = commands::library(&store, &auth, Some(&owned), &reg, Some("p2")).await.unwrap();
+    let r = commands::library(&store, &auth, Some(&owned), &reg, Some("p2"), &[]).await.unwrap();
     assert_eq!(r.games.iter().map(|g| g.product_id).collect::<Vec<_>>(), [720, 3352]);
     assert_eq!(*auth.calls.lock().unwrap(), ["RM_P2"]);
 
-    let err = commands::library(&store, &auth, Some(&owned), &reg, Some("nobody")).await.unwrap_err();
+    let err = commands::library(&store, &auth, Some(&owned), &reg, Some("nobody"), &[]).await.unwrap_err();
     assert!(matches!(err, CommandError::Account(_)), "{err:?}");
 
     // Demux off: installs only, every account reported, nobody signed in.
     let auth = FakeAuth::default();
-    let r = commands::library(&store, &auth, None, &reg, None).await.unwrap();
+    let r = commands::library(&store, &auth, None, &reg, None, &[]).await.unwrap();
     assert_eq!(r.games.len(), 1);
     assert!(!r.games[0].owned && r.games[0].installed);
     assert_eq!(r.errors.len(), 2);
@@ -388,8 +470,37 @@ async fn library_command_for_one_account_or_without_demux() {
 
     // No accounts at all: installs only, no errors.
     let (_d, _s, empty) = store_with(&[]);
-    let r = commands::library(&empty, &auth, Some(&owned), &reg, None).await.unwrap();
+    let r = commands::library(&empty, &auth, Some(&owned), &reg, None, &[]).await.unwrap();
     assert_eq!((r.games.len(), r.errors.len()), (1, 0));
+}
+
+#[tokio::test]
+async fn library_command_adds_the_install_folders_it_is_given() {
+    let root = tempfile::tempdir().unwrap();
+    let reg = installs(root.path()); // UNO, from the registry
+    let (_d, _s, store) = store_with(&[("p2", "RM_P2")]);
+    let mut two = account_two();
+    two.games[1].latest_manifest = Some(BUILD_NEW.as_bytes().to_vec());
+    let owned = FakeOwned(HashMap::from([("TICKET_p2".to_string(), two)]));
+
+    // AC Unity installed with `install --dir` (no registry entry), an older build.
+    let unity_dir = root.path().join("AC Unity");
+    write_state(&unity_dir, Some(BUILD_OLD), None, Some(720));
+    // A folder whose state belongs to another product, and one with no state: ignored.
+    let other_dir = root.path().join("Other");
+    write_state(&other_dir, Some(BUILD_OLD), None, Some(635));
+    let extra = [(720, unity_dir.clone()), (3619, other_dir), (5000, root.path().join("Missing")), (3352, root.path().join("Elsewhere"))];
+
+    let r = commands::library(&store, &FakeAuth::default(), Some(&owned), &reg, None, &extra).await.unwrap();
+    let unity = by_id(&r.games, 720);
+    assert!(unity.installed && unity.update_available, "{unity:#?}");
+    assert_eq!(unity.install_dir.as_deref(), Some(&*unity_dir.display().to_string()));
+    assert_eq!(unity.installed_manifest.as_deref(), Some(BUILD_OLD));
+    assert!(r.games.iter().all(|g| g.product_id != 3619 && g.product_id != 5000), "{:#?}", r.games);
+    // The registry's install wins over a --install for the same product.
+    let uno = by_id(&r.games, 3352);
+    let uno_dir = uno.install_dir.as_deref().unwrap();
+    assert!(uno_dir.contains("UNO") && !uno_dir.contains("Elsewhere"), "{uno:#?}");
 }
 
 // ───────────────────────────── the demux exchange ─────────────────────────────

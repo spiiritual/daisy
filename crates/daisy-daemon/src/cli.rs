@@ -51,9 +51,10 @@ pub enum Command {
     Accounts(AccountsCommand),
     /// `games [--json]`: list the installed Ubisoft games.
     Games { json: bool },
-    /// `library [--account <id_or_name>] [--json]`: the games the stored accounts own (playable base games only),
-    /// merged with the installed ones.
-    Library { account: Option<String>, json: bool },
+    /// `library [--account <id_or_name>] [--install <product_id>=<dir>]... [--json]`: the games the stored accounts
+    /// own (playable base games only), merged with the installed ones. `--install` names an install the registry
+    /// doesn't list (an `install --dir` made without admin rights).
+    Library { account: Option<String>, json: bool, installs: Vec<(u32, std::path::PathBuf)> },
     /// `friends [--account <id_or_name>] [--json]`: one look at an account's friends and incoming friend requests
     /// (signs in; connects to demux's friends service showing the account as invisible).
     Friends { account: Option<String>, json: bool },
@@ -198,9 +199,10 @@ Direct use:
   daisy-daemon accounts default <id_or_name>    make an account the default
   daisy-daemon accounts remove <id_or_name>     forget an account and its saved sign-in
   daisy-daemon games [--json]                   list installed Ubisoft games
-  daisy-daemon library [--account <id_or_name>] [--json]
+  daisy-daemon library [--account <id_or_name>] [--install <product_id>=<dir>]... [--json]
                                                 list the games the stored accounts own (signs in; asks demux),
-                                                merged with the installed ones
+                                                merged with the installed ones (and the --install folders);
+                                                flags installs that aren't on the latest build
   daisy-daemon friends [--account <id_or_name>] [--json]
                                                 list an account's friends and friend requests (signs in; asks
                                                 demux, appearing invisible)
@@ -296,15 +298,30 @@ impl Command {
                 Ok(Command::Games { json })
             }
             cmd @ ("library" | "friends") => {
-                let (mut account, mut json) = (None, false);
+                let (mut account, mut json, mut installs) = (None, false, Vec::new());
                 while let Some(a) = rest.next() {
                     match a.as_str() {
                         "--json" => json = true,
                         "--account" => account = Some(value("--account", &mut rest)?),
+                        "--install" if cmd == "library" => {
+                            let v = value("--install", &mut rest)?;
+                            let install = v
+                                .split_once('=')
+                                .and_then(|(id, dir)| Some((id.parse::<u32>().ok()?, dir)))
+                                .filter(|(_, dir)| !dir.is_empty())
+                                .map(|(id, dir)| (id, std::path::PathBuf::from(dir)));
+                            installs.push(install.ok_or_else(|| {
+                                UsageError(format!("--install: expected <product_id>=<dir>, got {v:?}"))
+                            })?);
+                        }
                         other => return Err(UsageError(format!("{cmd}: unexpected argument {other:?}"))),
                     }
                 }
-                Ok(if cmd == "library" { Command::Library { account, json } } else { Command::Friends { account, json } })
+                Ok(if cmd == "library" {
+                    Command::Library { account, json, installs }
+                } else {
+                    Command::Friends { account, json }
+                })
             }
             "run" => {
                 let mut run = RunArgs::default();
@@ -397,11 +414,24 @@ mod tests {
         assert_eq!(parse(&["games"]).unwrap(), Command::Games { json: false });
         assert_eq!(parse(&["games", "--json"]).unwrap(), Command::Games { json: true });
         assert!(parse(&["games", "--xml"]).is_err());
-        assert_eq!(parse(&["library"]).unwrap(), Command::Library { account: None, json: false });
+        assert_eq!(parse(&["library"]).unwrap(), Command::Library { account: None, json: false, installs: vec![] });
         assert_eq!(
             parse(&["library", "--json", "--account", "Bob"]).unwrap(),
-            Command::Library { account: Some("Bob".into()), json: true }
+            Command::Library { account: Some("Bob".into()), json: true, installs: vec![] }
         );
+        assert_eq!(
+            parse(&["library", "--install", r"720=D:\Games\AC Unity", "--install", r"3352=C:\a=b"]).unwrap(),
+            Command::Library {
+                account: None,
+                json: false,
+                installs: vec![(720, r"D:\Games\AC Unity".into()), (3352, r"C:\a=b".into())]
+            }
+        );
+        for bad in ["720", r"x=D:\a", "720=", r"=D:\a", r"-1=D:\a"] {
+            assert!(parse(&["library", "--install", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["library", "--install"]).is_err());
+        assert!(parse(&["friends", "--install", r"720=D:\a"]).is_err());
         assert!(parse(&["library", "--account"]).is_err());
         assert!(parse(&["library", "3352"]).is_err());
         assert_eq!(parse(&["friends"]).unwrap(), Command::Friends { account: None, json: false });
