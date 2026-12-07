@@ -141,7 +141,8 @@ impl Persisted {
             corner: ui.settings.corner,
             fps: ui.settings.fps,
             hud: ui.settings.hud,
-            hotkey: Some(StoredHotkey::from(&ui.settings.hotkey)),
+            // The chosen one, not a Shift+F2 fallback in use only because the choice was taken at startup.
+            hotkey: Some(StoredHotkey::from(ui.chosen_hotkey())),
             open_panels: open.into_iter().filter(|p| *p != Panel::Picker).map(|p| panel_name(p).into()).collect(),
             panel_positions: positions,
             hud_position: ui.hud_pos.map(|v| Pos { x: v.x, y: v.y }),
@@ -293,6 +294,35 @@ mod tests {
         assert_eq!(fresh.layout.position(Panel::Friends, VP), Vec2::new(40.0, 300.0));
         assert_eq!(fresh.hud_pos, Some(Vec2::new(12.0, 600.0)));
         assert_eq!(Persisted::capture(&fresh), saved);
+    }
+
+    #[test]
+    fn a_startup_fallback_does_not_overwrite_the_saved_hotkey() {
+        let (_dir, store) = store();
+        let chosen = HotkeySpec::from_key(Mods { ctrl: true, alt: true, ..Mods::default() }, "k").unwrap();
+        let mut ui = UiState::new(OverlayData::default()).with_default_panels(VP);
+        ui.settings.hotkey = chosen.clone();
+        store.save(&Persisted::capture(&ui)).unwrap();
+
+        // Next start: Ctrl+Alt+K is taken by another app, so Shift+F2 is registered instead.
+        let mut next = UiState::new(OverlayData::default()).with_default_panels(VP);
+        store.load().unwrap().apply(&mut next, VP);
+        next.set_active_hotkey(HotkeySpec::shift_f2());
+        assert_eq!(next.settings.hotkey, HotkeySpec::shift_f2(), "Settings shows the one that works");
+        next.settings.corner = Corner::TopLeft; // any other change triggers a save
+        store.save(&Persisted::capture(&next)).unwrap();
+        assert_eq!(store.load().unwrap().hotkey_spec(), Some(chosen.clone()), "the choice survives");
+
+        // Registered fine: nothing to remember on the side.
+        let mut ok = UiState::new(OverlayData::default()).with_default_panels(VP);
+        store.load().unwrap().apply(&mut ok, VP);
+        ok.set_active_hotkey(chosen.clone());
+        assert_eq!(ok.preferred_hotkey, None);
+
+        // Picking a new hotkey in Settings replaces the choice.
+        let f9 = HotkeySpec::from_key(Mods::default(), "F9").unwrap();
+        next.hotkey_changed(f9.clone());
+        assert_eq!(Persisted::capture(&next).hotkey_spec(), Some(f9));
     }
 
     #[test]

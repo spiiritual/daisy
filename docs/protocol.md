@@ -384,8 +384,9 @@ success, anything else "refused". No answer within 20 s, the connection dropping
 it with a message for the toast; nothing is retried. The friends list itself changes only through Ubisoft's own pushes
 (`PushUpdatedRelationship`), never locally. Add friend first resolves the typed name with UbiServices
 `GET /v3/profiles?nameOnPlatform=<name>&platformType=uplay` (`Ubi-AppId`, `Ubi-SessionId`, `Authorization: Ubi_v1 t=…`;
-`404` or an empty `profiles` list = no such player; an exact case-insensitive `nameOnPlatform` match is preferred,
-else the first `uplay` profile); ourselves and existing friends are refused before anything is sent. Behind the
+`404` or an empty `profiles` list = no such player; only a `uplay` profile whose `nameOnPlatform` matches exactly,
+ignoring case and surrounding spaces, counts — never a near match, since a friend request to the wrong person can't be
+taken back); ourselves and existing friends are refused before anything is sent. Behind the
 `ProfileLookup` trait (`profiles.rs`), so tests use a fake.
 
 **Open:** `SetActivityStatusReq` is from the schema and not yet captured on the wire, and **neither are any of the
@@ -474,8 +475,8 @@ our answer, is our reading of it.
   and the pick limit; a refused submission leaves the picker open. It is cancelled (`cancelled` / empty selection) when
   the last overlay client leaves, or 15 s after the request if no overlay is connected; dropped silently if the game's
   connection closes.
-- *Our session:* `SetGameSessionReq` / `MultiplayerSessionSetReq` (answered `ok`) set it, `ClearGameSessionReq` clears it.
-  Every invite we send carries it in `Game.game_session` (`GameSession.id` → `game_session_id`, `data` →
+- *Our session:* `SetGameSessionReq` / `MultiplayerSessionSetReq` (answered `ok`) set it, `ClearGameSessionReq` clears it,
+  and so does the game connection that set it closing (later invites never point at a lobby that is gone). Every invite we send carries it in `Game.game_session` (`GameSession.id` → `game_session_id`, `data` →
   `game_session_data`; a `MultiplayerSession`'s string `id` → `game_session_id_v2`, `internalData` →
   `game_session_data`, plus `size`/`maxSize`; joinable unless `Closed`).
 - *Invites out:* `InviteFriendToGameReq`, `MultiplayerInviteReq`, the invite picker and the overlay's Invite button all
@@ -487,7 +488,10 @@ our answer, is our reading of it.
   `MultiplayerInviteReceivedPush` on a connection whose `InitReq` set `subSystemMultiplayer`). Accepting (from the
   overlay, `FriendsGameInviteAcceptReq` or `MultiplayerInviteAnswerReq`) hands the friend's session to every ready game
   connection (`FriendsGameInviteAcceptedPush` / `MultiplayerInviteAcceptedPush`); declining sends `DeclineGameInviteReq`.
-  An invite for another product can only be declined. Either way the invite is closed (`GameInviteClosed`).
+  An accept is checked before anything happens: an invite for another product, or one accepted while no game is
+  connected, is refused with a message and stays open (it can be accepted once the game runs, or declined). A
+  successful accept, and any decline (even if Ubisoft couldn't be told), closes it (`GameInviteClosed`). A new account
+  session (the `friends_service` connection starting over) closes every open invite.
 
 ## In-game overlay (`uplay_overlay_ipc_pipe_`)
 Package `mg.protocol.overlay`; schema from the descriptor embedded in `overlay64.dll` (`proto_overlay/overlay.proto`).
@@ -576,19 +580,24 @@ taken) or its accept loop fails, that is logged and the game pipes keep running 
 `daisy-app.exe` while a game is connected on `uplay_ipc`, unless `DAISY_OVERLAY=off` (also `0`, `false`, `no`) or a UI
 is already connected to the control pipe. The exe is `DAISY_APP_EXE` if that names a file, else `daisy-app.exe` next to
 `daisy-daemon.exe`; with neither, nothing is started (logged once). A `daisy-app` the user started gets 1.5 s after
-daisy-daemon starts to reconnect before ours is launched. If ours exits while the game still runs, it is restarted up
-to twice; a launch error is not retried.
+daisy-daemon starts to reconnect before ours is launched. If ours exits while the game still runs, it is restarted
+after 1 s, then 2 s, then 4 s, and then left off for the rest of that game; a `daisy-app` that ran 30 s before exiting
+starts the count over, and so does each new game connection. A launch error is not retried until the next game.
 
 - It runs without a console window (`CREATE_NO_WINDOW`) and with `--daemon-pid <daemon pid>`; `daisy-app` then quits
   when that process exits or when its control pipe closes after having connected.
-- It is put in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, held only by daisy-daemon: if daisy-daemon dies
-  in any way, Windows kills `daisy-app` with it.
+- It is created suspended (`CREATE_SUSPENDED`), put in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` held
+  only by daisy-daemon, and only then resumed, so there is no window in which it could escape: if daisy-daemon dies in
+  any way, Windows kills `daisy-app` with it. If the job can't be set up, the suspended process is terminated and the
+  launch counts as failed.
 - On a clean exit daisy-daemon stops its pipes (which makes `daisy-app` quit by itself), waits up to 3 s, then kills
   whatever is left.
 
 `daisy-app` keeps its own settings (toasts, corner, FPS, HUD, hotkey, open panels and where they were dragged) in
 `%LOCALAPPDATA%\daisy\overlay-settings.json` (`DAISY_DATA_DIR` overrides the directory), written atomically
-(temporary file + rename) whenever they change, never mid-drag. A missing or corrupt file means defaults.
+(temporary file + rename) whenever they change, never mid-drag. A missing or corrupt file means defaults. If the
+saved hotkey can't be registered at startup (another app holds it), `Shift+F2` is used for that run but the saved
+choice is kept on disk and tried again next start; only picking a new hotkey in Settings replaces it.
 
 Example: `{"type":"OverlayShowRequested","section":1,"game_pid":7084}` ← daemon; `{"type":"SetOverlayOpen","open":true}` → daemon.
 

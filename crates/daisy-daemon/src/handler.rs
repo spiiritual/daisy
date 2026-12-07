@@ -186,6 +186,11 @@ impl AppState {
         lock(&self.ipc_conns).values().filter(|c| c.ready && c.push.send(make(c.multiplayer)).is_ok()).count()
     }
 
+    /// How many `uplay_ipc` connections are ready for pushes (a game is connected and initialized).
+    pub(crate) fn ready_game_conns(&self) -> usize {
+        lock(&self.ipc_conns).values().filter(|c| c.ready).count()
+    }
+
     /// The game pid of `uplay_ipc` connection `conn`, once it has sent `InitReq`.
     pub(crate) fn ipc_conn_pid(&self, conn: u64) -> Option<u32> {
         self.ipc_pid(conn)
@@ -646,7 +651,7 @@ impl Drop for IpcConnGuard {
     fn drop(&mut self) {
         // Dropping the push sender also ends the connection's push task.
         self.state.unregister_ipc(self.id);
-        self.state.drop_pickers_of(self.id);
+        self.state.drop_social_of(self.id);
     }
 }
 
@@ -728,10 +733,10 @@ where
             state.handle_ipc_multiplayer(conn.id, m);
         } else if let Some(s) = req.set_game_session {
             tracing::info!(has_session = s.game_session.is_some(), "SetGameSessionReq");
-            state.social().set_game_session(s.game_session.as_ref().map(crate::social::from_dll_session));
+            state.social().set_game_session(conn.id, s.game_session.as_ref().map(crate::social::from_dll_session));
         } else if req.clear_game_session.is_some() {
             tracing::info!("ClearGameSessionReq");
-            state.social().set_game_session(None);
+            state.social().set_game_session(conn.id, None);
         } else if let Some(o) = req.overlay_show {
             let body = o.req.unwrap_or_default();
             let game_pid = state.ipc_pid(conn.id);

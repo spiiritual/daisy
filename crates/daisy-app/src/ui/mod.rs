@@ -156,8 +156,9 @@ impl Overlay {
         if let Some(saved) = &opts.saved {
             saved.apply(&mut ui, vp);
         }
+        // Show the hotkey that works; keep (and keep saving) the chosen one if startup had to fall back.
         if let Some(h) = &opts.hotkey {
-            ui.settings.hotkey = h.clone();
+            ui.set_active_hotkey(h.clone());
         }
         let last_saved = opts.store.as_ref().map(|_| Persisted::capture(&ui));
         let first_thread = ui.data.threads.first().map(|t| t.name.clone()).unwrap_or_default();
@@ -580,7 +581,7 @@ impl Overlay {
                 Ok(h) => {
                     tracing::info!(hotkey = %spec.label(), "overlay hotkey changed");
                     self.hotkey = Some(h);
-                    self.ui.settings.hotkey = spec;
+                    self.ui.hotkey_changed(spec);
                 }
                 Err(e) => {
                     tracing::warn!("{e}");

@@ -5,10 +5,13 @@
 //! - **When:** once a game connection is open ([`AppState::game_idle_since`] is `None` after
 //!   [`AppState::game_served`]) and no UI is connected to the control pipe — a `daisy-app` the user started
 //!   themselves (it reconnects every second) gets [`SuperviseOptions::settle`] to show up first. If our child dies while
-//!   the game is still running it is restarted, at most [`SuperviseOptions::max_restarts`] times; a launch error (no
-//!   exe, access denied) is not retried.
-//! - **Never an orphan:** the child runs in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so Windows kills it
-//!   when the daemon's last handle to the job closes, even if the daemon crashes. On a clean stop the child, which
+//!   the game is still running it is restarted after a pause that doubles each time ([`SuperviseOptions::backoff`]:
+//!   1 s, 2 s, 4 s), at most [`SuperviseOptions::max_restarts`] times; a child that lived
+//!   [`SuperviseOptions::healthy_after`] (30 s) starts the count over, and so does each new game session. A launch
+//!   error (no exe, access denied) is not retried until the next game session.
+//! - **Never an orphan:** the child is created suspended, put in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+//!   and only then resumed (if that fails it is terminated), so Windows kills it when the daemon's last handle to the
+//!   job closes, even if the daemon crashes at any moment. On a clean stop the child, which
 //!   was started with [`DAEMON_PID_ARG`], quits by itself when the control pipe closes; whatever is left after
 //!   [`SuperviseOptions::grace`] is killed.
 
@@ -84,7 +87,7 @@ impl OverlayLauncher for ProcessLauncher {
 /// A child process bound to a kill-on-close Job Object.
 pub struct JobChild {
     child: std::process::Child,
-    /// `None` if the job couldn't be set up (the child then only dies with an explicit kill).
+    /// Always `Some` from [`JobChild::spawn`]; `None` once [`JobChild::close_job`] ran.
     job: Option<Job>,
 }
 
@@ -141,26 +144,72 @@ impl Drop for Job {
     }
 }
 
+/// Resume the threads of `pid`, a process created with `CREATE_SUSPENDED` (so: its main thread). `std::process::Child`
+/// doesn't keep the main thread's handle, so it is found in a thread snapshot.
+fn resume_suspended(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+    // SAFETY: the snapshot and thread handles are checked, then owned (closed exactly once) by `OwnedHandle`;
+    // THREADENTRY32 is plain data, zeroed with its `dwSize` set as the API requires.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snap = OwnedHandle::from_raw_handle(snap);
+        let raw = snap.as_raw_handle();
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = 0;
+        let mut more = Thread32First(raw, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if t.is_null() {
+                    return Err(io::Error::last_os_error());
+                }
+                let t = OwnedHandle::from_raw_handle(t);
+                if ResumeThread(t.as_raw_handle()) == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                resumed += 1;
+            }
+            more = Thread32Next(raw, &mut entry) != 0;
+        }
+        if resumed == 0 {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "the suspended process has no thread to resume"));
+        }
+    }
+    Ok(())
+}
+
 impl JobChild {
+    /// Start `exe args…` suspended, put it in a fresh kill-on-close job and only then let it run, so there is no moment
+    /// in which it (or a process it starts) could outlive a daemon that dies. Fails closed: if the job can't be created
+    /// or assigned, or the process resumed, nothing is left running and the error is returned.
     pub fn spawn(exe: &Path, args: &[OsString]) -> io::Result<Self> {
         use std::os::windows::process::CommandExt;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let job = Job::kill_on_close().inspect_err(|e| tracing::warn!(error = %e, "cannot create the overlay's job object")).ok();
-        let child = std::process::Command::new(exe)
+        let job = Job::kill_on_close()?;
+        let mut child = std::process::Command::new(exe)
             .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
-        let job = job.and_then(|j| match j.assign(&child) {
-            Ok(()) => Some(j),
-            Err(e) => {
-                tracing::warn!(error = %e, "cannot put the overlay in its job object; it is killed on our exit instead");
-                None
-            }
-        });
-        Ok(Self { child, job })
+        if let Err(e) = job.assign(&child).and_then(|()| resume_suspended(child.id())) {
+            tracing::error!(error = %e, "cannot put daisy-app in its kill-on-close job; terminating it");
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Ok(Self { child, job: Some(job) })
     }
 
     /// Close the job handle (kills what is in the job), keeping the `Child` around (tests: a daemon crash).
@@ -201,13 +250,25 @@ pub struct SuperviseOptions {
     pub settle: Duration,
     /// On stop: how long the child gets to quit on its own before it is killed.
     pub grace: Duration,
-    /// Relaunches after the child died on its own.
+    /// Relaunches after the child died on its own, per game session (the count starts over with each new game
+    /// connection, and after a child that lived [`SuperviseOptions::healthy_after`]).
     pub max_restarts: u32,
+    /// Wait before the first relaunch; doubled for each further one (1 s, 2 s, 4 s…).
+    pub backoff: Duration,
+    /// A child that ran this long before exiting was healthy: its exit doesn't count against the next ones.
+    pub healthy_after: Duration,
 }
 
 impl Default for SuperviseOptions {
     fn default() -> Self {
-        Self { poll: Duration::from_millis(250), settle: Duration::from_millis(1500), grace: Duration::from_secs(3), max_restarts: 2 }
+        Self {
+            poll: Duration::from_millis(250),
+            settle: Duration::from_millis(1500),
+            grace: Duration::from_secs(3),
+            max_restarts: 3,
+            backoff: Duration::from_secs(1),
+            healthy_after: Duration::from_secs(30),
+        }
     }
 }
 
@@ -219,40 +280,63 @@ fn game_running(state: &AppState) -> bool {
 /// Keep the overlay UI running while a game is (see the module docs) until `stop` turns `true` (or its sender goes);
 /// then let it quit and kill what is left.
 pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>, mut stop: watch::Receiver<bool>, opts: SuperviseOptions) {
-    let start = tokio::time::Instant::now();
-    let mut child: Option<Box<dyn OverlayChild>> = None;
-    let mut launches = 0u32;
+    use tokio::time::Instant;
+    let start = Instant::now();
+    // Our child and when it was started.
+    let mut child: Option<(Box<dyn OverlayChild>, Instant)> = None;
+    // Relaunches after exits in this game session, the earliest the next may happen, and whether we stopped trying
+    // (until the next game session).
+    let mut restarts = 0u32;
+    let mut not_before: Option<Instant> = None;
     let mut gave_up = false;
+    let mut was_running = false;
     loop {
         if *stop.borrow() {
             break;
         }
-        if let Some(c) = child.as_mut() {
+        let running = game_running(&state);
+        if running && !was_running && (restarts > 0 || gave_up) {
+            tracing::info!("a new game session; daisy-app may be started again");
+            restarts = 0;
+            not_before = None;
+            gave_up = false;
+        }
+        was_running = running;
+        if let Some((c, since)) = child.as_mut() {
             if c.has_exited() {
-                tracing::warn!(pid = c.pid(), "daisy-app exited");
+                let lived = since.elapsed();
+                tracing::warn!(pid = c.pid(), lived_ms = lived.as_millis() as u64, "daisy-app exited");
                 child = None;
+                if lived >= opts.healthy_after {
+                    restarts = 0;
+                }
+                if restarts >= opts.max_restarts {
+                    tracing::error!(restarts, "daisy-app keeps exiting; not starting it again until the next game");
+                    gave_up = true;
+                } else {
+                    let wait = opts.backoff.saturating_mul(1u32 << restarts.min(16));
+                    restarts += 1;
+                    not_before = Some(Instant::now() + wait);
+                    tracing::info!(restart = restarts, wait_ms = wait.as_millis() as u64, "restarting daisy-app after a pause");
+                }
             }
         }
         let want = child.is_none()
             && !gave_up
             && start.elapsed() >= opts.settle
-            && game_running(&state)
+            && not_before.is_none_or(|t| Instant::now() >= t)
+            && running
             && state.control_clients() == 0;
         if want {
-            if launches > opts.max_restarts {
-                tracing::error!(launches, "daisy-app keeps exiting; not starting it again");
-                gave_up = true;
-            } else {
-                match launcher.launch() {
-                    Ok(c) => {
-                        launches += 1;
-                        tracing::info!(pid = c.pid(), launches, "started daisy-app (the overlay)");
-                        child = Some(c);
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "cannot start daisy-app; the overlay UI won't show");
-                        gave_up = true;
-                    }
+            not_before = None;
+            match launcher.launch() {
+                Ok(c) => {
+                    tracing::info!(pid = c.pid(), restarts, "started daisy-app (the overlay)");
+                    child = Some((c, Instant::now()));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot start daisy-app; the overlay UI won't show until the next game");
+                    gave_up = true;
                 }
             }
         }
@@ -261,7 +345,7 @@ pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>,
             _ = tokio::time::sleep(opts.poll) => {}
         }
     }
-    if let Some(mut c) = child {
+    if let Some((mut c, _)) = child {
         let deadline = tokio::time::Instant::now() + opts.grace;
         while !c.has_exited() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(opts.poll.min(Duration::from_millis(50))).await;
@@ -335,7 +419,22 @@ mod tests {
     }
 
     fn opts() -> SuperviseOptions {
-        SuperviseOptions { poll: Duration::from_millis(5), settle: Duration::ZERO, grace: Duration::from_millis(60), max_restarts: 1 }
+        SuperviseOptions {
+            poll: Duration::from_millis(5),
+            settle: Duration::ZERO,
+            grace: Duration::from_millis(60),
+            max_restarts: 1,
+            backoff: Duration::from_millis(5),
+            healthy_after: Duration::from_secs(3600),
+        }
+    }
+
+    fn launches(fake: &Fake) -> u32 {
+        fake.launches.load(Ordering::SeqCst)
+    }
+
+    async fn sleep_ms(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
     async fn settle() {
@@ -392,6 +491,64 @@ mod tests {
         assert_eq!(fake.launches.load(Ordering::SeqCst), 2, "gave up");
         drop(game);
 
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarts_back_off_and_a_new_game_resets_the_budget() {
+        let st = state();
+        let fake = Arc::new(Fake::default());
+        let (stop, rx) = watch::channel(false);
+        let o = SuperviseOptions { max_restarts: 2, backoff: Duration::from_millis(150), ..opts() };
+        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, o));
+        let game = st.game_connection();
+        sleep_ms(60).await;
+        assert_eq!(launches(&fake), 1);
+
+        // First crash: back after 150 ms, not before.
+        fake.last().0.store(true, Ordering::SeqCst);
+        sleep_ms(50).await;
+        assert_eq!(launches(&fake), 1, "still backing off");
+        sleep_ms(250).await;
+        assert_eq!(launches(&fake), 2);
+        // Second crash: 300 ms this time.
+        fake.last().0.store(true, Ordering::SeqCst);
+        sleep_ms(180).await;
+        assert_eq!(launches(&fake), 2, "the pause doubled");
+        sleep_ms(400).await;
+        assert_eq!(launches(&fake), 3);
+        // Third crash: out of restarts for this game.
+        fake.last().0.store(true, Ordering::SeqCst);
+        sleep_ms(800).await;
+        assert_eq!(launches(&fake), 3, "gave up for this game");
+
+        // The game closes and another starts: a fresh budget, started at once.
+        drop(game);
+        sleep_ms(30).await;
+        let _game = st.game_connection();
+        sleep_ms(60).await;
+        assert_eq!(launches(&fake), 4, "a new game session starts it again");
+
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_child_that_lived_long_enough_does_not_use_up_the_budget() {
+        let st = state();
+        let fake = Arc::new(Fake::default());
+        let (stop, rx) = watch::channel(false);
+        // Every child counts as healthy: no exit is held against the next one.
+        let o = SuperviseOptions { max_restarts: 1, healthy_after: Duration::ZERO, ..opts() };
+        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, o));
+        let _game = st.game_connection();
+        sleep_ms(60).await;
+        for n in 2..=4 {
+            fake.last().0.store(true, Ordering::SeqCst);
+            sleep_ms(80).await;
+            assert_eq!(launches(&fake), n);
+        }
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     }
@@ -502,6 +659,22 @@ mod tests {
         assert!(!wait_gone(pid, Duration::from_millis(100)), "still running");
         drop(c);
         assert!(wait_gone(pid, Duration::from_secs(5)), "killed on drop");
+    }
+
+    #[test]
+    fn a_real_child_is_resumed_after_joining_its_job() {
+        // Created suspended: it can only exit by itself if it was resumed.
+        let cmd = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let mut c = JobChild::spawn(&cmd, &["/c".into(), "exit".into(), "0".into()]).unwrap();
+        assert!(c.job.is_some());
+        assert!(wait_gone(c.pid(), Duration::from_secs(10)), "ran to completion");
+        assert!(c.has_exited());
+    }
+
+    #[test]
+    fn a_missing_exe_is_a_launch_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(JobChild::spawn(&dir.path().join("nope.exe"), &[]).is_err());
     }
 
     #[test]

@@ -40,12 +40,18 @@ struct ProfileEntry {
     name_on_platform: String,
 }
 
-/// The `uplay` profile in a `/v3/profiles` answer, preferring an exact (case-insensitive) name match. `None` if the
-/// body holds no usable `uplay` profile or isn't the expected JSON.
+/// The `uplay` profile in a `/v3/profiles` answer whose `nameOnPlatform` is exactly `name` (ignoring case and
+/// surrounding spaces). Never a near match: a friend request to the wrong person can't be taken back. `None` if there
+/// is no such profile or the body isn't the expected JSON.
 pub fn parse_profiles(body: &str, name: &str) -> Option<ProfileMatch> {
     let b: ProfilesBody = serde_json::from_str(body).ok()?;
-    let uplay = || b.profiles.iter().filter(|p| !p.profile_id.is_empty() && (p.platform_type.is_empty() || p.platform_type == "uplay"));
-    let p = uplay().find(|p| p.name_on_platform.eq_ignore_ascii_case(name.trim())).or_else(|| uplay().next())?;
+    let name = name.trim();
+    let p = b.profiles.iter().find(|p| {
+        !p.profile_id.is_empty()
+            && (p.platform_type.is_empty() || p.platform_type == "uplay")
+            && !name.is_empty()
+            && p.name_on_platform.eq_ignore_ascii_case(name)
+    })?;
     Some(ProfileMatch { profile_id: p.profile_id.clone(), name_on_platform: p.name_on_platform.clone() })
 }
 
@@ -60,8 +66,14 @@ mod tests {
             {"profileId":"p-2","userId":"u2","platformType":"uplay","idOnPlatform":"p-2","nameOnPlatform":"kestrel_9x"},
             {"profileId":"p-1","userId":"u1","platformType":"uplay","idOnPlatform":"p-1","nameOnPlatform":"Kestrel_9"}]}"#;
         assert_eq!(parse_profiles(body, " kestrel_9 "), Some(ProfileMatch { profile_id: "p-1".into(), name_on_platform: "Kestrel_9".into() }));
-        // No exact match: the first uplay one.
-        assert_eq!(parse_profiles(body, "other").unwrap().profile_id, "p-2");
+        // Only an exact name: never a near match (that would friend the wrong person).
+        assert_eq!(parse_profiles(body, "other"), None);
+        assert_eq!(parse_profiles(body, "kestrel"), None);
+        assert_eq!(parse_profiles(body, "kestrel_9x").unwrap().profile_id, "p-2");
+        // The exact name on another platform doesn't count.
+        let psn_only = r#"{"profiles":[{"profileId":"psn-1","platformType":"psn","nameOnPlatform":"Kestrel_9"},
+            {"profileId":"p-2","platformType":"uplay","nameOnPlatform":"Kestrel_9_"}]}"#;
+        assert_eq!(parse_profiles(psn_only, "Kestrel_9"), None);
     }
 
     #[test]

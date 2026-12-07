@@ -15,7 +15,7 @@ use daisy_daemon::friends::{
 use daisy_daemon::handler::{handle_control, handle_ipc, AppState, StubAvatarProvider};
 use daisy_daemon::profiles::{ProfileLookup, ProfileMatch};
 use daisy_daemon::proto::{InitReq, IpcReq, IpcRsp};
-use daisy_daemon::social::{FriendSelectionFilter, IpcFriendsReq, ShowFriendSelectionUiReq};
+use daisy_daemon::social::{DllGameSession, FriendSelectionFilter, IpcFriendsReq, SetGameSessionReq, ShowFriendSelectionUiReq};
 use daisy_ipc::{DaemonEvent, PickerPurpose, UiCommand};
 use prost::Message;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf};
@@ -354,7 +354,9 @@ async fn invite_picker_sends_game_invites_with_the_published_session() {
     let s = setup(true).await;
     let mut ui = Ui::connect(&s.state).await;
     let mut game = GameConn::connect(&s.state, false).await;
-    s.state.social().set_game_session(Some(GameSession { game_session_id: Some(77), joinable: Some(true), ..Default::default() }));
+    // Published by the game (SetGameSessionReq has no answer; the connection handles requests in order).
+    let published = DllGameSession { id: Some(77), data: None, joinability: None };
+    game.send(IpcReq { set_game_session: Some(SetGameSessionReq { game_session: Some(published) }), ..Default::default() }).await;
 
     game.send(friends_req(IpcFriendsReq { show_invite_friends_ui: Some(FriendSelectionFilter::default()), ..Default::default() })).await;
     let picker = ui.wait_for(|e| match e {
@@ -375,16 +377,37 @@ async fn invite_picker_sends_game_invites_with_the_published_session() {
     assert!(!ok);
     assert_eq!(msg, "Corvid isn't in your friends list");
 
-    let actions = s.friends.actions.lock().unwrap();
-    assert_eq!(actions.len(), 3);
-    for a in actions.iter() {
-        let FriendAction::InviteToGame { game, .. } = a else { panic!("{a:?}") };
-        assert_eq!(game.uplay_id, Some(UNO));
-        let session = GameSession::decode(game.game_session.as_deref().unwrap()).unwrap();
-        assert_eq!(session.game_session_id, Some(77));
+    {
+        let actions = s.friends.actions.lock().unwrap();
+        assert_eq!(actions.len(), 3);
+        for a in actions.iter() {
+            let FriendAction::InviteToGame { game, .. } = a else { panic!("{a:?}") };
+            assert_eq!(game.uplay_id, Some(UNO));
+            let session = GameSession::decode(game.game_session.as_deref().unwrap()).unwrap();
+            assert_eq!(session.game_session_id, Some(77));
+        }
     }
-    drop(actions);
+    assert!(s.state.social().game_session().is_some());
+
+    // The session goes with the game that published it: later invites don't point friends at a dead lobby.
     drop(game);
+    for _ in 0..500 {
+        if s.state.social().game_session().is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(s.state.social().game_session().is_none(), "cleared when its game disconnected");
+}
+
+#[tokio::test]
+async fn a_session_set_from_another_connection_survives_a_different_game_leaving() {
+    let s = setup(true).await;
+    let other = GameConn::connect(&s.state, false).await;
+    s.state.social().set_game_session(u64::MAX, Some(GameSession { game_session_id: Some(5), ..Default::default() }));
+    drop(other);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.state.social().game_session().and_then(|g| g.game_session_id), Some(5));
 }
 
 fn invite(from: &str, product: u32) -> FriendsEvent {
@@ -468,6 +491,55 @@ async fn multiplayer_games_get_multiplayer_pushes_and_other_games_invites_stay_i
     let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: true }).await;
     assert!(!ok);
     assert_eq!(msg, "Vireo invited you to UNO, which isn't the game running");
+    // A refused accept doesn't use the invite up: it can still be declined.
+    assert_eq!(s.state.social().invites().iter().map(|i| i.invite_id).collect::<Vec<_>>(), [inv.invite_id]);
+    let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: false }).await;
+    assert!(ok, "{msg}");
+    assert!(s.state.social().invites().is_empty());
+}
+
+#[tokio::test]
+async fn accepting_with_no_game_connected_keeps_the_invite_for_later() {
+    let s = setup(true).await;
+    let mut ui = Ui::connect(&s.state).await;
+    s.friends.push(invite("f-kes", UNO));
+    let inv = ui.wait_for(|e| match e {
+        DaemonEvent::GameInviteReceived { invite } => Some(invite),
+        _ => None,
+    })
+    .await;
+    let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: true }).await;
+    assert!(!ok);
+    assert_eq!(msg, "No game is connected to join Kestrel_9");
+    assert_eq!(s.state.social().invites().len(), 1, "still open");
+
+    // The game starts: now it goes through.
+    let mut game = GameConn::connect(&s.state, false).await;
+    let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: true }).await;
+    assert!(ok, "{msg}");
+    assert!(game.recv().await.friends.unwrap().game_invite_accepted.is_some());
+    assert!(s.state.social().invites().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_friends_session_closes_old_invites() {
+    let s = setup(true).await;
+    let mut ui = Ui::connect(&s.state).await;
+    s.friends.push(invite("f-kes", UNO));
+    let inv = ui.wait_for(|e| match e {
+        DaemonEvent::GameInviteReceived { invite } => Some(invite),
+        _ => None,
+    })
+    .await;
+    // Signed in again (a new account session): the friends connection starts over.
+    s.state.set_session(AccountSession { profile_id: "me".into(), display_name: "spiiritual".into(), ..Default::default() });
+    let closed = ui.wait_for(|e| match e {
+        DaemonEvent::GameInviteClosed { invite_id } => Some(invite_id),
+        _ => None,
+    })
+    .await;
+    assert_eq!(closed, inv.invite_id);
+    assert!(s.state.social().invites().is_empty());
 }
 
 #[tokio::test]

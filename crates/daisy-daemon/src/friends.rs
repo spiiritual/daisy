@@ -1187,7 +1187,11 @@ async fn drive(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>, mut com
         }
         match ended {
             Ended::Stopped => return,
-            Ended::NewSession => tracing::info!("friends: new session; reconnecting"),
+            Ended::NewSession => {
+                tracing::info!("friends: new session; reconnecting");
+                // Invites came to the old account session: they can't be answered from the new one.
+                state.drop_all_invites();
+            }
             Ended::Run(Ok(())) => tracing::info!("friends: reconnecting (refresh)"),
             Ended::Run(Err(e)) => {
                 tracing::warn!(error = %e, retry_in = ?delay, "friends: connection lost");

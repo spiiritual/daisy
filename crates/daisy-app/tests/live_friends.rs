@@ -270,8 +270,21 @@ async fn overlay_actions_reach_ubisoft_and_results_come_back_as_toasts() {
     let outcome = ui.action_result(id, ok, &message);
     assert!(!outcome.ok);
     assert_eq!(outcome.toast.title, "No game is connected to join Kestrel_9");
+    // The failed accept didn't use the invite up: the card stays (spinner off) and the daemon still has it.
+    let card = ui.data.invite.as_ref().expect("card kept");
+    assert_eq!((card.invite_id, card.joining), (Some(received.invite_id), false));
+    assert_eq!(model.invites.len(), 1);
+
+    // Declined instead: now it closes.
+    cmd_tx.send(ui.respond_invite(false).unwrap()).unwrap();
+    let (id, ok, message) = next_intent(&mut ev_rx, &mut model, |i| match i {
+        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
+        _ => None,
+    })
+    .await;
+    assert!(ui.action_result(id, ok, &message).ok, "{message}");
     assert_eq!(ui.data.invite, None);
-    // The daemon closed the invite either way (its `GameInviteClosed` may come before or after the result).
+    // Its `GameInviteClosed` (broadcast) may come before or after the result (to us only).
     pump(&mut ev_rx, &mut model, |m| m.invites.is_empty()).await;
 
     drop(cmd_tx);

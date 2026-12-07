@@ -412,6 +412,8 @@ struct Inner {
     next_invite: u32,
     invites: BTreeMap<u32, ReceivedInvite>,
     game_session: Option<friends::GameSession>,
+    /// The `uplay_ipc` connection that published `game_session`; it goes with that connection.
+    session_conn: Option<u64>,
 }
 
 /// Pickers games are waiting on, invites we received, and the session the game published.
@@ -472,8 +474,24 @@ impl SocialState {
         (info, old)
     }
 
+    fn invite(&self, id: u32) -> Option<ReceivedInvite> {
+        lock(&self.inner).invites.get(&id).cloned()
+    }
+
     fn take_invite(&self, id: u32) -> Option<ReceivedInvite> {
         lock(&self.inner).invites.remove(&id)
+    }
+
+    /// Put back an invite taken by [`Self::take_invite`], under the same id.
+    fn restore_invite(&self, id: u32, inv: ReceivedInvite) -> GameInviteInfo {
+        let info = inv.info.clone();
+        lock(&self.inner).invites.insert(id, inv);
+        info
+    }
+
+    /// Forget every invite (they belonged to a friends session that ended); their ids, to be closed.
+    fn take_all_invites(&self) -> Vec<u32> {
+        std::mem::take(&mut lock(&self.inner).invites).into_keys().collect()
     }
 
     fn invite_from(&self, sender: &str) -> Option<u32> {
@@ -485,8 +503,21 @@ impl SocialState {
         lock(&self.inner).game_session.clone()
     }
 
-    pub fn set_game_session(&self, s: Option<friends::GameSession>) {
-        lock(&self.inner).game_session = s;
+    /// The session `conn` (the `uplay_ipc` connection that published it) set; `None` clears it.
+    pub fn set_game_session(&self, conn: u64, s: Option<friends::GameSession>) {
+        let mut inner = lock(&self.inner);
+        inner.game_session = s;
+        inner.session_conn = inner.game_session.as_ref().map(|_| conn);
+    }
+
+    /// `conn` closed: forget the session it published, if the current one is its. Whether one was cleared.
+    fn clear_session_of(&self, conn: u64) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.session_conn != Some(conn) {
+            return false;
+        }
+        inner.session_conn = None;
+        inner.game_session.take().is_some()
     }
 }
 
@@ -580,7 +611,7 @@ impl AppState {
     /// `uplay_ipc` `Req.24 MultiplayerReq`.
     pub(crate) fn handle_ipc_multiplayer(self: &Arc<Self>, conn: u64, req: MultiplayerReq) {
         if let Some(r) = req.session_set {
-            self.social().set_game_session(r.session.as_ref().map(from_mp_session));
+            self.social().set_game_session(conn, r.session.as_ref().map(from_mp_session));
             tracing::info!(request_id = ?r.request_id, has_session = r.session.is_some(), "MultiplayerSessionSetReq");
             self.push_to(conn, IpcRsp::multiplayer(MultiplayerRsp { session_set: result(r.request_id, op::OK), ..Default::default() }));
         } else if let Some(r) = req.invite {
@@ -648,21 +679,31 @@ impl AppState {
     }
 
     /// Accept (hand the session to the game) or decline (tell Ubisoft) invite `id`. The `Ok` text is for people.
+    ///
+    /// An accept is checked first (the invite is for the game running, and a game is connected to take it): one that
+    /// can't go through leaves the invite open, to be accepted once the game runs, or declined. A decline always closes
+    /// it, even if telling Ubisoft fails.
     pub async fn respond_game_invite(&self, id: u32, accept: bool) -> Result<String, String> {
-        let Some(inv) = self.social().take_invite(id) else { return Err("That invite is no longer open".into()) };
-        self.emit(DaemonEvent::GameInviteClosed { invite_id: id });
+        let Some(inv) = self.social().invite(id) else { return Err("That invite is no longer open".into()) };
         let who = inv.info.from_name.clone();
         let from = inv.info.from_profile_id.clone();
+        if accept {
+            if inv.info.product_id != self.product_id() {
+                let game = inv.info.product_name.clone().unwrap_or_else(|| format!("product {}", inv.info.product_id));
+                return Err(format!("{who} invited you to {game}, which isn't the game running"));
+            }
+            if self.ready_game_conns() == 0 {
+                return Err(format!("No game is connected to join {who}"));
+            }
+        }
+        let Some(inv) = self.social().take_invite(id) else { return Err("That invite is no longer open".into()) };
+        self.emit(DaemonEvent::GameInviteClosed { invite_id: id });
         if !accept {
             tracing::info!(invite_id = id, "declining a game invite");
             return match self.friends().perform(FriendAction::DeclineGameInvite { profile_id: from }).await {
                 Ok(()) => Ok(format!("Declined {who}’s invite")),
                 Err(e) => Err(format!("Couldn't decline {who}’s invite: {e}")),
             };
-        }
-        if inv.info.product_id != self.product_id() {
-            let game = inv.info.product_name.clone().unwrap_or_else(|| format!("product {}", inv.info.product_id));
-            return Err(format!("{who} invited you to {game}, which isn't the game running"));
         }
         let session = game_session_of(&inv.game);
         let sent = self.push_ready(|multiplayer| {
@@ -683,6 +724,9 @@ impl AppState {
         });
         tracing::info!(invite_id = id, connections = sent, has_session = session.is_some(), "game invite accepted; handed to the game");
         if sent == 0 {
+            // The game went away between the check and the push: the invite is still good.
+            let info = self.social().restore_invite(id, inv);
+            self.emit(DaemonEvent::GameInviteReceived { invite: info });
             return Err(format!("No game is connected to join {who}"));
         }
         Ok(format!("Joining {who}"))
@@ -748,10 +792,25 @@ impl AppState {
     }
 
     /// A game connection closed: its pickers are gone (nothing to answer).
-    pub(crate) fn drop_pickers_of(&self, conn: u64) {
+    /// `uplay_ipc` connection `conn` closed: close the pickers it waited on and forget the session it published.
+    pub(crate) fn drop_social_of(&self, conn: u64) {
         for p in self.social().take_pickers_of(conn) {
             tracing::info!(picker_id = p.info.picker_id, "the game waiting on a friend picker went away");
             self.emit(DaemonEvent::FriendPickerClosed { picker_id: p.info.picker_id });
+        }
+        if self.social().clear_session_of(conn) {
+            tracing::info!("the game that published a session went away; session cleared");
+        }
+    }
+
+    /// The friends connection started over (a new account session): invites received on the old one are void.
+    pub(crate) fn drop_all_invites(&self) {
+        let ids = self.social().take_all_invites();
+        if !ids.is_empty() {
+            tracing::info!(count = ids.len(), "friends session ended; closing its game invites");
+        }
+        for id in ids {
+            self.emit(DaemonEvent::GameInviteClosed { invite_id: id });
         }
     }
 

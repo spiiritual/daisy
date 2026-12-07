@@ -458,6 +458,9 @@ pub struct UiState {
     pub capturing_hotkey: bool,
     /// Why the last key pressed while capturing was refused (e.g. "needs Ctrl, Alt or Win").
     pub hotkey_hint: Option<String>,
+    /// The hotkey the user chose, when it isn't the one in use (`settings.hotkey`) because it couldn't be registered
+    /// this run (another app held it): it is still what gets saved. See [`UiState::set_active_hotkey`].
+    pub preferred_hotkey: Option<HotkeySpec>,
     // Friends
     pub add_open: bool,
     pub requests_open: bool,
@@ -493,6 +496,7 @@ impl UiState {
             popover: false,
             capturing_hotkey: false,
             hotkey_hint: None,
+            preferred_hotkey: None,
             add_open: false,
             requests_open: true,
             invited: HashSet::new(),
@@ -517,6 +521,26 @@ impl UiState {
         s.pins = vec!["w1".into()];
         s.demo = true;
         s
+    }
+
+    /// `active` is the hotkey actually registered at startup. If it isn't the chosen one (`settings.hotkey`, e.g. from
+    /// the saved settings), that choice is kept in `preferred_hotkey` so a temporary clash doesn't overwrite it on disk.
+    pub fn set_active_hotkey(&mut self, active: HotkeySpec) {
+        if active != self.settings.hotkey {
+            let chosen = std::mem::replace(&mut self.settings.hotkey, active);
+            self.preferred_hotkey.get_or_insert(chosen);
+        }
+    }
+
+    /// The user picked `spec` in Settings and it registered: it is now both the active and the chosen hotkey.
+    pub fn hotkey_changed(&mut self, spec: HotkeySpec) {
+        self.settings.hotkey = spec;
+        self.preferred_hotkey = None;
+    }
+
+    /// The hotkey to save: the one the user chose, even if another is in use for now.
+    pub fn chosen_hotkey(&self) -> &HotkeySpec {
+        self.preferred_hotkey.as_ref().unwrap_or(&self.settings.hotkey)
     }
 
     /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side.
@@ -672,11 +696,17 @@ impl UiState {
                 self.data.sent_requests.insert(0, name.clone());
                 self.data.sent_requests.truncate(3);
             }
-            // Answered either way: the daemon closes an invite once it has been answered (it can't be retried).
-            (Some(PendingAction::RespondInvite { invite_id, .. }), _)
+            // Joined, or declined (a decline closes the invite even if Ubisoft didn't hear it): the card goes.
+            (Some(PendingAction::RespondInvite { invite_id, accept }), ok)
                 if self.data.invite.as_ref().is_some_and(|i| i.invite_id == Some(*invite_id)) =>
             {
-                self.data.invite = None;
+                if ok || !accept {
+                    self.data.invite = None;
+                } else if let Some(inv) = self.data.invite.as_mut() {
+                    // A refused accept leaves the invite open on the daemon (e.g. the game isn't running yet): keep
+                    // the card so it can be tried again or declined. (If it really is gone, `GameInviteClosed` says so.)
+                    inv.joining = false;
+                }
             }
             _ => {}
         }
@@ -1193,16 +1223,22 @@ mod tests {
         assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 1, invite_id: 5, accept: true });
         assert!(s.data.invite.as_ref().unwrap().joining);
         assert_eq!(s.respond_invite(true), None, "already joining");
-        // It failed: the daemon has closed the invite all the same, so the card goes.
+        // It failed: the daemon keeps the invite open, so the card stays, ready for another try.
         let out = s.action_result(1, false, "No game is connected to join Kestrel_9");
         assert!(!out.ok);
+        assert!(!s.data.invite.as_ref().unwrap().joining, "spinner off");
+        let cmd = s.respond_invite(true).unwrap();
+        assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 2, invite_id: 5, accept: true });
+        let out = s.action_result(2, true, "Joining Kestrel_9");
+        assert!(out.ok);
         assert_eq!(s.data.invite, None);
 
         s.data.invite = Some(crate::data::GameInvite { from: "k".into(), detail: "UNO".into(), joining: false, invite_id: Some(6) });
         let cmd = s.respond_invite(false).unwrap();
-        assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 2, invite_id: 6, accept: false });
+        assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 3, invite_id: 6, accept: false });
         assert!(!s.data.invite.as_ref().unwrap().joining, "declining shows no spinner");
-        s.action_result(2, true, "Declined Kestrel_9’s invite");
+        // A decline closes the invite even when Ubisoft couldn't be told.
+        s.action_result(3, false, "Couldn't decline Kestrel_9’s invite: not connected");
         assert_eq!(s.data.invite, None);
     }
 
