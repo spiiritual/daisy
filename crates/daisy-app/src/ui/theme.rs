@@ -134,7 +134,11 @@ pub fn presence_dot(p: Presence, size: f32, ring: Hsla, ring_w: f32) -> Div {
     }
 }
 
-/// A round initial avatar with an optional presence dot ringed in `ring` (the surface behind it).
+/// Corner radius of the crisp-square avatars (`.av`).
+pub const AVATAR_RADIUS: f32 = 4.0;
+
+/// A crisp 4px-rounded square initial avatar with an optional round presence dot, ringed in `ring` (the surface
+/// behind it), nestled over the bottom-right corner.
 pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence>, ring: Hsla) -> Div {
     let initial: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
     let dot = if size >= 30.0 { 9.0 } else { 8.0 };
@@ -143,7 +147,7 @@ pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence
         .relative()
         .flex_none()
         .size(px(size))
-        .rounded_full()
+        .rounded(px(AVATAR_RADIUS))
         .bg(tint_bg(tint))
         .border_1()
         .border_color(wa(0.08))
@@ -155,13 +159,11 @@ pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence
         .font_weight(W550)
         .child(initial)
         .when_some(presence, |d, p| {
+            // `.av .p { right: -2px; bottom: -2px }` from the avatar's outer edge; insets here are measured from
+            // inside the 1px border, and the ring is drawn outside the dot.
             let total = dot + ring_w * 2.0;
-            d.child(
-                presence_dot(p, total, ring, ring_w)
-                    .absolute()
-                    .right(px(-1.0 - ring_w))
-                    .bottom(px(-1.0 - ring_w)),
-            )
+            let inset = -3.0 - ring_w;
+            d.child(presence_dot(p, total, ring, ring_w).absolute().right(px(inset)).bottom(px(inset)))
         })
 }
 
@@ -297,8 +299,8 @@ pub enum Btn {
     Disabled,
 }
 
-/// `.btn` (28px; pass `pill` for `border-radius: 999px`).
-pub fn btn(id: impl Into<gpui::ElementId>, kind: Btn, pill: bool) -> Stateful<Div> {
+/// `.btn`: 28px, crisp 6px corners.
+pub fn btn(id: impl Into<gpui::ElementId>, kind: Btn) -> Stateful<Div> {
     let b = div()
         .id(id)
         .h(px(28.))
@@ -311,7 +313,7 @@ pub fn btn(id: impl Into<gpui::ElementId>, kind: Btn, pill: bool) -> Stateful<Di
         .text_size(px(12.5))
         .font_weight(W550)
         .whitespace_nowrap()
-        .map(|d| if pill { d.rounded_full() } else { d.rounded(px(8.)) });
+        .rounded(px(6.));
     match kind {
         Btn::White => b.bg(hex(0xEDEDEF)).text_color(hex(0x0d0e10)).cursor_pointer().hover(|s| s.bg(hex(0xffffff))),
         Btn::Soft => b.bg(wa(0.065)).text_color(wa(0.88)).cursor_pointer().hover(|s| s.bg(wa(0.1))),
@@ -333,7 +335,7 @@ pub fn icon_btn(id: impl Into<gpui::ElementId>, name: Icon, icon_size: f32, size
         .id(id)
         .size(px(size))
         .flex_none()
-        .rounded(px(8.))
+        .rounded(px(6.))
         .flex()
         .items_center()
         .justify_center()
@@ -372,7 +374,7 @@ pub fn switch(on: bool) -> Div {
         .flex_none()
         .w(px(30.))
         .h(px(18.))
-        .rounded_full()
+        .rounded(px(4.))
         .bg(if on { hex(0xEDEDEF) } else { wa(0.12) })
         .child(
             div()
@@ -380,7 +382,7 @@ pub fn switch(on: bool) -> Div {
                 .top(px(2.))
                 .left(px(if on { 14. } else { 2. }))
                 .size(px(14.))
-                .rounded_full()
+                .rounded(px(2.5))
                 .bg(if on { hex(0x111111) } else { wa(0.7) }),
         )
 }
@@ -402,7 +404,7 @@ pub fn count(n: u32, accent: bool) -> Div {
         .h(px(16.))
         .min_w(px(16.))
         .px(px(5.))
-        .rounded_full()
+        .rounded(px(4.))
         .flex()
         .items_center()
         .justify_center()
@@ -423,7 +425,7 @@ pub fn kb(label: impl Into<SharedString>, h: f32, size: f32) -> Div {
     div()
         .h(px(h))
         .px(px(6.))
-        .rounded(px(5.))
+        .rounded(px(4.))
         .bg(wa(0.07))
         .text_color(wa(0.6))
         .text_size(px(size))
@@ -438,7 +440,7 @@ pub fn tag(gold: bool) -> Div {
     div()
         .h(px(22.))
         .px(px(8.))
-        .rounded_full()
+        .rounded(px(5.))
         .flex()
         .flex_none()
         .items_center()
@@ -450,9 +452,9 @@ pub fn tag(gold: bool) -> Div {
         .when(!gold, |d| d.text_color(t2()).bg(wa(0.06)))
 }
 
-/// `.thumb`: a 34px rounded tile with an icon (gold for earned/free things).
+/// `.thumb`: a 34px 6px-rounded tile with an icon (gold for earned/free things).
 pub fn thumb(name: Icon, icon_size: f32, gold: bool, dim: bool) -> Div {
-    let d = div().size(px(34.)).flex_none().rounded(px(9.)).flex().items_center().justify_center();
+    let d = div().size(px(34.)).flex_none().rounded(px(6.)).flex().items_center().justify_center();
     let d = if gold {
         d.bg(gradient(0x3a3324, 0x1c1a15)).border_1().border_color(acc_a(0.18)).text_color(acc())
     } else {

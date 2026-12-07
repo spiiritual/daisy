@@ -49,7 +49,7 @@ fn row(id: SharedString) -> Stateful<Div> {
         .items_center()
         .gap(px(11.))
         .px(px(10.))
-        .rounded(px(10.))
+        .rounded(px(6.))
         .hover(|s| s.bg(wa(0.05)))
 }
 
@@ -88,7 +88,7 @@ impl Overlay {
             .w(px(p.width()))
             .max_h(px(max_h))
             .when(p == Panel::Chat, |d| d.h(px(max_h)))
-            .rounded(px(18.))
+            .rounded(px(10.))
             .bg(hex(CARD))
             .border_1()
             .border_color(wa(if front { 0.1 } else { 0.08 }))
@@ -187,7 +187,7 @@ impl Overlay {
             .mb(px(8.))
             .pl(px(12.))
             .pr(px(5.))
-            .rounded(px(10.))
+            .rounded(px(6.))
             .bg(wa(0.045))
             .border_1()
             .border_color(if focused { wa(0.18) } else { gpui::transparent_black() })
@@ -200,7 +200,7 @@ impl Overlay {
 
     fn invite_button(&self, friend_id: &str, cx: &mut Context<Self>) -> AnyElement {
         if self.ui.invite_pending(friend_id) {
-            btn(sid("inviting", friend_id), Btn::Disabled, true)
+            btn(sid("inviting", friend_id), Btn::Disabled)
                 .h(px(26.))
                 .px(px(11.))
                 .text_size(px(12.))
@@ -208,7 +208,7 @@ impl Overlay {
                 .child("Inviting")
                 .into_any_element()
         } else if self.ui.invited.contains(friend_id) {
-            btn(sid("invited", friend_id), Btn::Ok, true)
+            btn(sid("invited", friend_id), Btn::Ok)
                 .h(px(26.))
                 .px(px(11.))
                 .text_size(px(12.))
@@ -217,7 +217,7 @@ impl Overlay {
                 .into_any_element()
         } else {
             let id = friend_id.to_string();
-            btn(sid("invite", friend_id), Btn::Quiet, true)
+            btn(sid("invite", friend_id), Btn::Quiet)
                 .h(px(26.))
                 .px(px(11.))
                 .text_size(px(12.))
@@ -257,7 +257,7 @@ impl Overlay {
     fn friends(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let query = self.inputs.friend_search.read(cx).text().to_string();
         let add_open = self.ui.add_open;
-        let add_btn = btn("add-toggle", Btn::Quiet, true)
+        let add_btn = btn("add-toggle", Btn::Quiet)
             .h(px(28.))
             .pl(px(8.))
             .pr(px(11.))
@@ -269,7 +269,7 @@ impl Overlay {
             .on_click(cx.listener(move |this, _, window, cx| this.set_add_open(!add_open, window, cx)));
 
         let add_field = add_open.then(|| {
-            let send = btn("add-send", Btn::Soft, false)
+            let send = btn("add-send", Btn::Soft)
                 .h(px(26.))
                 .text_size(px(12.))
                 .child("Send")
@@ -299,8 +299,8 @@ impl Overlay {
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(btn("accept-invite", Btn::White, true).child("Accept").on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx))))
-                    .child(btn("decline-invite", Btn::Quiet, true).child("Decline").on_click(cx.listener(|this, _, _, cx| this.decline_invite(cx))))
+                    .child(btn("accept-invite", Btn::White).child("Accept").on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx))))
+                    .child(btn("decline-invite", Btn::Quiet).child("Decline").on_click(cx.listener(|this, _, _, cx| this.decline_invite(cx))))
                     .into_any_element()
             };
             Some(
@@ -309,7 +309,7 @@ impl Overlay {
                     .mx(px(2.))
                     .mb(px(4.))
                     .p(px(12.))
-                    .rounded(px(12.))
+                    .rounded(px(8.))
                     .border_1()
                     .map(|d| {
                         if inv.joining {
@@ -349,7 +349,7 @@ impl Overlay {
                 .h(px(36.))
                 .px(px(10.))
                 .mt(px(6.))
-                .rounded(px(9.))
+                .rounded(px(6.))
                 .text_size(px(12.5))
                 .font_weight(W500)
                 .text_color(wa(0.8))
@@ -469,7 +469,7 @@ impl Overlay {
                     .flex_none()
                     .size(px(32.))
                     .child(mini(a).absolute().left_0().top_0())
-                    .child(div().absolute().right(px(-2.)).bottom(px(-2.)).p(px(2.)).rounded_full().bg(ring).child(mini(b)))
+                    .child(div().absolute().right(px(-2.)).bottom(px(-2.)).p(px(2.)).rounded(px(6.)).bg(ring).child(mini(b)))
                     .into_any_element()
             }
         }
@@ -503,7 +503,7 @@ impl Overlay {
                 .gap(px(11.))
                 .h(px(56.))
                 .px(px(10.))
-                .rounded(px(10.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .map(|d| if sel { d.bg(wa(0.065)) } else { d.hover(|s| s.bg(wa(0.035))) })
                 .child(self.thread_avatar(&t.kind, 32., ring))
@@ -647,14 +647,14 @@ impl Overlay {
                             .py(px(10.))
                             .px(px(12.))
                             .max_w(px(360.))
-                            .rounded(px(12.))
+                            .rounded(px(8.))
                             .bg(wa(0.035))
                             .border_1()
                             .border_color(hair())
                             .child(avatar(&f.name, f.tint, 28., None, hex(CARD)))
                             .child(div().flex_1().child(two_lines("Squad invite", detail.clone())))
                             .child(if live {
-                                btn(sid("ev-accept", i), Btn::White, true)
+                                btn(sid("ev-accept", i), Btn::White)
                                     .h(px(26.))
                                     .text_size(px(12.))
                                     .child("Accept")
@@ -728,7 +728,7 @@ impl Overlay {
             .h(px(46.))
             .pl(px(14.))
             .pr(px(8.))
-            .rounded(px(12.))
+            .rounded(px(6.))
             .bg(wa(0.045))
             .border_1()
             .border_color(wa(if composer_focused { 0.2 } else { 0.08 }))
@@ -740,7 +740,7 @@ impl Overlay {
                     .id("send")
                     .size(px(30.))
                     .flex_none()
-                    .rounded(px(8.))
+                    .rounded(px(4.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -818,7 +818,7 @@ impl Overlay {
             .mx(px(2.))
             .mb(px(6.))
             .p(px(3.))
-            .rounded(px(10.))
+            .rounded(px(6.))
             .bg(wa(0.04))
             .children(ChallengeTab::ALL.map(|t| {
                 let a = t == tab;
@@ -826,7 +826,7 @@ impl Overlay {
                     .id(sid("chtab", t.label()))
                     .flex_1()
                     .h(px(28.))
-                    .rounded(px(7.))
+                    .rounded(px(4.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -860,7 +860,7 @@ impl Overlay {
                             div()
                                 .id(sid("pin", &c.id))
                                 .size(px(26.))
-                                .rounded(px(7.))
+                                .rounded(px(6.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -901,7 +901,7 @@ impl Overlay {
                     .pb(px(11.))
                     .pl(px(10.))
                     .pr(px(8.))
-                    .rounded(px(10.))
+                    .rounded(px(6.))
                     .hover(|s| s.bg(wa(0.035)))
                     .child(
                         div()
@@ -980,7 +980,7 @@ impl Overlay {
             .child(div().text_size(px(30.)).font_weight(W600).line_height(gpui::relative(1.2)).child(fmt_thousands(units)))
             .child(div().text_size(px(13.)).text_color(t2()).mb(px(5.)).child("Ubisoft Units"));
 
-        let rw_row = |id: &str| div().id(sid("rw", id)).flex().flex_none().items_center().gap(px(12.)).min_h(px(58.)).px(px(8.)).rounded(px(10.));
+        let rw_row = |id: &str| div().id(sid("rw", id)).flex().flex_none().items_center().gap(px(12.)).min_h(px(58.)).px(px(8.)).rounded(px(6.));
 
         let ready: Vec<AnyElement> = rewards
             .iter()
@@ -988,9 +988,9 @@ impl Overlay {
             .map(|r| {
                 let id = r.id.clone();
                 let action: AnyElement = if r.cost > units {
-                    btn(sid("need", &r.id), Btn::Disabled, true).child(format!("Need {} more", fmt_thousands(r.cost - units))).into_any_element()
+                    btn(sid("need", &r.id), Btn::Disabled).child(format!("Need {} more", fmt_thousands(r.cost - units))).into_any_element()
                 } else {
-                    btn(sid("claim", &r.id), if r.cost > 0 { Btn::Soft } else { Btn::White }, true)
+                    btn(sid("claim", &r.id), if r.cost > 0 { Btn::Soft } else { Btn::White })
                         .child("Claim")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.ui.claim(&id);
@@ -1146,7 +1146,7 @@ impl Overlay {
                 .gap(px(12.))
                 .min_h(px(48.))
                 .px(px(8.))
-                .rounded(px(10.))
+                .rounded(px(6.))
                 .text_size(px(13.))
                 .child(div().text_color(t2()).child(icon(ico, 16.)))
                 .child(label.to_string())
@@ -1156,13 +1156,13 @@ impl Overlay {
             set_row(id, ico, label).cursor_pointer().hover(|st| st.bg(wa(0.035))).child(switch(on))
         };
 
-        let corners = div().flex().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(wa(0.05)).children(Corner::ALL.map(|c| {
+        let corners = div().flex().gap(px(2.)).p(px(2.)).rounded(px(6.)).bg(wa(0.05)).children(Corner::ALL.map(|c| {
             let a = c == s.corner;
             div()
                 .id(sid("corner", c.label()))
                 .w(px(30.))
                 .h(px(24.))
-                .rounded(px(6.))
+                .rounded(px(4.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1198,7 +1198,7 @@ impl Overlay {
         let hotkey_row = set_row("hotkey", Icon::Keyboard, "Overlay hotkey")
             .child(hotkey_cap)
             .child(
-                btn("rebind", Btn::Ghost, false)
+                btn("rebind", Btn::Ghost)
                     .h(px(24.))
                     .px(px(6.))
                     .text_size(px(12.))
@@ -1314,7 +1314,7 @@ impl Overlay {
                     div()
                         .size(px(18.))
                         .flex_none()
-                        .rounded(px(5.))
+                        .rounded(px(4.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1345,7 +1345,7 @@ impl Overlay {
         let uno = div()
             .size(px(34.))
             .flex_none()
-            .rounded(px(9.))
+            .rounded(px(6.))
             .flex()
             .items_center()
             .justify_center()
@@ -1406,14 +1406,14 @@ impl Overlay {
                     .border_color(hair())
                     .bg(hex(CARD))
                     .child(spacer())
-                    .child(btn("picker-cancel", Btn::Ghost, false).child("Cancel").on_click(cx.listener(|this, _, _, cx| this.finish_picker(false, cx))))
+                    .child(btn("picker-cancel", Btn::Ghost).child("Cancel").on_click(cx.listener(|this, _, _, cx| this.finish_picker(false, cx))))
                     .child(if n > 0 && !sending {
-                        btn("picker-send", Btn::White, true)
+                        btn("picker-send", Btn::White)
                             .child(send_label)
                             .on_click(cx.listener(|this, _, _, cx| this.finish_picker(true, cx)))
                             .into_any_element()
                     } else {
-                        btn("picker-send", Btn::Disabled, true).child(send_label).into_any_element()
+                        btn("picker-send", Btn::Disabled).child(send_label).into_any_element()
                     }),
             )
             .into_any_element()

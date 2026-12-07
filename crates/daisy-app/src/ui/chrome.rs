@@ -111,7 +111,7 @@ impl Overlay {
             .id(SharedString::from(format!("tab-{}", p.label())))
             .h(px(36.))
             .px(px(13.))
-            .rounded_full()
+            .rounded(px(6.))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -131,7 +131,7 @@ impl Overlay {
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_panel(p, cx)))
     }
 
-    /// The top-centre floating pill bar.
+    /// The top-centre floating bar (a crisp 10px-rounded rectangle).
     pub(super) fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let me_name = self
@@ -157,11 +157,11 @@ impl Overlay {
             .relative()
             .occlude()
             .h(px(50.))
-            .rounded_full()
+            .rounded(px(10.))
             .flex()
             .items_center()
             .gap(px(2.))
-            .pl(px(18.))
+            .pl(px(14.))
             .pr(px(7.))
             .whitespace_nowrap()
             .child(measure(&self.measured, view.clone(), store::bar))
@@ -176,7 +176,7 @@ impl Overlay {
                     .h(px(36.))
                     .pl(px(4.))
                     .pr(px(10.))
-                    .rounded_full()
+                    .rounded(px(6.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -201,7 +201,7 @@ impl Overlay {
                     .relative()
                     .ml(px(4.))
                     .size(px(36.))
-                    .rounded_full()
+                    .rounded(px(6.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -217,7 +217,7 @@ impl Overlay {
                             .h(px(28.))
                             .pl(px(10.))
                             .pr(px(6.))
-                            .rounded(px(8.))
+                            .rounded(px(6.))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -261,7 +261,7 @@ impl Overlay {
                 .id(SharedString::from(format!("pres-{}", p.label())))
                 .h(px(34.))
                 .px(px(10.))
-                .rounded(px(8.))
+                .rounded(px(4.))
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -310,7 +310,7 @@ impl Overlay {
                     .top(px(top))
                     .w(px(236.))
                     .p(px(6.))
-                    .rounded(px(14.))
+                    .rounded(px(6.))
                     .bg(hex(POP))
                     .border_1()
                     .border_color(wa(0.1))
@@ -333,7 +333,7 @@ impl Overlay {
             .left(px(20.))
             .top(px(20.))
             .h(px(28.))
-            .rounded_full()
+            .rounded(px(8.))
             .flex()
             .items_center()
             .gap(px(7.))
@@ -378,7 +378,7 @@ impl Overlay {
             .left(px(pos.x))
             .top(px(pos.y))
             .w(px(state::HUD_W))
-            .rounded(px(14.))
+            .rounded(px(10.))
             .py(px(12.))
             .px(px(14.))
             .child(measure(&self.measured, cx.entity().downgrade(), store::hud))
@@ -470,9 +470,9 @@ impl Overlay {
                     .cursor_pointer()
                     .map(|d| {
                         if t.mini {
-                            d.h(px(38.)).pl(px(5.)).pr(px(14.)).rounded_full().flex().items_center()
+                            d.h(px(38.)).pl(px(5.)).pr(px(14.)).rounded(px(8.)).flex().items_center()
                         } else {
-                            d.w(px(state::TOAST_W)).py(px(12.)).px(px(14.)).rounded(px(14.)).flex().items_center()
+                            d.w(px(state::TOAST_W)).py(px(12.)).px(px(14.)).rounded(px(8.)).flex().items_center()
                         }
                     })
                     .child(self.toast_body(t))
