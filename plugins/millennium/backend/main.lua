@@ -676,6 +676,79 @@ local function login_alive(login)
 end
 
 --- The stored accounts: { accounts = [{ profile_id, display_name, default }], adding (a sign-in window is open) }.
+-- ── Account avatars ───────────────────────────────────────────────────────────────────────────────────────────────
+--
+-- Each account's picture from Ubisoft's avatar CDN, kept on disk (backend/data/avatars/<profile id>.txt, a data: URL)
+-- with the time it was fetched in avatars/index.json. A saved picture is served without any download for
+-- AVATAR_TTL; "no picture" is remembered for AVATAR_MISSING_TTL; while offline the old copy (however old) is
+-- served and the CDN isn't asked again for AVATAR_OFFLINE_RETRY.
+
+local AVATAR_TTL = 7 * 24 * 3600
+local AVATAR_MISSING_TTL = 24 * 3600
+local AVATAR_OFFLINE_RETRY = 10 * 60
+local avatar_index_cache = nil
+local avatar_offline_until = {} -- profile id → os.time() before which the CDN isn't tried again (this session)
+
+local function avatar_index_path() return backend_path("data", "avatars", "index.json") end
+local function avatar_file(p) return backend_path("data", "avatars", p .. ".txt") end
+
+local function avatar_index()
+    if not avatar_index_cache then
+        local idx = read_json(avatar_index_path())
+        avatar_index_cache = type(idx) == "table" and idx or {}
+    end
+    return avatar_index_cache
+end
+
+--- The saved picture of `p` (a data: URL), or nil.
+local function saved_avatar(p)
+    local f = avatar_file(p)
+    if not fs.exists(f) then return nil end
+    local s = utils.read_file(f)
+    if cli.avatar_data_url_ok(s) then return s end
+    return nil
+end
+
+--- `{ profile_id }` → { url } (a data: URL to show), or { missing = true } (show the initial instead). `offline` /
+--- `stale` say a newer picture couldn't be fetched.
+function GetAvatar(args)
+    local p = profile_arg(args)
+    if not p then return err("That isn't a Ubisoft profile id.") end
+    local now, idx = os.time(), avatar_index()
+    local e = type(idx[p]) == "table" and idx[p] or nil
+    local checked = e and tonumber(e.checked) or nil
+    if checked and checked <= now then
+        if e.missing and now - checked < AVATAR_MISSING_TTL then return ok({ missing = true }) end
+        if not e.missing and now - checked < AVATAR_TTL then
+            local url = saved_avatar(p)
+            if url then return ok({ url = url }) end
+        end
+    end
+    if (avatar_offline_until[p] or 0) > now then
+        local url = saved_avatar(p)
+        return ok(url and { url = url, stale = true } or { missing = true, offline = true })
+    end
+    local result = cli.avatar_result(capture(cli.avatar_fetch_command(p, avatar_file(p))))
+    if result == "ok" then
+        local url = saved_avatar(p)
+        if url then
+            idx[p] = { checked = now }
+            write_json(avatar_index_path(), idx)
+            return ok({ url = url })
+        end
+        result = "missing"
+    end
+    if result == "missing" then
+        idx[p] = { checked = now, missing = true }
+        write_json(avatar_index_path(), idx)
+        return ok({ missing = true })
+    end
+    warn(("GetAvatar: Ubisoft's avatar CDN didn't answer for %s"):format(p))
+    avatar_offline_until[p] = now + AVATAR_OFFLINE_RETRY
+    local url = saved_avatar(p)
+    return ok(url and { url = url, stale = true } or { missing = true, offline = true })
+end
+
 function GetAccounts()
     if not daemon_path() then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
     local accounts, e = list_accounts()

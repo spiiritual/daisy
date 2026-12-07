@@ -237,6 +237,56 @@ function M.profile_id_ok(s)
     return type(s) == "string" and #s <= 64 and s:match("^[%w][%w%-]*$") ~= nil and not s:find("[\128-\255]")
 end
 
+--- Ubisoft's public avatar CDN (no sign-in needed; a profile without its own picture gets Ubisoft's default one).
+M.AVATAR_URL = "https://ubisoft-avatars.akamaized.net/%s/default_146_146.png"
+M.AVATAR_MAX_BYTES = 1048576
+
+--- A command that downloads `profile_id`'s avatar (8 s timeout) and, if it is a PNG or JPEG of at most
+--- AVATAR_MAX_BYTES, writes it to `out_file` as a `data:` URL (text, so Lua never handles the image bytes). It prints
+--- one line: `ok`, `http <status>` (the CDN answered with an error), `bad` (not an image / too big) or `offline`.
+function M.avatar_fetch_command(profile_id, out_file)
+    assert(M.profile_id_ok(profile_id), "bad profile id")
+    local url = M.AVATAR_URL:format(profile_id)
+    return M.encoded_powershell(table.concat({
+        "$ProgressPreference = 'SilentlyContinue'",
+        "$o = " .. M.ps_quote(out_file) .. "; $t = $o + '.part'",
+        "try {",
+        "  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($o))",
+        "  Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -Uri " .. M.ps_quote(url) .. " -OutFile $t -ErrorAction Stop",
+        "  $b = [IO.File]::ReadAllBytes($t); Remove-Item -LiteralPath $t -Force",
+        "  $m = $null",
+        "  if ($b.Length -ge 8 -and $b[0] -eq 137 -and $b[1] -eq 80 -and $b[2] -eq 78 -and $b[3] -eq 71) { $m = 'image/png' }",
+        "  elseif ($b.Length -ge 4 -and $b[0] -eq 255 -and $b[1] -eq 216 -and $b[2] -eq 255) { $m = 'image/jpeg' }",
+        "  if ($m -and $b.Length -le " .. M.AVATAR_MAX_BYTES .. ") {",
+        "    [IO.File]::WriteAllText($t, 'data:' + $m + ';base64,' + [Convert]::ToBase64String($b))",
+        "    Move-Item -LiteralPath $t -Destination $o -Force; 'ok'",
+        "  } else { 'bad' }",
+        "} catch {",
+        "  Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue",
+        "  $s = $null; try { $s = [int]$_.Exception.Response.StatusCode } catch {}",
+        "  if ($s) { 'http ' + $s } else { 'offline' }",
+        "}",
+    }, "\n"))
+end
+
+--- What avatar_fetch_command printed: "ok", "missing" (the CDN has no such avatar, or it isn't an image) or
+--- "offline" (no answer: try again later, keep any older copy).
+function M.avatar_result(text)
+    for _, line in ipairs(lines(text or "")) do
+        local l = line:match("^%s*(.-)%s*$")
+        if l == "ok" then return "ok" end
+        if l == "bad" or l:match("^http 4%d%d$") then return "missing" end
+        if l == "offline" or l:match("^http %d+$") then return "offline" end
+    end
+    return "offline"
+end
+
+--- Whether `s` is a data: URL avatar_fetch_command wrote (and nothing else: it ends up in an <img src>).
+function M.avatar_data_url_ok(s)
+    return type(s) == "string" and #s < M.AVATAR_MAX_BYTES * 2
+        and (s:match("^data:image/png;base64,[%w+/]+=*$") or s:match("^data:image/jpeg;base64,[%w+/]+=*$")) ~= nil
+end
+
 --- A cmd.exe command line that starts `"exe" login` (Ubisoft's sign-in page in daisy-daemon's own window) detached
 --- and prints "<pid> <start>" like job_spawn_command. The window is left visible: it is the whole point.
 function M.login_spawn_command(exe)

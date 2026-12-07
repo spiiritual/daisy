@@ -785,6 +785,29 @@ function createDaisy() {
     syncAccountPickers();
   }
 
+  // Account pictures: GetAvatar keeps them on disk (re-fetched weekly) and they're asked for once per session here,
+  // so opening the settings sidebar again costs nothing. null: none (the panel shows the account's initial).
+  const avatars = new Map(); // profile id → data: URL | null | 'loading'
+  const AVATAR_URL_RE = /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/]+=*$/;
+
+  function avatarFor(profileId) {
+    if (disposed) return null;
+    const v = avatars.get(profileId);
+    if (v !== undefined) return v === 'loading' ? null : v;
+    avatars.set(profileId, 'loading');
+    backend('GetAvatar', { profile_id: profileId })
+      .catch((e) => ({ ok: false, error: String(e) }))
+      .then((r) => {
+        if (disposed) return;
+        const url = r && r.ok && typeof r.url === 'string' && AVATAR_URL_RE.test(r.url) ? r.url : null;
+        avatars.set(profileId, url);
+        // Offline with nothing saved yet: ask again later (GetAvatar itself waits 10 minutes between tries).
+        if (!url && !(r && r.ok && r.missing && !r.offline)) setTimeout(() => avatars.get(profileId) === null && avatars.delete(profileId), 600000);
+        if (url) setAccounts({});
+      });
+    return null;
+  }
+
   /** The stored accounts that own game `g` (in the accounts' order). */
   function ownersOf(g) {
     const owners = new Set(asList(g && g.accounts));
@@ -802,6 +825,7 @@ function createDaisy() {
       return () => accounts.listeners.delete(f);
     },
     load: loadAccounts,
+    avatar: avatarFor,
     add: addAccount,
     setDefault: (profileId) => accountAction('SetDefaultAccount', profileId),
     remove: removeAccount,
@@ -1500,51 +1524,116 @@ function UbisoftIcon() {
   );
 }
 
-const PANEL = {
-  star: { color: '#ffc82c', marginRight: 6 },
-  buttons: { display: 'flex', gap: 4, flex: 'none' },
-  small: { width: 'auto', minWidth: 0, padding: '0 9px', height: 28, lineHeight: '28px', fontSize: 12 },
-  note: { color: '#8b929a', fontSize: 12, lineHeight: '17px', padding: '6px 0' },
-};
+// The panel is laid out for Millennium's narrow sidebar (≈280–350px), with its own markup rather than Steam's
+// Field / DialogButton (those assume the wide Settings window: a long name and two buttons on one line push the last
+// button out of the sidebar). Like Steam's friends list: one dark list, one ~48px row per account — square Ubisoft
+// avatar, the name (ellipsis; "Default" under it on the default account) taking whatever width is left, then two fixed
+// 28×28 icon buttons (★ set as default, 🗑 remove) in the same columns on every row. The styles are scoped under
+// `.daisy-accts` (one <style> element, for hover / focus / disabled states inline styles can't express).
+const PANEL_CSS = `
+.daisy-accts{box-sizing:border-box;width:100%;max-width:100%;min-width:0;overflow:hidden;padding:2px 0 12px;color:#dcdedf;font-size:13px}
+.daisy-accts *,.daisy-accts *::before,.daisy-accts *::after{box-sizing:border-box}
+.daisy-accts__title{margin:4px 0 10px;color:#8b929a;font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+.daisy-list{width:100%;min-width:0;overflow:hidden;border:1px solid rgba(255,255,255,.08);border-radius:4px;background:rgba(14,17,22,.55)}
+.daisy-row{display:flex;align-items:center;gap:10px;width:100%;min-width:0;min-height:48px;padding:8px 8px 8px 10px;transition:background .12s}
+.daisy-row+.daisy-row{border-top:1px solid rgba(255,255,255,.06)}
+.daisy-row:hover{background:rgba(255,255,255,.045)}
+.daisy-row__avatar{position:relative;flex:none;display:flex;align-items:center;justify-content:center;width:32px;height:32px;overflow:hidden;border-radius:2px;color:#fff;font-size:14px;font-weight:700;text-transform:uppercase;box-shadow:0 0 0 1px rgba(255,255,255,.08)}
+.daisy-row__avatar img{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:cover}
+.daisy-row__text{flex:1 1 auto;min-width:0}
+.daisy-row__name{overflow:hidden;color:#fff;font-size:14px;font-weight:600;line-height:18px;white-space:nowrap;text-overflow:ellipsis}
+.daisy-row__sub{color:#c9a85a;font-size:11px;font-weight:500;line-height:14px;letter-spacing:.02em}
+.daisy-row__actions{flex:none;display:flex;gap:6px}
+.daisy-icon{flex:none;display:flex;align-items:center;justify-content:center;width:28px;height:28px;margin:0;padding:0;border:1px solid rgba(255,255,255,.12);border-radius:3px;background:transparent;color:#8b929a;cursor:pointer;transition:background .12s,color .12s,border-color .12s}
+.daisy-icon svg{display:block;width:15px;height:15px}
+.daisy-icon:focus-visible{outline:2px solid rgba(26,159,255,.7);outline-offset:1px}
+.daisy-icon--star:hover:not(:disabled){border-color:rgba(214,178,92,.6);background:rgba(214,178,92,.14);color:#e2c272}
+.daisy-icon--star[aria-pressed=true]{border-color:rgba(214,178,92,.4);background:rgba(214,178,92,.14);color:#d6b25c;cursor:default}
+.daisy-icon--remove{border-color:rgba(235,87,87,.34);background:rgba(217,65,55,.16);color:#f28b82}
+.daisy-icon--remove:hover:not(:disabled){border-color:rgba(235,87,87,.75);background:rgba(217,65,55,.42);color:#fff}
+.daisy-icon:disabled{opacity:.45;cursor:default}
+.daisy-icon--star[aria-pressed=true]:disabled{opacity:1}
+.daisy-add{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;margin:10px 0 0;padding:6px 12px;border:none;border-radius:3px;background:linear-gradient(90deg,#1a9fff 0%,#1a6fd9 100%);color:#fff;font:inherit;font-size:13px;font-weight:600;line-height:18px;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.3);transition:filter .12s}
+.daisy-add:hover:not(:disabled),.daisy-add:focus-visible{filter:brightness(1.15);outline:none}
+.daisy-add:disabled{background:#3d4450;color:#8b929a;box-shadow:none;cursor:default}
+.daisy-add__plus{font-size:16px;font-weight:400;line-height:1}
+.daisy-accts__empty{padding:14px 12px;border:1px dashed rgba(255,255,255,.12);border-radius:4px;color:#8b929a;font-size:12px;text-align:center}
+.daisy-accts__note{margin-top:10px;color:#8b929a;font-size:12px;line-height:17px;overflow-wrap:anywhere}
+`;
 
-// Millennium's own components, or plain stand-ins if a Millennium build doesn't export one (the panel then still
-// renders and works, just without Steam's exact look).
-const isComponent = (c) => typeof c === 'function' || (typeof c === 'object' && c !== null);
-const pickUI = (name, fallback) => (API && isComponent(API[name]) ? API[name] : fallback);
-const UI = {
-  PanelSection: pickUI('PanelSection', ({ title, children }) =>
+const svg = (...children) =>
+  h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, ...children);
+const StarIcon = ({ filled }) =>
+  svg(h('path', { d: 'M12 3.2l2.7 5.5 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z', fill: filled ? 'currentColor' : 'none' }));
+const TrashIcon = () => svg(h('path', { d: 'M4 7h16M9.5 7V4.5h5V7M6 7l1 13h10l1-13M10 11v5.5M14 11v5.5' }));
+
+/** A steady colour per account (from its profile id) for the initial shown until / unless its avatar loads. */
+function avatarColor(profileId) {
+  let n = 0;
+  for (const ch of String(profileId)) n = (n * 31 + ch.charCodeAt(0)) >>> 0;
+  const hue = n % 360;
+  return `linear-gradient(135deg, hsl(${hue} 45% 42%), hsl(${(hue + 30) % 360} 50% 30%))`;
+}
+
+function PanelShell(...children) {
+  return h('div', { className: 'daisy-accts' }, h('style', null, PANEL_CSS), h('div', { className: 'daisy-accts__title' }, 'Ubisoft accounts'), ...children);
+}
+
+/** The square avatar: the account's Ubisoft picture on a neutral tile (Ubisoft's default picture is transparent), or
+ *  its initial on a colour of its own while there is none / it can't be shown. */
+function AccountAvatar({ account: a, url }) {
+  const [broken, setBroken] = React.useState(null);
+  const initial = (String(a.display_name).trim().match(/[\p{L}\p{N}]/u) || ['?'])[0];
+  const picture = url && broken !== url;
+  return h(
+    'div',
+    { className: 'daisy-row__avatar', style: { background: picture ? '#2a2f38' : avatarColor(a.profile_id) }, 'aria-hidden': 'true' },
+    picture ? h('img', { key: url, src: url, alt: '', draggable: false, onError: () => setBroken(url) }) : initial,
+  );
+}
+
+function AccountRow({ account: a, busy, ui }) {
+  return h(
+    'div',
+    { className: 'daisy-row', role: 'listitem' },
+    h(AccountAvatar, { account: a, url: ui.avatar(a.profile_id) }),
     h(
       'div',
-      { style: { padding: '0 0 12px' } },
-      title && h('div', { style: { color: '#dcdedf', fontSize: 14, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em', padding: '8px 0' } }, title),
-      children,
+      { className: 'daisy-row__text' },
+      h('div', { className: 'daisy-row__name', title: a.display_name }, a.display_name),
+      a.default && h('div', { className: 'daisy-row__sub' }, 'Default'),
     ),
-  ),
-  PanelSectionRow: pickUI('PanelSectionRow', ({ children }) => h('div', null, children)),
-  Field: pickUI('Field', ({ label, description, children }) =>
     h(
       'div',
-      { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '10px 0', borderBottom: '1px solid rgba(255,255,255,0.1)' } },
-      h('div', { style: { minWidth: 0 } }, h('div', { style: { color: '#dcdedf', fontSize: 14 } }, label), description && h('div', { style: PANEL.note }, description)),
-      children,
-    ),
-  ),
-  DialogButton: pickUI('DialogButton', ({ children, style, disabled, onClick }) =>
-    h(
-      'button',
-      {
-        type: 'button',
-        disabled,
-        onClick,
-        style: {
-          background: '#3d4450', color: '#dcdedf', border: 'none', borderRadius: 2, padding: '0 14px', height: 32, fontSize: 13,
-          cursor: disabled ? 'default' : 'pointer', opacity: disabled ? 0.5 : 1, width: '100%', ...style,
+      { className: 'daisy-row__actions' },
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'daisy-icon daisy-icon--star',
+          title: a.default ? 'Default account' : 'Set as default',
+          'aria-label': a.default ? `${a.display_name} is the default account` : `Set ${a.display_name} as the default account`,
+          'aria-pressed': a.default ? 'true' : 'false',
+          disabled: a.default || busy,
+          onClick: () => ui.setDefault(a.profile_id),
         },
-      },
-      children,
+        h(StarIcon, { filled: a.default }),
+      ),
+      h(
+        'button',
+        {
+          type: 'button',
+          className: 'daisy-icon daisy-icon--remove',
+          title: 'Remove account',
+          'aria-label': `Remove ${a.display_name}`,
+          disabled: busy,
+          onClick: () => ui.remove(a),
+        },
+        h(TrashIcon),
+      ),
     ),
-  ),
-};
+  );
+}
 
 function SettingsPanel() {
   // The running instance; none once Daisy is disabled or reloading (dispose() clears window.__DAISY).
@@ -1557,48 +1646,18 @@ function SettingsPanel() {
     ui.load();
     return off;
   }, [ui]);
-  if (!ui) {
-    return h(UI.PanelSection, { title: 'Ubisoft accounts' }, h(UI.PanelSectionRow, null, h('div', { style: PANEL.note }, "Daisy isn't running. Enable the Daisy plugin to manage your Ubisoft accounts.")));
-  }
+  if (!ui) return PanelShell(h('div', { className: 'daisy-accts__empty' }, "Daisy isn't running. Enable the Daisy plugin to manage your Ubisoft accounts."));
   const acc = ui.state;
-  const rows = acc.list.map((a) =>
+  return PanelShell(
+    acc.list.length
+      ? h('div', { key: 'list', className: 'daisy-list', role: 'list' }, ...acc.list.map((a) => h(AccountRow, { key: a.profile_id, account: a, busy: acc.adding, ui })))
+      : h('div', { key: 'none', className: 'daisy-accts__empty' }, 'No Ubisoft account is signed in yet.'),
     h(
-      UI.PanelSectionRow,
-      { key: a.profile_id },
-      h(
-        UI.Field,
-        {
-          label: h('span', null, a.default && h('span', { style: PANEL.star, title: 'Default account' }, '★'), a.display_name),
-          description: a.default ? 'Default account' : undefined,
-          bottomSeparator: 'standard',
-        },
-        h(
-          'div',
-          { style: PANEL.buttons },
-          !a.default && h(UI.DialogButton, { style: PANEL.small, disabled: acc.adding, onClick: () => ui.setDefault(a.profile_id) }, 'Set Default'),
-          h(UI.DialogButton, { style: PANEL.small, disabled: acc.adding, onClick: () => ui.remove(a) }, 'Remove'),
-        ),
-      ),
+      'button',
+      { key: 'add', type: 'button', className: 'daisy-add', disabled: acc.adding, onClick: ui.add },
+      acc.adding ? 'Waiting for the Ubisoft sign-in window…' : [h('span', { key: 'p', className: 'daisy-add__plus', 'aria-hidden': 'true' }, '+'), 'Add Ubisoft account'],
     ),
-  );
-  return h(
-    UI.PanelSection,
-    { title: 'Ubisoft accounts' },
-    ...(rows.length ? rows : [h(UI.PanelSectionRow, { key: 'none' }, h('div', { style: PANEL.note }, 'No Ubisoft account is signed in yet.'))]),
-    h(
-      UI.PanelSectionRow,
-      { key: 'add' },
-      h(
-        UI.DialogButton,
-        { style: { marginTop: 10 }, disabled: acc.adding, onClick: ui.add },
-        acc.adding ? 'Waiting for the Ubisoft sign-in window…' : 'Add Ubisoft account',
-      ),
-    ),
-    h(
-      UI.PanelSectionRow,
-      { key: 'note' },
-      h('div', { style: PANEL.note }, acc.message || 'Games several of your accounts own get an account picker next to the gear on their page.'),
-    ),
+    h('div', { key: 'note', className: 'daisy-accts__note' }, acc.message || 'Games several of your accounts own get an account picker next to the gear on their page.'),
   );
 }
 
@@ -1616,7 +1675,7 @@ exports.default = async function () {
   // Daisy's entry in Millennium's settings sidebar (Plugin Settings → Daisy).
   return {
     title: 'Daisy',
-    titleView: h('div', null, 'Daisy · Ubisoft accounts'),
+    titleView: h('div', null, 'Daisy'), // the panel's own heading says "Ubisoft accounts"
     icon: h(UbisoftIcon),
     content: h(SettingsPanel),
   };

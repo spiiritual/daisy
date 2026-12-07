@@ -136,13 +136,24 @@ game pages. Millennium 3.6's loader stores what a plugin's default export resolv
 `window.MILLENNIUM_SIDEBAR_NAVIGATION_PANELS[<plugin name>]` when it has `content` and `icon`; the desktop sidebar's
 **Plugin Settings** list then marks the plugin configurable, and selecting it renders `content` under `titleView` (the
 Plugins page also marks it configurable). Daisy's default export returns `{ title, titleView, icon, content }`, the
-content being **Ubisoft accounts**: the stored accounts (`accounts --json`, gold ★ and "Default account" on the
-default) with **Set Default** (`accounts default <profile_id>`) and **Remove** (`accounts remove <profile_id>`, after
-Steam's confirm dialog), and **Add Ubisoft account**: `AddAccount` starts `daisy-daemon login` detached (its WebView2
+content being **Ubisoft accounts**: the stored accounts (`accounts --json`) as one Steam-friends-style list laid out
+for the narrow sidebar (its own markup, not Steam's wide `Field` / `DialogButton`). Each account is one ~48px row: its
+square Ubisoft avatar, its name (ellipsis; a gold "Default" line under it on the default account), then two fixed 28×28
+icon buttons: ★ **Set as default** (`accounts default <profile_id>`; filled gold on the default account) and the red
+🗑 **Remove account** (`accounts remove <profile_id>`, after Steam's confirm dialog). Below the list, **Add Ubisoft
+account**: `AddAccount` starts `daisy-daemon login` detached (its WebView2
 sign-in window, visible; PID + start time recorded) and returns at once; the panel polls `GetLoginStatus` until the
 window closes, reports the new account(s) and reloads the library. Every profile id is checked before it reaches a
 command line: ASCII letters, digits and `-` only, not starting with `-`, at most 64 characters, and it must be a stored
 account.
+
+**Avatars.** `GetAvatar` fetches `https://ubisoft-avatars.akamaized.net/<profile_id>/default_146_146.png` (public;
+a profile without a picture of its own gets Ubisoft's default one) with PowerShell (8 s timeout, PNG / JPEG only, at most
+1 MB) and keeps it as a `data:` URL in `backend/data/avatars/<profile_id>.txt`, the fetch time in `avatars/index.json`.
+A saved picture is served from disk for 7 days without any download; "no picture" (a 4xx answer, or not an image) is
+remembered for a day; offline, the last copy is served whatever its age and the CDN isn't tried again for 10 minutes.
+The frontend asks once per session, so reopening the sidebar costs nothing. Without a picture the card shows the
+account's initial on a square tile.
 
 **Per-game account.** On a Daisy game's page, only when two or more stored accounts own the game, Daisy puts an
 "`<account>` ▾" button at the start of the gear / info / favourite row. It takes the gear's own classes, so Steam's

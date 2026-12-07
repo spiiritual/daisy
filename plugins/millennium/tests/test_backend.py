@@ -116,6 +116,50 @@ class CliHelpers(unittest.TestCase):
         out = subprocess.run(f"cmd.exe /c {cmd}", capture_output=True, timeout=60).stdout
         self.assertIn(b"it's", out, "PowerShell runs it")
 
+    def test_avatar_fetch_command_with_real_powershell(self):
+        import base64, http.server, threading
+        png = b"\x89PNG\r\n\x1a\n" + b"\0" * 40
+        jpg = b"\xff\xd8\xff\xe0" + b"\0" * 40
+        pages = {"aaa-png": (200, "image/png", png), "bbb-jpg": (200, "image/jpeg", jpg), "ccc-html": (200, "text/html", b"<html>nope</html>"),
+                 "ddd-404": (404, "text/plain", b"not found"), "eee-big": (200, "image/png", png + b"\0" * 1048576)}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, ctype, body = pages.get(self.path.split("/")[1], (500, "text/plain", b"?"))
+                self.send_response(status); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+                self.end_headers(); self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.cli.AVATAR_URL = f"http://127.0.0.1:{srv.server_address[1]}/%s/default_146_146.png"
+        with tempfile.TemporaryDirectory() as d:
+            def fetch(pid):
+                out = os.path.join(d, "it's avatars", pid + ".txt")  # a quote in the path, and a folder to create
+                cmd = self.cli.avatar_fetch_command(pid, out)
+                self.assertNotIn('"', cmd)
+                text = subprocess.run(f"cmd.exe /c {cmd}", capture_output=True, text=True, timeout=60).stdout
+                return self.cli.avatar_result(text), (Path(out).read_text() if os.path.exists(out) else None), os.path.exists(out + ".part")
+
+            r, saved, part = fetch("aaa-png")
+            self.assertEqual((r, saved, part), ("ok", "data:image/png;base64," + base64.b64encode(png).decode(), False))
+            self.assertTrue(self.cli.avatar_data_url_ok(saved))
+            r, saved, _ = fetch("bbb-jpg")
+            self.assertEqual((r, saved[:23]), ("ok", "data:image/jpeg;base64,"))
+            for pid in ("ccc-html", "ddd-404", "eee-big"):
+                self.assertEqual(fetch(pid), ("missing", None, False), pid)
+            srv.shutdown(); srv.server_close()
+            self.assertEqual(fetch("aaa-png"), ("offline", "data:image/png;base64," + base64.b64encode(png).decode(), False),
+                             "offline: the earlier copy stays as it was")
+            r, _, part = fetch("fff-offline")
+            self.assertEqual((r, part), ("offline", False))
+        self.assertRaises(Exception, self.cli.avatar_fetch_command, "x'; calc", "C:\\a.txt")
+        for bad in ("data:text/html;base64,PGh0bWw+", "data:image/png;base64,AA\"onerror=x", "javascript:alert(1)", None):
+            self.assertFalse(self.cli.avatar_data_url_ok(bad), bad)
+
     def test_job_spawn_command(self):
         import base64
         cmd = self.cli.job_spawn_command(r"C:\Program Files\it's\daisy-daemon.exe",
@@ -415,6 +459,64 @@ class MainLua(LoadsMainLua):
         if not os.environ.get("DAISY_DAEMON") and not os.path.exists(os.path.expandvars(r"%LOCALAPPDATA%\daisy\daisy-daemon.exe")):
             self.assertFalse(r["ok"])
             self.assertIn("not found", r["error"])
+
+    def test_avatar_cache(self):
+        import base64
+        P, Q = "1946d051-30a5-4323-821f-72c3e3b3e528", "22222222-aaaa-4bbb-8ccc-000000000002"
+        cdn = {P: "ok", Q: "http 404"}
+        fetched = []
+
+        def exec_fn(cmd):
+            if "-EncodedCommand" not in cmd:
+                return ""
+            script = base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le")
+            pid = next(p for p in (P, Q) if f"/{p}/" in script)
+            fetched.append(pid)
+            out = script.split("$o = '")[1].split("';")[0].replace("''", "'")
+            if cdn[pid] == "ok":
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                Path(out).write_text(f"data:image/png;base64,{base64.b64encode(f'png {len(fetched)}'.encode()).decode()}")
+            return cdn[pid] + "\r\n"
+
+        lua, g, _, bdir = self.load(exec_fn, {"daemon_path": r"C:\nope\daisy-daemon.exe"})
+        clock = [1_800_000_000]
+        lua.globals().os.time = lambda *a: clock[0]
+        get = lambda p: json.loads(g.GetAvatar(lua.table_from({"profile_id": p})))
+        url1 = get(P)["url"]
+        self.assertTrue(url1.startswith("data:image/png;base64,"))
+        self.assertTrue((bdir / "data" / "avatars" / f"{P}.txt").exists(), "kept on disk")
+        clock[0] += 6 * 24 * 3600
+        self.assertEqual((get(P)["url"], fetched), (url1, [P]), "within a week: from disk, no download")
+        clock[0] += 2 * 24 * 3600
+        url2 = get(P)["url"]
+        self.assertEqual((url2 != url1, fetched), (True, [P, P]), "a week later: fetched again")
+
+        self.assertEqual(get(Q), {"ok": True, "missing": True})
+        self.assertEqual((get(Q), fetched.count(Q)), ({"ok": True, "missing": True}, 1), "no picture: remembered for a day")
+        clock[0] += 25 * 3600
+        get(Q)
+        self.assertEqual(fetched.count(Q), 2)
+
+        # Offline: the old copy (even past its week), and the CDN isn't asked again for 10 minutes.
+        cdn[P] = "offline"
+        clock[0] += 8 * 24 * 3600
+        self.assertEqual(get(P), {"ok": True, "url": url2, "stale": True})
+        self.assertEqual((get(P)["url"], fetched.count(P)), (url2, 3))
+        clock[0] += 11 * 60
+        get(P)
+        self.assertEqual(fetched.count(P), 4)
+
+        # A tampered file isn't served; a bad id never reaches a command.
+        cdn[P] = "ok"
+        clock[0] += 8 * 24 * 3600
+        get(P)
+        (bdir / "data" / "avatars" / f"{P}.txt").write_text('data:image/png;base64,AA" onerror="x')
+        clock[0] += 60
+        n = len(fetched)
+        self.assertTrue(get(P)["url"].startswith("data:image/png;base64,"), "fetched again instead")
+        self.assertEqual(len(fetched), n + 1)
+        self.assertFalse(json.loads(g.GetAvatar(lua.table_from({"profile_id": "x; calc"})))["ok"])
+        self.assertEqual(len(fetched), n + 1)
 
     def test_install_defaults_and_bad_folders(self):
         lua, g, _, bdir = self.load(lambda cmd: "", {"daemon_path": r"C:\nope\daisy-daemon.exe"})
