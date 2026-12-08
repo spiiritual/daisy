@@ -1,7 +1,5 @@
-//! Terminal plumbing for the direct-use subcommands. Release builds are windowless (`windows_subsystem =
-//! "windows"`, so a Steam launch never flashes a console), which leaves `login`, `accounts` and `games` with nowhere
-//! to print: [`ensure_console`] attaches one. [`StdioPrompter`] reads answers from stdin, hiding typed secrets when
-//! stdin is a console.
+//! Terminal plumbing for the direct-use subcommands: release builds are windowless (a Steam launch never flashes a
+//! console), so [`ensure_console`] attaches one; [`StdioPrompter`] reads stdin, hiding typed secrets on a console.
 
 use std::io::{self, BufRead, Write};
 

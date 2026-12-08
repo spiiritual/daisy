@@ -1,10 +1,6 @@
-//! Signing in through Ubisoft's own web login page, the way Ubisoft Connect does it.
-//!
-//! Captured from the real launcher (`docs/protocol.md`): `upc.exe` never sees the password, 2FA code or CAPTCHA.
-//! `UplayWebCore` shows Ubisoft's web login form, and `upc.exe` only exchanges the UbiServices ticket it hands over
-//! (`Authorization: ubi_v1 t=<ticket>`). `daisy-daemon login` does the same with a one-time WebView2 window
-//! (`webview_login.rs`): it watches the page's own `POST /v3/profiles/sessions` answers and keeps the `ticket` and
-//! `rememberMeTicket` from the one that signs in. This module is everything about that which doesn't need a window.
+//! Signing in through Ubisoft's own web login page, like Ubisoft Connect (which never sees the password and only
+//! exchanges the ticket the page hands over): everything about that which doesn't need the window
+//! (`webview_login.rs`).
 
 use std::fmt;
 
@@ -12,8 +8,7 @@ use serde::Deserialize;
 
 use crate::proto::redact;
 
-/// Ubisoft's account login page (verified live: email/password, 2FA and "Keep me signed in" all work in the window,
-/// and the page's session answer carries a `rememberMeTicket`). Override with `DAISY_LOGIN_URL`.
+/// Ubisoft's account login page (2FA and "Keep me signed in" work in the window). Override with `DAISY_LOGIN_URL`.
 pub const DEFAULT_LOGIN_URL: &str = "https://www.ubisoft.com/en-us/account/login";
 
 /// Run in the page once it reaches `/ready`, as a fallback when no session answer was seen: the web app keeps its

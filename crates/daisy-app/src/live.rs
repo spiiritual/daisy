@@ -1,7 +1,5 @@
-//! Live friends and presence: `daisy-ipc`'s wire types → what the panels show ([`crate::data`]).
-//!
-//! The daemon sends the list already sorted (`daisy_ipc::sort_friends`: online, in game, away, offline; favourites
-//! first, then by name); [`crate::state::UiState::friend_groups`] keeps that order within each group.
+//! Live friends and presence: `daisy-ipc`'s wire types → [`crate::data`]. The daemon sends the list already sorted
+//! (`daisy_ipc::sort_friends`), and [`crate::state::UiState::friend_groups`] keeps that order within each group.
 
 use daisy_ipc::{FriendInfo, FriendRequestInfo, GameInviteInfo, PresenceStatus};
 

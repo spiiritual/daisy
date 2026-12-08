@@ -1,11 +1,6 @@
-//! `verify`: check an installed game against its `uplay_install.manifest`, as the launcher's "Verify files" does.
-//!
-//! Every file the manifest lists is opened, its size compared, and each of its slices re-hashed (SHA1 of the
-//! uncompressed bytes) against `File.slices[i]`. Nothing is written. Files the manifest doesn't list (saves, configs,
-//! logs) are not looked at. Chunks that `uplay_install.state` says were never downloaded (an optional language, say)
-//! are skipped.
-//!
-//! Files are hashed on several threads; the report lists problems in manifest order.
+//! `verify`: re-hash an installed game's files against its `uplay_install.manifest` (read-only, on several threads),
+//! as the launcher's "Verify files" does. Files the manifest doesn't list are ignored; chunks the state marks not
+//! downloaded are skipped. Problems are reported in manifest order.
 
 use std::fs;
 use std::io::{self, Read};
@@ -102,8 +97,9 @@ impl std::fmt::Display for VerifyError {
         match self {
             VerifyError::NoManifest(p) => write!(f, "no {INSTALL_MANIFEST} in {}", p.display()),
             VerifyError::NotADirectory(p) => write!(f, "{} is not a directory", p.display()),
-            VerifyError::Manifest { path, error } => write!(f, "{}: {error}", path.display()),
-            VerifyError::State { path, error } => write!(f, "{}: {error}", path.display()),
+            VerifyError::Manifest { path, error } | VerifyError::State { path, error } => {
+                write!(f, "{}: {error}", path.display())
+            }
         }
     }
 }
@@ -138,13 +134,10 @@ pub fn verify_install(install_dir: &Path, opts: &VerifyOptions<'_>) -> Result<Ve
         return Err(VerifyError::NoManifest(install_dir.to_path_buf()));
     }
     let manifest =
-        ManifestFile::read(&manifest_path).map_err(|error| VerifyError::Manifest { path: manifest_path.clone(), error })?;
+        ManifestFile::read(&manifest_path).map_err(|error| VerifyError::Manifest { path: manifest_path, error })?;
     let state_path = install_dir.join(INSTALL_STATE);
-    let state = if state_path.is_file() {
-        Some(read_install_state(&state_path).map_err(|error| VerifyError::State { path: state_path, error })?)
-    } else {
-        None
-    };
+    let state = state_path.is_file().then(|| read_install_state(&state_path)).transpose();
+    let state = state.map_err(|error| VerifyError::State { path: state_path, error })?;
     Ok(verify_against(install_dir, &manifest, state.as_ref(), opts))
 }
 
@@ -183,12 +176,12 @@ pub fn verify_against(
             jobs.push(Job { order: jobs.len(), chunk_id: chunk.id, file });
         }
     }
-    let files_total = jobs.iter().filter(|j| !j.file.is_dir).count() as u64;
+    let files = || jobs.iter().filter(|j| !j.file.is_dir).map(|j| j.file);
+    let files_total = files().count() as u64;
     let dirs_total = jobs.len() as u64 - files_total;
     // Sizes come from the manifest: saturate rather than overflow on hostile values.
-    let bytes_expected = jobs.iter().filter(|j| !j.file.is_dir).map(|j| j.file.size).fold(0u64, u64::saturating_add);
-    let slices_total =
-        jobs.iter().filter(|j| !j.file.is_dir).map(|j| j.file.slices.len() as u64).fold(0u64, u64::saturating_add);
+    let bytes_expected = files().map(|f| f.size).fold(0u64, u64::saturating_add);
+    let slices_total = files().map(|f| f.slices.len() as u64).fold(0u64, u64::saturating_add);
     // Biggest files first, so one huge archive doesn't start last and leave the other threads idle.
     jobs.sort_by(|a, b| b.file.size.cmp(&a.file.size).then(a.order.cmp(&b.order)));
 

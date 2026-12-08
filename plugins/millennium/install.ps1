@@ -30,7 +30,7 @@ param(
     [switch]$Enable,
     # Remove the plugin (and its entry in enabledPlugins).
     [switch]$Uninstall,
-    # Skip `node build.mjs` (use the committed .millennium\Dist\index.js).
+    # Skip `node build.mjs` (use an already built .millennium\Dist\index.js; it isn't committed).
     [switch]$NoBuild
 )
 
@@ -80,11 +80,14 @@ if ($Uninstall) {
     return
 }
 
+$Bundle = Join-Path $Here '.millennium\Dist\index.js'
 if (-not $NoBuild) {
     $node = Get-Command node -ErrorAction SilentlyContinue
     if ($node) { & $node.Source (Join-Path $Here 'build.mjs'); if ($LASTEXITCODE) { throw 'build failed' } }
-    else { Write-Warning 'node not found; installing the committed .millennium\Dist\index.js' }
+    elseif (Test-Path $Bundle) { Write-Warning "node not found; installing the existing $Bundle" }
+    else { throw 'node is needed to build .millennium\Dist\index.js (it is generated, not committed)' }
 }
+if (-not (Test-Path $Bundle)) { throw "No $Bundle; run without -NoBuild (needs node)." }
 
 if (-not $DaemonPath) {
     $DaemonPath = @(
@@ -120,7 +123,7 @@ if ($PSCmdlet.ShouldProcess($Target, 'install')) {
     Copy-Item (Join-Path $Here 'plugin.json') $Target -Force
     Get-ChildItem (Join-Path $Here 'backend') -File | Where-Object { $_.Name -ne 'daisy.json' } |
         Copy-Item -Destination (Join-Path $Target 'backend') -Force
-    Copy-Item (Join-Path $Here '.millennium\Dist\index.js') (Join-Path $Target '.millennium\Dist') -Force
+    Copy-Item $Bundle (Join-Path $Target '.millennium\Dist') -Force
     if ($DaemonPath) {
         New-Item -ItemType Directory -Force (Join-Path $Target 'bin') | Out-Null
         Copy-Executable $DaemonPath (Join-Path $Target 'bin\daisy-daemon.exe')

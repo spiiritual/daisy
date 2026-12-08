@@ -5,10 +5,9 @@ use daisy_ipc::{ActionKind, DaemonEvent, FriendInfo, FriendPicker, FriendRequest
 use crate::control::ControlMsg;
 use crate::state::Panel;
 
-/// The panel the game's "Open Overlay" request (`OverlayShowReq.section`, `uplaydll.OverlaySection`) asks for:
-/// `2` Achievements, `4` Chat, `5` Friends, `6` Party and `10` PendingGameInvites (both shown in Friends), `7` Rewards,
-/// `11` Challenges, `12` GameOptions (Settings). `0` Show, `1` Home, `3` Actions, `8` Shop, `9` ProductActivation:
-/// none (the overlay just opens).
+/// The panel the game's "Open Overlay" request asks for (`OverlayShowReq.section`, `uplaydll.OverlaySection`):
+/// `2` Achievements, `4` Chat, `5` Friends, `6` Party and `10` PendingGameInvites (both Friends), `7` Rewards,
+/// `11` Challenges, `12` GameOptions (Settings). `0` Show, `1` Home, `3` Actions, `8` Shop, `9` ProductActivation: none.
 pub fn panel_for_section(section: u32) -> Option<Panel> {
     Some(match section {
         2 => Panel::Achievements,
@@ -102,11 +101,7 @@ impl OverlayModel {
                 // The daemon cancels its pickers when its last UI goes; its invites come back with the next snapshot.
                 self.pickers.clear();
                 self.set_invites(Vec::new());
-                if was && self.quit_with_daemon {
-                    Intent::Quit
-                } else {
-                    Intent::ConnectionLost
-                }
+                if was && self.quit_with_daemon { Intent::Quit } else { Intent::ConnectionLost }
             }
             ControlMsg::Event(ev) => self.apply_event(ev),
         }
@@ -157,8 +152,7 @@ impl OverlayModel {
                 Intent::PickerClosed(picker_id)
             }
             DaemonEvent::GameInviteReceived { invite } => {
-                let mut invites = self.invites.clone();
-                invites.retain(|i| i.invite_id != invite.invite_id);
+                let mut invites: Vec<_> = self.invites.iter().filter(|i| i.invite_id != invite.invite_id).cloned().collect();
                 invites.push(invite.clone());
                 self.set_invites(invites);
                 Intent::InviteReceived(invite)
@@ -189,13 +183,9 @@ impl OverlayModel {
         self.friends_rev += 1;
     }
 
-    /// `Shift+F2`: toggle.
+    /// The overlay hotkey: toggle.
     pub fn hotkey(&self) -> Intent {
-        if self.open {
-            Intent::Close
-        } else {
-            Intent::Open { source: TriggerSource::Hotkey, game_pid: None }
-        }
+        if self.open { Intent::Close } else { Intent::Open { source: TriggerSource::Hotkey, game_pid: None } }
     }
 
     /// Record that the UI actually opened (with `source`) or closed the overlay.
@@ -212,36 +202,6 @@ impl OverlayModel {
         pids.extend(self.active_game_pids.iter().copied().filter(|p| Some(*p) != preferred));
         pids
     }
-
-    /// `display_name (username)`, or `Not signed in`.
-    pub fn user_label(&self) -> String {
-        match &self.session {
-            None => "Not signed in".into(),
-            Some(s) => match (s.display_name.is_empty(), s.username.is_empty()) {
-                (true, true) => "Not signed in".into(),
-                (false, true) => s.display_name.clone(),
-                (true, false) => s.username.clone(),
-                (false, false) if s.display_name == s.username => s.display_name.clone(),
-                (false, false) => format!("{} ({})", s.display_name, s.username),
-            },
-        }
-    }
-
-    pub fn pids_label(&self) -> String {
-        if self.active_game_pids.is_empty() {
-            "No game connected".into()
-        } else {
-            self.active_game_pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
-        }
-    }
-
-    pub fn product_label(&self) -> String {
-        self.product_id.map_or_else(|| "—".into(), |p| p.to_string())
-    }
-
-    pub fn trigger_label(&self) -> String {
-        self.last_trigger.map_or_else(|| "—".into(), |t| t.to_string())
-    }
 }
 
 #[cfg(test)]
@@ -252,26 +212,36 @@ mod tests {
         SessionSummary { profile_id: "p".into(), display_name: display.into(), username: user.into() }
     }
 
-    #[test]
-    fn connection_and_snapshot_fill_the_model() {
-        let mut m = OverlayModel::default();
-        assert_eq!(m.apply_control(ControlMsg::Connected), Intent::None);
-        assert!(m.connected);
-        let snap = DaemonEvent::Snapshot {
-            session: Some(session("Daisy", "daisy_ubi")),
+    fn picker(id: u32) -> FriendPicker {
+        FriendPicker { picker_id: id, max_picks: 1, ..Default::default() }
+    }
+
+    fn invite(id: u32) -> GameInviteInfo {
+        GameInviteInfo { invite_id: id, from_profile_id: "f".into(), from_name: "Vireo".into(), product_id: 3352, product_name: None }
+    }
+
+    fn snapshot(session: Option<SessionSummary>, pickers: Vec<FriendPicker>, invites: Vec<GameInviteInfo>) -> ControlMsg {
+        ControlMsg::Event(DaemonEvent::Snapshot {
+            session,
             active_game_pids: vec![7084],
             product_id: 1843,
             overlay_open: false,
             friends: vec![],
             requests: vec![],
             presence: PresenceStatus::Away,
-            pickers: vec![],
-            invites: vec![],
-        };
-        assert_eq!(m.apply_control(ControlMsg::Event(snap)), Intent::None);
-        assert_eq!(m.user_label(), "Daisy (daisy_ubi)");
-        assert_eq!(m.pids_label(), "7084");
-        assert_eq!(m.product_label(), "1843");
+            pickers,
+            invites,
+        })
+    }
+
+    #[test]
+    fn connection_and_snapshot_fill_the_model() {
+        let mut m = OverlayModel::default();
+        assert_eq!(m.apply_control(ControlMsg::Connected), Intent::None);
+        assert!(m.connected);
+        assert_eq!(m.apply_control(snapshot(Some(session("Daisy", "daisy_ubi")), vec![], vec![])), Intent::None);
+        assert_eq!(m.session, Some(session("Daisy", "daisy_ubi")));
+        assert_eq!((m.active_game_pids.as_slice(), m.product_id), ([7084].as_slice(), Some(1843)));
         assert_eq!((m.presence, m.friends_rev), (Some(PresenceStatus::Away), 1));
 
         let friend = FriendInfo { profile_id: "f".into(), display_name: "Vireo".into(), ..Default::default() };
@@ -281,7 +251,9 @@ mod tests {
         assert_eq!((m.friends.as_slice(), m.requests.as_slice(), m.friends_rev), ([friend].as_slice(), [req].as_slice(), 2));
 
         m.apply_control(ControlMsg::Event(DaemonEvent::GamePidsUpdated { active_game_pids: vec![] }));
-        assert_eq!(m.pids_label(), "No game connected");
+        assert!(m.active_game_pids.is_empty());
+        m.apply_control(ControlMsg::Event(DaemonEvent::SessionUpdated { session: session("New", "") }));
+        assert_eq!(m.session, Some(session("New", "")));
         assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::ConnectionLost);
         assert!(!m.connected);
     }
@@ -293,14 +265,6 @@ mod tests {
         assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::ConnectionLost);
         m.apply_control(ControlMsg::Connected);
         assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::Quit);
-    }
-
-    fn picker(id: u32) -> FriendPicker {
-        FriendPicker { picker_id: id, max_picks: 1, ..Default::default() }
-    }
-
-    fn invite(id: u32) -> GameInviteInfo {
-        GameInviteInfo { invite_id: id, from_profile_id: "f".into(), from_name: "Vireo".into(), product_id: 3352, product_name: None }
     }
 
     #[test]
@@ -324,18 +288,8 @@ mod tests {
         );
 
         // A snapshot with a picker waiting (we connected late) shows it; the invites come along.
-        let snap = DaemonEvent::Snapshot {
-            session: None,
-            active_game_pids: vec![],
-            product_id: 3352,
-            overlay_open: false,
-            friends: vec![],
-            requests: vec![],
-            presence: PresenceStatus::Online,
-            pickers: vec![picker(2), picker(3)],
-            invites: vec![invite(5)],
-        };
-        assert_eq!(m.apply_control(ev(snap)), Intent::ShowPicker(picker(3)));
+        let snap = snapshot(None, vec![picker(2), picker(3)], vec![invite(5)]);
+        assert_eq!(m.apply_control(snap), Intent::ShowPicker(picker(3)));
         assert_eq!(m.invites, [invite(5)]);
         // Disconnected: the daemon cancels pickers; invites come back with the next snapshot.
         m.apply_control(ControlMsg::Disconnected);
@@ -363,7 +317,7 @@ mod tests {
         let intent = m.apply_control(ControlMsg::Event(req.clone()));
         assert_eq!(intent, Intent::Open { source: TriggerSource::InGame { section: 3 }, game_pid: Some(42) });
         m.set_open(true, Some(TriggerSource::InGame { section: 3 }));
-        assert_eq!(m.trigger_label(), "In-game button (section 3)");
+        assert_eq!(m.last_trigger.unwrap().to_string(), "In-game button (section 3)");
 
         m.set_open(true, Some(TriggerSource::Hotkey));
         assert_eq!(m.apply_control(ControlMsg::Event(req)), Intent::None, "already open (section 3 has no panel)");
@@ -375,24 +329,10 @@ mod tests {
         let mut m = OverlayModel::default();
         assert_eq!(m.hotkey(), Intent::Open { source: TriggerSource::Hotkey, game_pid: None });
         m.set_open(true, Some(TriggerSource::Hotkey));
-        assert_eq!(m.trigger_label(), "Shift+F2");
+        assert_eq!(m.last_trigger.unwrap().to_string(), "Shift+F2");
         assert_eq!(m.hotkey(), Intent::Close);
         m.set_open(false, None);
         assert_eq!(m.last_trigger, Some(TriggerSource::Hotkey), "closing keeps the last trigger");
-    }
-
-    #[test]
-    fn labels_handle_missing_data() {
-        let mut m = OverlayModel::default();
-        assert_eq!(m.user_label(), "Not signed in");
-        assert_eq!(m.product_label(), "—");
-        assert_eq!(m.trigger_label(), "—");
-        m.session = Some(session("", "only_user"));
-        assert_eq!(m.user_label(), "only_user");
-        m.session = Some(session("Same", "Same"));
-        assert_eq!(m.user_label(), "Same");
-        m.apply_control(ControlMsg::Event(DaemonEvent::SessionUpdated { session: session("New", "") }));
-        assert_eq!(m.user_label(), "New");
     }
 
     #[test]

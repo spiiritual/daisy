@@ -1,18 +1,7 @@
-//! `download_service` over demux: signed CDN URLs for manifests and slices.
-//!
-//! Captured from upc.exe build 13423 (`captures/dl.jsonl` L63–L70), all on one demux connection:
-//!
-//! 1. `ownership_service` `GetOwnershipToken` `28 {1: product}` → `27 {1: 1, 2: <ownership token>, 3: <expiry>}`;
-//! 2. open `"download_service"`;
-//! 3. `Upstream {1: Req {1: 1, 2: InitializeReq {5: <ownership token>, 6: <network id, a UUID>}}}` →
-//!    `Downstream {1: Rsp {1: 1, 2: InitializeRsp {1: 1}}}`;
-//! 4. `Req {1: 2, 3: UrlReq {1: [{1: product, 2: ["manifests/<ID>.manifest"]}]}}` →
-//!    `Rsp {1: 2, 3: UrlRsp {1: [{2: [{1: ["http://uplaypc-s-ubisoft.cdn.ubi.com/uplaypc/downloads/<product>/manifests/<ID>.manifest?<signed query>"]}]}], 2: 3600}}`.
-//!
-//! `UrlRsp.url_responses` has one entry per `UrlReq.Request` (product), `download_urls` one per relative path (in
-//! order), and `urls` one per mirror. `result` is proto3 and left out when it is `Success` (0). URLs stay valid for
-//! `ttl_seconds`; the ownership token for about 15 minutes, so the connection is re-initialized with a fresh token
-//! before it runs out.
+//! `download_service` over demux: signed CDN URLs for manifests and slices. On one demux connection: an ownership
+//! token (`GetOwnershipToken`), `InitializeReq {5: token, 6: network id}`, then `UrlReq`s of at most [`URL_BATCH`]
+//! paths. The token lasts ~15 minutes, so the connection is re-initialized with a fresh one before it runs out. See
+//! `docs/protocol.md` (captured from upc.exe build 13423).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -24,8 +13,7 @@ use prost::Message;
 use crate::auth::AccountSession;
 use crate::dmx::{step, DmxClient, DmxError, DmxSession, OwnershipToken, DOWNLOAD_SERVICE};
 
-/// Relative paths per `UrlReq`. 20 worked live every time; one request for ~70 got no answer within 15 s (December
-/// 2026), so batches stay small.
+/// Relative paths per `UrlReq` (20 always answered live; ~70 got no answer).
 pub const URL_BATCH: usize = 20;
 /// Re-initialize when the ownership token has less than this left.
 pub const TOKEN_MARGIN: Duration = Duration::from_secs(120);
@@ -66,8 +54,7 @@ pub struct DsRsp {
     pub url_rsp: Option<UrlRsp>,
 }
 
-/// Only fields 5 and 6 are sent by the real launcher (`product_id`/`branch_id`/`expiration`/`signature` are the
-/// older SignOwnership-based variant).
+/// The real launcher sends only fields 5 and 6 (1–4 are the older SignOwnership variant).
 #[derive(Clone, PartialEq, Message)]
 #[prost(skip_debug)]
 pub struct DsInitializeReq {
@@ -195,8 +182,8 @@ pub trait UrlSource: Send {
     fn invalidate(&mut self, _paths: &[String]) {}
 }
 
-/// Turn a `UrlRsp` for one `UrlRequest` of `n` paths into mirrors per path. Accepts both layouts seen in schema
-/// readings: one `UrlResponse` with `n` `DownloadUrls` (captured for n = 1), or `n` `UrlResponse`s with one each.
+/// Turn a `UrlRsp` for one `UrlRequest` of `n` paths into mirrors per path: one `UrlResponse` with `n`
+/// `DownloadUrls` (as captured), or `n` `UrlResponse`s with one each.
 pub fn split_url_rsp(rsp: &UrlRsp, product_id: u32, n: usize) -> Result<Vec<Vec<String>>, DownloadServiceError> {
     if rsp.url_responses.iter().any(|r| r.result == Some(1)) {
         return Err(DownloadServiceError::NotOwned { product_id });
@@ -263,6 +250,12 @@ struct Live {
     next_req: u32,
     /// When the ownership token runs out (unix seconds).
     token_expiry: Option<u64>,
+}
+
+impl Live {
+    fn conn(&mut self) -> DownloadServiceConn<'_> {
+        DownloadServiceConn { session: &mut self.session, conn: self.conn, next_req: &mut self.next_req }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -354,11 +347,9 @@ impl DownloadServiceClient {
         };
         let token = session.ownership_token(self.product_id).await?;
         let conn = session.open(DOWNLOAD_SERVICE).await?;
-        let mut next_req = 1;
-        DownloadServiceConn { session: &mut session, conn, next_req: &mut next_req }
-            .initialize(&token, self.network_id.value(&self.account))
-            .await?;
-        self.live = Some(Live { session, conn, next_req, token_expiry: token.expiration });
+        let mut live = Live { session, conn, next_req: 1, token_expiry: token.expiration };
+        live.conn().initialize(&token, self.network_id.value(&self.account)).await?;
+        self.live = Some(live);
         Ok(())
     }
 
@@ -371,19 +362,14 @@ impl DownloadServiceClient {
         }
         tracing::info!("download_service: ownership token expiring; re-initializing");
         let token = live.session.ownership_token(self.product_id).await?;
-        DownloadServiceConn { session: &mut live.session, conn: live.conn, next_req: &mut live.next_req }
-            .initialize(&token, self.network_id.value(&self.account))
-            .await?;
+        live.conn().initialize(&token, self.network_id.value(&self.account)).await?;
         live.token_expiry = token.expiration;
         Ok(())
     }
 
     async fn fetch(&mut self, paths: &[String]) -> Result<(Vec<Vec<String>>, Option<u32>), DownloadServiceError> {
         self.refresh_if_needed().await?;
-        let live = self.live.as_mut().expect("connected");
-        DownloadServiceConn { session: &mut live.session, conn: live.conn, next_req: &mut live.next_req }
-            .url_req(self.download_id, paths)
-            .await
+        self.live.as_mut().expect("connected").conn().url_req(self.download_id, paths).await
     }
 
     /// Close the demux connection.
@@ -401,13 +387,9 @@ impl DownloadServiceClient {
 impl UrlSource for DownloadServiceClient {
     async fn urls(&mut self, paths: &[String]) -> Result<Vec<Vec<String>>, DownloadServiceError> {
         let now = Instant::now();
-        let missing: Vec<String> = paths
-            .iter()
-            .filter(|p| !self.cache.get(*p).is_some_and(|(_, until)| *until > now))
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let missing: std::collections::BTreeSet<String> =
+            paths.iter().filter(|p| !self.cache.get(*p).is_some_and(|(_, until)| *until > now)).cloned().collect();
+        let missing: Vec<String> = missing.into_iter().collect();
         for batch in missing.chunks(URL_BATCH) {
             let (urls, ttl) = match self.fetch(batch).await {
                 Ok(r) => r,

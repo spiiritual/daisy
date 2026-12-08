@@ -40,12 +40,16 @@ fn payload() -> Vec<u8> {
     (0..5000u32).flat_map(|i| (i % 251).to_le_bytes()).collect()
 }
 
+fn zstd(data: &[u8]) -> Vec<u8> {
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
+}
+
 #[test]
 fn zstd_deflate_zlib_and_stored_slices_check_out() {
     let data = payload();
-    let zstd = ruzstd::encoding::compress_to_vec(data.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
-    assert_eq!(&zstd[..4], b"\x28\xb5\x2f\xfd", "a Zstd frame, like the CDN's");
-    assert_eq!(cdn::check_slice(&spec(&data, &zstd, Some(CompressionMethod::Zstd)), &zstd).unwrap(), data);
+    let z = zstd(&data);
+    assert_eq!(&z[..4], b"\x28\xb5\x2f\xfd", "a Zstd frame, like the CDN's");
+    assert_eq!(cdn::check_slice(&spec(&data, &z, Some(CompressionMethod::Zstd)), &z).unwrap(), data);
 
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(&data).unwrap();
@@ -63,7 +67,7 @@ fn zstd_deflate_zlib_and_stored_slices_check_out() {
 #[test]
 fn every_check_rejects_a_bad_slice() {
     let data = payload();
-    let blob = ruzstd::encoding::compress_to_vec(data.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+    let blob = zstd(&data);
     let good = spec(&data, &blob, Some(CompressionMethod::Zstd));
 
     // Blob size, blob SHA1.

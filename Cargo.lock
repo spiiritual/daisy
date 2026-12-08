@@ -903,7 +903,6 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
- "upcswap",
  "webpki-roots",
  "webview2-com",
  "windows 0.62.2",
@@ -3477,13 +3476,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "pipe-fixture"
-version = "0.1.0"
-dependencies = [
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "piper"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5227,14 +5219,6 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "upcswap"
-version = "0.1.0"
-dependencies = [
- "tempfile",
- "windows-sys 0.59.0",
-]
 
 [[package]]
 name = "url"

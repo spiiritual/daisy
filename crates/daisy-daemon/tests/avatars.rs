@@ -117,21 +117,14 @@ async fn decodes_jpeg() {
 }
 
 #[tokio::test]
-async fn handles_404_gracefully_and_remembers_it() {
-    let (url, seen) = mock(serve(404, b"not found".to_vec())).await;
-    let cdn = CdnAvatarProvider::new(url);
-    assert!(cdn.get_avatar(PROFILE, 2).await.is_none());
-    assert!(cdn.get_avatar(PROFILE, 2).await.is_none());
-    assert_eq!(seen.lock().unwrap().len(), 1, "a missing avatar is not fetched again");
-}
-
-#[tokio::test]
-async fn undecodable_image_is_none() {
-    let (url, seen) = mock(serve(200, b"definitely not a png".to_vec())).await;
-    let cdn = CdnAvatarProvider::new(url);
-    assert!(cdn.get_avatar(PROFILE, 2).await.is_none());
-    assert!(cdn.get_avatar(PROFILE, 2).await.is_none());
-    assert_eq!(seen.lock().unwrap().len(), 1);
+async fn missing_or_undecodable_avatars_are_none_and_remembered() {
+    for (status, body) in [(404, &b"not found"[..]), (200, b"definitely not a png")] {
+        let (url, seen) = mock(serve(status, body.to_vec())).await;
+        let cdn = CdnAvatarProvider::new(url);
+        assert!(cdn.get_avatar(PROFILE, 2).await.is_none());
+        assert!(cdn.get_avatar(PROFILE, 2).await.is_none());
+        assert_eq!(seen.lock().unwrap().len(), 1, "HTTP {status}: not fetched again");
+    }
 }
 
 #[tokio::test]

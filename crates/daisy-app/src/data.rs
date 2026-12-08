@@ -1,9 +1,5 @@
-//! What the overlay shows: the social / progression data behind every panel.
-//!
-//! Live via `daisy-ipc` (see [`crate::model`]): the session (`profile_id`, `display_name`, `product_id`, game pids),
-//! and friends, friend requests and our presence ([`crate::live`]). Chat, challenges, rewards and achievements are not
-//! wired on `dmx` yet, so only the preview shows them ([`OverlayData::placeholder`]); each service plugs in by filling
-//! its struct here.
+//! What the panels show. Friends, requests and presence are live ([`crate::live`]); chat, challenges, rewards and
+//! achievements are not served by `dmx` yet, so only the preview shows them ([`OverlayData::placeholder`]).
 
 /// A friend's (or our own) presence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -167,11 +163,7 @@ impl Challenge {
     }
     /// 0.0..=1.0
     pub fn fraction(&self) -> f32 {
-        if self.target == 0 {
-            1.0
-        } else {
-            (self.current as f32 / self.target as f32).clamp(0.0, 1.0)
-        }
+        if self.target == 0 { 1.0 } else { (self.current as f32 / self.target as f32).clamp(0.0, 1.0) }
     }
 }
 
@@ -244,11 +236,7 @@ pub struct Achievements {
 
 impl Achievements {
     pub fn percent(&self) -> u32 {
-        if self.total == 0 {
-            0
-        } else {
-            ((self.unlocked as f32 / self.total as f32) * 100.0).round() as u32
-        }
+        if self.total == 0 { 0 } else { ((self.unlocked as f32 / self.total as f32) * 100.0).round() as u32 }
     }
 }
 
@@ -318,7 +306,11 @@ impl OverlayData {
         fn ach(title: &str, desc: &str, when: &str) -> Achievement {
             Achievement { title: title.into(), desc: desc.into(), when: when.into() }
         }
-        let k = || Sender::Friend("k".into());
+        fn thread(id: &str, name: &str, kind: ThreadKind, unread: u32, entries: Vec<ChatEntry>) -> ChatThread {
+            ChatThread { id: id.into(), name: name.into(), kind, unread, entries }
+        }
+        let direct = |id: &str| ThreadKind::Direct(id.into());
+        let by = |id: &str| Sender::Friend(id.into());
         use AvatarTint::*;
         use Presence::*;
         OverlayData {
@@ -347,46 +339,22 @@ impl OverlayData {
             ],
             sent_requests: vec![],
             threads: vec![
-                ChatThread {
-                    id: "k".into(),
-                    name: "Kestrel_9".into(),
-                    kind: ThreadKind::Direct("k".into()),
-                    unread: 0,
-                    entries: vec![
-                        msg(k(), "9:41", "gg, clean clutch last round"),
-                        msg(k(), "9:41", "ranked after this one?"),
-                        msg(Sender::Me, "9:42", "yeah, two more rounds"),
-                        ChatEntry::Invite { from: "k".into(), detail: "Rainbow Six Siege · ranked · 2 of 5".into() },
-                        msg(k(), "9:44", "hop in when you’re done"),
-                    ],
-                },
-                ChatThread {
-                    id: "sq".into(),
-                    name: "Squad · Ranked".into(),
-                    kind: ThreadKind::Group(vec!["m".into(), "v".into()]),
-                    unread: 2,
-                    entries: vec![
-                        msg(Sender::Friend("m".into()), "9:38", "who’s on anchor this half"),
-                        msg(Sender::Friend("m".into()), "9:40", "ready when you are"),
-                    ],
-                },
-                ChatThread {
-                    id: "l".into(),
-                    name: "lowtide".into(),
-                    kind: ThreadKind::Direct("l".into()),
-                    unread: 1,
-                    entries: vec![msg(Sender::Friend("l".into()), "9:12", "uno later? need a 4th")],
-                },
-                ChatThread {
-                    id: "v".into(),
-                    name: "Vireo".into(),
-                    kind: ThreadKind::Direct("v".into()),
-                    unread: 0,
-                    entries: vec![
-                        msg(Sender::Friend("v".into()), "Yesterday", "that last round was close"),
-                        msg(Sender::Me, "Yesterday", "see you tomorrow"),
-                    ],
-                },
+                thread("k", "Kestrel_9", direct("k"), 0, vec![
+                    msg(by("k"), "9:41", "gg, clean clutch last round"),
+                    msg(by("k"), "9:41", "ranked after this one?"),
+                    msg(Sender::Me, "9:42", "yeah, two more rounds"),
+                    ChatEntry::Invite { from: "k".into(), detail: "Rainbow Six Siege · ranked · 2 of 5".into() },
+                    msg(by("k"), "9:44", "hop in when you’re done"),
+                ]),
+                thread("sq", "Squad · Ranked", ThreadKind::Group(vec!["m".into(), "v".into()]), 2, vec![
+                    msg(by("m"), "9:38", "who’s on anchor this half"),
+                    msg(by("m"), "9:40", "ready when you are"),
+                ]),
+                thread("l", "lowtide", direct("l"), 1, vec![msg(by("l"), "9:12", "uno later? need a 4th")]),
+                thread("v", "Vireo", direct("v"), 0, vec![
+                    msg(by("v"), "Yesterday", "that last round was close"),
+                    msg(Sender::Me, "Yesterday", "see you tomorrow"),
+                ]),
             ],
             challenges: Challenges {
                 level: 42,
@@ -458,10 +426,9 @@ mod tests {
 
     #[test]
     fn thousands() {
-        assert_eq!(fmt_thousands(0), "0");
-        assert_eq!(fmt_thousands(999), "999");
-        assert_eq!(fmt_thousands(1240), "1,240");
-        assert_eq!(fmt_thousands(1_234_567), "1,234,567");
+        for (n, s) in [(0, "0"), (999, "999"), (1240, "1,240"), (1_234_567, "1,234,567")] {
+            assert_eq!(fmt_thousands(n), s);
+        }
     }
 
     #[test]

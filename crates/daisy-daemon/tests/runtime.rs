@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use daisy_daemon::commands::find_game_launcher;
 use daisy_daemon::launcher_registry::launcher_install_dir;
 use daisy_daemon::runtime::{
-    self, nsis, Backup, MemoryLauncherKey, RangeFetcher, RuntimeError, RuntimeManifest, SetupEnv, SignatureCheck, Source,
-    BACKUP_FILE, RUNTIME_FILES, RUNTIME_MANIFEST, UPC_EXE,
+    self, nsis, Backup, MemoryLauncherKey, RangeFetcher, RuntimeError, RuntimeManifest, SetupEnv, SetupReport,
+    SignatureCheck, Source, BACKUP_FILE, RUNTIME_FILES, RUNTIME_MANIFEST, UPC_EXE,
 };
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
@@ -20,7 +20,6 @@ const URL: &str = "https://cdn.test/UbisoftConnectInstaller.exe";
 /// An `InstallDir` that names no real folder: tests must never read the machine's real Ubisoft Connect install.
 const UC_DIR: &str = "C:/daisy-test-no-such-dir-7f3a91/Ubisoft Game Launcher/";
 
-// ---------------------------------------------------------------------------------------------------------------
 // A synthetic NSIS 3 (Unicode, non-solid zlib) installer, laid out like the official one.
 
 fn deflate(data: &[u8]) -> Vec<u8> {
@@ -223,8 +222,46 @@ fn env<'a>(key: &'a MemoryLauncherKey, cdn: &'a MockCdn, sigs: &'a FakeSigs, w: 
     SetupEnv { key, fetcher: cdn, signatures: sigs, daemon_exe: w.daemon.clone(), installer_url: URL.into() }
 }
 
+/// `setup` into `dir` with every file properly signed.
+async fn setup_in(
+    dir: &Path,
+    src: Source,
+    w: &World,
+    key: &MemoryLauncherKey,
+    cdn: &MockCdn,
+) -> Result<SetupReport, RuntimeError> {
+    runtime::setup(src, dir, &w.backup, &env(key, cdn, &FakeSigs::default(), w)).await
+}
+
+async fn setup(src: Source, w: &World, key: &MemoryLauncherKey, cdn: &MockCdn) -> Result<SetupReport, RuntimeError> {
+    setup_in(&w.runtime, src, w, key, cdn).await
+}
+
+/// The official-looking installer, compressed.
+fn cdn() -> MockCdn {
+    MockCdn::new(installer(&official_files("cdn"), true))
+}
+
+/// `InstallDir` naming the (nonexistent) Ubisoft Connect folder.
+fn uc_key() -> MemoryLauncherKey {
+    MemoryLauncherKey::with(Some(UC_DIR))
+}
+
+fn key_for(dir: &Path) -> MemoryLauncherKey {
+    MemoryLauncherKey::with(Some(&launcher_install_dir(dir)))
+}
+
+/// Writes `InstallDir` as something other than Daisy would.
+fn overwrite(key: &MemoryLauncherKey, v: &str) {
+    *key.value.lock().unwrap() = Some(v.to_string());
+}
+
 fn rt_value(w: &World) -> String {
     launcher_install_dir(&w.runtime)
+}
+
+fn backup_original(w: &World) -> Option<String> {
+    Backup::load(&w.backup).unwrap().unwrap().original
 }
 
 fn no_part_files(dir: &Path) {
@@ -234,16 +271,10 @@ fn no_part_files(dir: &Path) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn cdn_bootstrap_stages_only_the_runtime_files_and_switches_install_dir() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let sigs = FakeSigs::default();
-
-    let rep = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    let (w, key, cdn) = (world(), uc_key(), cdn());
+    let rep = setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
 
     assert_eq!(rep.source, Some(Source::Cdn));
     assert_eq!(rep.version, "13423", "version.txt from the install root, not the decoy in data\\");
@@ -287,31 +318,26 @@ async fn cdn_bootstrap_stages_only_the_runtime_files_and_switches_install_dir() 
 #[tokio::test]
 async fn cdn_reads_stored_blocks_too() {
     let w = world();
-    let key = MemoryLauncherKey::with(None);
-    let cdn = MockCdn::new(installer(&official_files("raw"), false));
-    let rep = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await;
     // The header is compressed; the file blocks are stored.
-    let rep = rep.unwrap();
+    let cdn = MockCdn::new(installer(&official_files("raw"), false));
+    let rep = setup(Source::Cdn, &w, &MemoryLauncherKey::with(None), &cdn).await.unwrap();
     assert_eq!(fs::read(w.runtime.join("uplay_r2.dll")).unwrap(), content("uplay_r2.dll", "raw"));
     assert_eq!(rep.version, "13423");
 }
 
 #[tokio::test]
 async fn cdn_corrupt_block_fails_integrity_and_changes_nothing() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
+    let (w, key) = (world(), uc_key());
     let mut bytes = installer(&official_files("cdn"), true);
     // Find uplay_r264.dll's block through the index and mangle the middle of its deflate stream.
-    let cdn = MockCdn::new(bytes.clone());
-    let index = runtime::read_installer_index(&cdn, URL).await.unwrap();
+    let index = runtime::read_installer_index(&MockCdn::new(bytes.clone()), URL).await.unwrap();
     let e = index.files.iter().find(|e| e.name == "uplay_r264.dll").unwrap();
     let at = (index.data_start + e.offset as u64) as usize;
     let len = (u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) & 0x7FFF_FFFF) as usize;
     for b in &mut bytes[at + 4 + len / 3..at + 4 + len / 3 + 8] {
         *b ^= 0xA5;
     }
-    let cdn = MockCdn::new(bytes);
-    let err = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap_err();
+    let err = setup(Source::Cdn, &w, &key, &MockCdn::new(bytes)).await.unwrap_err();
     assert!(matches!(err, RuntimeError::Integrity { ref file, .. } if file == "uplay_r264.dll"), "{err:?}");
     assert_eq!(err.kind(), "integrity");
     assert_eq!(key.get().as_deref(), Some(UC_DIR), "registry untouched");
@@ -324,27 +350,22 @@ async fn cdn_corrupt_block_fails_integrity_and_changes_nothing() {
 
 #[tokio::test]
 async fn cdn_truncated_installer_is_refused() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
+    let (w, key) = (world(), uc_key());
     let mut bytes = installer(&official_files("cdn"), true);
     bytes.truncate(bytes.len() - 100); // the last file's block is cut short
-    let cdn = MockCdn::new(bytes);
-    let err = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap_err();
+    let err = setup(Source::Cdn, &w, &key, &MockCdn::new(bytes)).await.unwrap_err();
     assert!(matches!(err, RuntimeError::Integrity { .. } | RuntimeError::Installer(_)), "{err:?}");
     assert_eq!(key.write_count(), 0);
 }
 
 #[tokio::test]
 async fn cdn_missing_runtime_file_and_non_nsis_are_reported() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
+    let (w, key) = (world(), uc_key());
     let files: Vec<_> = official_files("cdn").into_iter().filter(|f| f.0 != "uplay_aux_r164.dll").collect();
-    let cdn = MockCdn::new(installer(&files, true));
-    let err = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap_err();
+    let err = setup(Source::Cdn, &w, &key, &MockCdn::new(installer(&files, true))).await.unwrap_err();
     assert!(matches!(&err, RuntimeError::Installer(m) if m.contains("uplay_aux_r164.dll")), "{err:?}");
 
-    let cdn = MockCdn::new(vec![0x4D; 4096]);
-    let err = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap_err();
+    let err = setup(Source::Cdn, &w, &key, &MockCdn::new(vec![0x4D; 4096])).await.unwrap_err();
     assert_eq!(err.kind(), "installer_format", "{err}");
     assert_eq!(key.write_count(), 0);
 }
@@ -352,9 +373,7 @@ async fn cdn_missing_runtime_file_and_non_nsis_are_reported() {
 #[tokio::test]
 async fn unsigned_or_wrongly_signed_files_are_refused() {
     for sigs in [FakeSigs { unsigned: Some("uplay_r2.dll"), wrong: None }, FakeSigs { unsigned: None, wrong: Some("steam_api.dll") }] {
-        let w = world();
-        let key = MemoryLauncherKey::with(Some(UC_DIR));
-        let cdn = MockCdn::new(installer(&official_files("cdn"), true));
+        let (w, key, cdn) = (world(), uc_key(), cdn());
         let err = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap_err();
         let bad = sigs.unsigned.or(sigs.wrong).unwrap();
         assert!(matches!(&err, RuntimeError::Signature { file, .. } if file == bad), "{err:?}");
@@ -372,11 +391,10 @@ async fn local_harvest_copies_read_only_and_verifies() {
     let uc = fake_ubisoft_connect(&w);
     let before: Vec<_> = fs::read_dir(&uc).unwrap().map(|e| e.unwrap().path()).collect();
     let mtimes: Vec<_> = before.iter().map(|p| fs::metadata(p).unwrap().modified().unwrap()).collect();
-    let key = MemoryLauncherKey::with(Some(&launcher_install_dir(&uc)));
     let cdn = MockCdn::new(Vec::new());
 
     // auto: Ubisoft Connect is there, so local.
-    let rep = runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
+    let rep = setup(Source::Auto, &w, &key_for(&uc), &cdn).await.unwrap();
     assert_eq!(rep.source, Some(Source::Local));
     assert_eq!(rep.origin.as_deref(), Some(uc.display().to_string().as_str()));
     assert_eq!(cdn.request_count(), 0, "no network for a local harvest");
@@ -394,77 +412,59 @@ async fn local_harvest_copies_read_only_and_verifies() {
         assert_eq!(fs::metadata(p).unwrap().modified().unwrap(), t, "{}", p.display());
     }
     assert_eq!(fs::read(uc.join("upc.exe")).unwrap(), b"MZgenuine upc");
-    assert_eq!(Backup::load(&w.backup).unwrap().unwrap().original, Some(launcher_install_dir(&uc)));
+    assert_eq!(backup_original(&w), Some(launcher_install_dir(&uc)));
 }
 
 #[tokio::test]
 async fn local_without_ubisoft_connect_is_an_error_and_auto_falls_back_to_cdn() {
-    let w = world();
+    let (w, cdn) = (world(), cdn());
     let uc = fake_ubisoft_connect(&w);
     fs::remove_file(uc.join("UbisoftGameLauncher.exe")).unwrap();
-    let key = MemoryLauncherKey::with(Some(&launcher_install_dir(&uc)));
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let sigs = FakeSigs::default();
+    let key = key_for(&uc);
 
-    let err = runtime::setup(Source::Local, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap_err();
+    let err = setup(Source::Local, &w, &key, &cdn).await.unwrap_err();
     assert_eq!(err.kind(), "no_local_launcher");
     assert!(err.to_string().contains("--source cdn"));
     assert_eq!(key.write_count(), 0);
 
-    let rep = runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    let rep = setup(Source::Auto, &w, &key, &cdn).await.unwrap();
     assert_eq!(rep.source, Some(Source::Cdn));
     assert!(cdn.request_count() > 0);
 
     // No InstallDir at all (Ubisoft Connect never installed): auto = cdn, and the backup records "no value".
     let w2 = world();
-    let key2 = MemoryLauncherKey::with(None);
-    let rep = runtime::setup(Source::Auto, &w2.runtime, &w2.backup, &env(&key2, &cdn, &sigs, &w2)).await.unwrap();
+    let rep = setup(Source::Auto, &w2, &MemoryLauncherKey::with(None), &cdn).await.unwrap();
     assert_eq!(rep.source, Some(Source::Cdn));
-    assert_eq!(Backup::load(&w2.backup).unwrap().unwrap().original, None);
+    assert_eq!(backup_original(&w2), None);
 }
 
 #[tokio::test]
 async fn rerunning_setup_never_overwrites_the_backup() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let sigs = FakeSigs::default();
-    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    let (w, key, cdn) = (world(), uc_key(), cdn());
+    setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
     let first = fs::read(&w.backup).unwrap();
     let requests = cdn.request_count();
 
     // Again: already pointing at the runtime, runtime complete, backup kept byte for byte, nothing downloaded.
-    let rep = runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    let rep = setup(Source::Auto, &w, &key, &cdn).await.unwrap();
     assert!(!rep.registry_changed && !rep.backup_created && rep.source.is_none() && rep.staged.is_empty());
     assert_eq!(rep.original_install_dir.as_deref(), Some(UC_DIR));
     assert_eq!(cdn.request_count(), requests);
     assert_eq!(fs::read(&w.backup).unwrap(), first);
 
     // Something else (a Ubisoft Connect reinstall) rewrote InstallDir: setup switches it back, keeps the backup, warns.
-    key.write_install_dir_for_test("D:/Other/");
-    let rep = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    overwrite(&key, "D:/Other/");
+    let rep = setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
     assert!(rep.registry_changed && !rep.backup_created);
     assert_eq!(rep.warnings.len(), 1, "{:?}", rep.warnings);
     assert_eq!(fs::read(&w.backup).unwrap(), first, "never overwritten");
     assert_eq!(key.get().as_deref(), Some(rt_value(&w).as_str()));
 }
 
-/// `MemoryLauncherKey` writes from a test, as something other than Daisy would.
-trait TestWrite {
-    fn write_install_dir_for_test(&self, v: &str);
-}
-impl TestWrite for MemoryLauncherKey {
-    fn write_install_dir_for_test(&self, v: &str) {
-        *self.value.lock().unwrap() = Some(v.to_string());
-    }
-}
-
 #[tokio::test]
 async fn restore_puts_the_original_back_and_removes_the_backup() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
+    let (w, key, cdn) = (world(), uc_key(), cdn());
+    setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
 
     let rep = runtime::restore(&w.backup, &key).unwrap();
     assert_eq!(rep.install_dir.as_deref(), Some(UC_DIR));
@@ -474,33 +474,27 @@ async fn restore_puts_the_original_back_and_removes_the_backup() {
     assert!(w.runtime.join("uplay_r264.dll").exists(), "the runtime folder is left alone");
 
     // Nothing left to restore.
-    let err = runtime::restore(&w.backup, &key).unwrap_err();
-    assert_eq!(err.kind(), "no_backup");
+    assert_eq!(runtime::restore(&w.backup, &key).unwrap_err().kind(), "no_backup");
 
     // Setup again after a restore: a fresh backup of the (restored) original.
-    runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
-    assert_eq!(Backup::load(&w.backup).unwrap().unwrap().original.as_deref(), Some(UC_DIR));
+    setup(Source::Auto, &w, &key, &cdn).await.unwrap();
+    assert_eq!(backup_original(&w).as_deref(), Some(UC_DIR));
 }
 
 #[tokio::test]
 async fn restore_of_no_original_value_deletes_it() {
-    let w = world();
-    let key = MemoryLauncherKey::with(None);
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
+    let (w, key) = (world(), MemoryLauncherKey::with(None));
+    setup(Source::Cdn, &w, &key, &cdn()).await.unwrap();
     assert!(key.get().is_some());
-    let rep = runtime::restore(&w.backup, &key).unwrap();
-    assert_eq!(rep.install_dir, None);
+    assert_eq!(runtime::restore(&w.backup, &key).unwrap().install_dir, None);
     assert_eq!(key.get(), None);
 }
 
 #[tokio::test]
 async fn restore_refuses_when_something_else_changed_install_dir() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
-    key.write_install_dir_for_test("E:/Ubisoft/");
+    let (w, key) = (world(), uc_key());
+    setup(Source::Cdn, &w, &key, &cdn()).await.unwrap();
+    overwrite(&key, "E:/Ubisoft/");
     let writes = key.write_count();
     let err = runtime::restore(&w.backup, &key).unwrap_err();
     assert_eq!(err.kind(), "changed_elsewhere");
@@ -510,18 +504,16 @@ async fn restore_refuses_when_something_else_changed_install_dir() {
     assert!(w.backup.exists(), "backup kept");
 
     // Already back at the original (e.g. Ubisoft Connect reinstalled to the same place): just drop the backup.
-    key.write_install_dir_for_test(UC_DIR);
-    let rep = runtime::restore(&w.backup, &key).unwrap();
-    assert!(!rep.registry_changed);
+    overwrite(&key, UC_DIR);
+    assert!(!runtime::restore(&w.backup, &key).unwrap().registry_changed);
     assert!(!w.backup.exists());
 }
 
 #[tokio::test]
 async fn unelevated_setup_fails_fast_before_downloading_or_writing_anything() {
-    let w = world();
-    let key = MemoryLauncherKey { deny_writes: true, ..MemoryLauncherKey::with(Some(UC_DIR)) };
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let err = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap_err();
+    let (w, cdn) = (world(), cdn());
+    let key = MemoryLauncherKey { deny_writes: true, ..uc_key() };
+    let err = setup(Source::Cdn, &w, &key, &cdn).await.unwrap_err();
     assert_eq!(err, RuntimeError::NeedsElevation { action: format!(r"writing {}\InstallDir", runtime::LAUNCHER_KEY_DISPLAY) });
     assert_eq!(err.kind(), "needs_elevation");
     let msg = err.to_string();
@@ -531,10 +523,9 @@ async fn unelevated_setup_fails_fast_before_downloading_or_writing_anything() {
     assert!(!w.runtime.exists(), "runtime folder not even created");
     assert!(!w.backup.exists(), "no backup");
 
-    let elevated = MemoryLauncherKey::with(Some(UC_DIR));
-    let rep = runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&elevated, &cdn, &FakeSigs::default(), &w)).await.unwrap();
+    let rep = setup(Source::Auto, &w, &uc_key(), &cdn).await.unwrap();
     assert!(rep.registry_changed && rep.backup_created);
-    assert_eq!(Backup::load(&w.backup).unwrap().unwrap().original.as_deref(), Some(UC_DIR));
+    assert_eq!(backup_original(&w).as_deref(), Some(UC_DIR));
 
     // Restore without elevation: same kind of error, nothing changed, backup kept.
     let unelevated = MemoryLauncherKey { deny_writes: true, ..MemoryLauncherKey::with(Some(&rt_value(&w))) };
@@ -547,16 +538,15 @@ async fn unelevated_setup_fails_fast_before_downloading_or_writing_anything() {
 
 #[tokio::test]
 async fn status_reports_files_registry_and_backup_and_serializes() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
-    let st = runtime::status(&w.runtime, &w.backup, &key).unwrap();
+    let (w, key, cdn) = (world(), uc_key(), cdn());
+    let status = || runtime::status(&w.runtime, &w.backup, &key).unwrap();
+    let st = status();
     assert!(!st.runtime_ready && !st.active && !st.backup_present);
     assert_eq!(st.install_dir.as_deref(), Some(UC_DIR));
     assert!(st.files.iter().all(|f| !f.ok));
 
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
-    let st = runtime::status(&w.runtime, &w.backup, &key).unwrap();
+    setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
+    let st = status();
     assert!(st.runtime_ready && st.active && st.backup_present, "{st:?}");
     assert_eq!(st.backup_original.as_deref(), Some(UC_DIR));
     assert_eq!((st.source.as_deref(), st.version.as_deref()), (Some("cdn"), Some("13423")));
@@ -570,11 +560,9 @@ async fn status_reports_files_registry_and_backup_and_serializes() {
     assert_eq!(v["registry_key"], r"HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\InstallDir");
 
     // A tampered file shows up.
-    let mut f = fs::OpenOptions::new().append(true).open(w.runtime.join("uplay_r264.dll")).unwrap();
-    f.write_all(b"x").unwrap();
-    drop(f);
+    fs::OpenOptions::new().append(true).open(w.runtime.join("uplay_r264.dll")).unwrap().write_all(b"x").unwrap();
     fs::remove_file(w.runtime.join("version.txt")).unwrap();
-    let st = runtime::status(&w.runtime, &w.backup, &key).unwrap();
+    let st = status();
     assert!(!st.runtime_ready);
     let bad: Vec<_> = st.files.iter().filter(|f| !f.ok).map(|f| (f.name.as_str(), f.problem.clone().unwrap())).collect();
     assert_eq!(bad.len(), 2, "{bad:?}");
@@ -582,32 +570,29 @@ async fn status_reports_files_registry_and_backup_and_serializes() {
     assert_eq!(bad[1], ("version.txt", "missing".to_string()));
 
     // …and `auto` restages a broken runtime.
-    let rep = runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&key, &cdn, &FakeSigs::default(), &w)).await.unwrap();
-    assert_eq!(rep.source, Some(Source::Cdn));
-    assert!(runtime::status(&w.runtime, &w.backup, &key).unwrap().runtime_ready);
+    assert_eq!(setup(Source::Auto, &w, &key, &cdn).await.unwrap().source, Some(Source::Cdn));
+    assert!(status().runtime_ready);
 
     // Status never writes the registry.
     let writes = key.write_count();
-    runtime::status(&w.runtime, &w.backup, &key).unwrap();
+    status();
     assert_eq!(key.write_count(), writes);
 }
 
 #[tokio::test]
 async fn setup_run_from_the_runtimes_own_upc_exe_and_updates_an_old_copy() {
-    let w = world();
-    let key = MemoryLauncherKey::with(Some(UC_DIR));
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let sigs = FakeSigs::default();
-    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    let (w, key, cdn) = (world(), uc_key(), cdn());
+    setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
 
     // Run from runtime\upc.exe itself: no self-copy.
+    let sigs = FakeSigs::default();
     let mut e = env(&key, &cdn, &sigs, &w);
     e.daemon_exe = w.runtime.join(UPC_EXE);
     assert!(!runtime::setup(Source::Auto, &w.runtime, &w.backup, &e).await.unwrap().upc_exe_updated);
 
     // A newer daisy-daemon build replaces the old upc.exe.
     fs::write(&w.daemon, b"MZdaisy-daemon build 2").unwrap();
-    assert!(runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap().upc_exe_updated);
+    assert!(setup(Source::Auto, &w, &key, &cdn).await.unwrap().upc_exe_updated);
     assert_eq!(fs::read(w.runtime.join(UPC_EXE)).unwrap(), b"MZdaisy-daemon build 2");
 }
 
@@ -625,19 +610,21 @@ fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
 
 #[tokio::test]
 async fn dir_inside_ubisoft_connect_is_refused_and_its_upc_exe_untouched() {
-    let w = world();
+    let (w, cdn) = (world(), cdn());
     let uc = fake_ubisoft_connect(&w);
     let before = snapshot(&uc);
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let sigs = FakeSigs::default();
 
     // InstallDir names Ubisoft Connect (first run), or the backup does (after a setup): the folder itself, any
     // spelling, or a folder inside it.
-    let fresh = MemoryLauncherKey::with(Some(&launcher_install_dir(&uc)));
-    let mut targets = vec![uc.clone(), uc.join("runtime"), PathBuf::from(launcher_install_dir(&uc).to_uppercase())];
-    targets.push(uc.join("data").join("..").join("runtime2"));
+    let fresh = key_for(&uc);
+    let targets = [
+        uc.clone(),
+        uc.join("runtime"),
+        PathBuf::from(launcher_install_dir(&uc).to_uppercase()),
+        uc.join("data").join("..").join("runtime2"),
+    ];
     for dir in &targets {
-        let err = runtime::setup(Source::Auto, dir, &w.backup, &env(&fresh, &cdn, &sigs, &w)).await.unwrap_err();
+        let err = setup_in(dir, Source::Auto, &w, &fresh, &cdn).await.unwrap_err();
         assert_eq!(err.kind(), "would_clobber", "{}: {err}", dir.display());
         assert!(err.to_string().contains("Ubisoft Connect"), "{err}");
     }
@@ -648,25 +635,22 @@ async fn dir_inside_ubisoft_connect_is_refused_and_its_upc_exe_untouched() {
     assert!(!w.backup.exists());
 
     // After a normal setup (InstallDir now the runtime, Ubisoft Connect only in the backup): still refused.
-    runtime::setup(Source::Auto, &w.runtime, &w.backup, &env(&fresh, &cdn, &sigs, &w)).await.unwrap();
+    setup(Source::Auto, &w, &fresh, &cdn).await.unwrap();
     let before = snapshot(&uc);
-    let err = runtime::setup(Source::Cdn, &uc, &w.backup, &env(&fresh, &cdn, &sigs, &w)).await.unwrap_err();
-    assert_eq!(err.kind(), "would_clobber");
+    assert_eq!(setup_in(&uc, Source::Cdn, &w, &fresh, &cdn).await.unwrap_err().kind(), "would_clobber");
     assert_eq!(snapshot(&uc), before);
     assert_eq!(fs::read(uc.join("upc.exe")).unwrap(), b"MZgenuine upc");
 }
 
 #[tokio::test]
 async fn dir_with_someone_elses_upc_exe_is_refused() {
-    let w = world();
+    let (w, cdn) = (world(), cdn());
     let key = MemoryLauncherKey::with(None); // InstallDir names nothing: only the upc.exe check can catch this
-    let cdn = MockCdn::new(installer(&official_files("cdn"), true));
-    let sigs = FakeSigs::default();
     let other = w.root.join("SomeLauncher");
     fs::create_dir_all(&other).unwrap();
     fs::write(other.join("upc.exe"), b"MZsomebody else's upc").unwrap();
 
-    let err = runtime::setup(Source::Cdn, &other, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap_err();
+    let err = setup_in(&other, Source::Cdn, &w, &key, &cdn).await.unwrap_err();
     assert_eq!(err.kind(), "would_clobber");
     assert!(err.to_string().contains("upc.exe"), "{err}");
     assert_eq!(fs::read(other.join("upc.exe")).unwrap(), b"MZsomebody else's upc");
@@ -677,17 +661,15 @@ async fn dir_with_someone_elses_upc_exe_is_refused() {
     let ours = w.root.join("ours");
     fs::create_dir_all(&ours).unwrap();
     fs::copy(&w.daemon, ours.join("upc.exe")).unwrap();
-    runtime::setup(Source::Cdn, &ours, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap();
+    setup_in(&ours, Source::Cdn, &w, &key, &cdn).await.unwrap();
     // And a Daisy runtime (has daisy-runtime.json) with an older daisy-daemon build is updated.
     fs::write(&w.daemon, b"MZdaisy-daemon build 2").unwrap();
-    assert!(runtime::setup(Source::Auto, &ours, &w.backup, &env(&key, &cdn, &sigs, &w)).await.unwrap().upc_exe_updated);
+    assert!(setup_in(&ours, Source::Auto, &w, &key, &cdn).await.unwrap().upc_exe_updated);
 }
 
-#[test]
-fn installer_index_lists_only_root_files() {
-    let bytes = installer(&official_files("cdn"), true);
-    let cdn = MockCdn::new(bytes);
-    let index = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(runtime::read_installer_index(&cdn, URL)).unwrap();
+#[tokio::test]
+async fn installer_index_lists_only_root_files() {
+    let index = runtime::read_installer_index(&cdn(), URL).await.unwrap();
     let names: Vec<_> = index.files.iter().map(|e| e.name.as_str()).collect();
     assert!(names.contains(&"uplay_r264.dll") && names.contains(&"UplayWebCore.exe"));
     assert_eq!(names.iter().filter(|n| **n == "version.txt").count(), 1, "the data\\ decoy is not a root file");
@@ -701,15 +683,15 @@ fn save_roots_for_run_prefer_the_original_ubisoft_folder() {
     let rt = t.path().join("runtime");
     fs::create_dir_all(&rt).unwrap();
     fs::write(rt.join(RUNTIME_MANIFEST), "{}").unwrap();
+    let rt_value = launcher_install_dir(&rt);
     let backup = Backup {
         format: 1,
         key: runtime::LAUNCHER_KEY_DISPLAY.into(),
         value: "InstallDir".into(),
         original: Some(launcher_install_dir(&uc)),
-        runtime_install_dir: launcher_install_dir(&rt),
+        runtime_install_dir: rt_value.clone(),
         created_unix: 0,
     };
-    let rt_value = launcher_install_dir(&rt);
     // After setup: the backup's original, not InstallDir (the runtime).
     assert_eq!(runtime::original_launcher_dir(Some(&rt_value), Some(&backup)), Some(uc.clone()));
     // No backup, InstallDir is a runtime: no Ubisoft Connect folder.

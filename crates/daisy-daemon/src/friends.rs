@@ -1,19 +1,9 @@
 //! Ubisoft friends and presence: demux's `friends_service`, kept open for as long as the daemon has a session.
 //!
-//! Schema: `proto_friends/friends.proto` (package `mg.protocol.friends`), read from the descriptor in a running
-//! `upc.exe` (build 13423); only the messages used here are declared. The captured exchange
-//! (`captures/uno-denuvo.jsonl` L33–L90) is, inside demux's `2 {1 {1: <conn>, 2: <u32-BE framed payload>}}`:
-//!
-//! 1. open `friends_service` (demux request);
-//! 2. `Req {1: id, 22: InitializeReq {1: proto_version 1, 4: activity_status, 5: <UbiServices ticket>, 6: "en-US",
-//!    7: is_staging false, 8: <session id>}}` → `Rsp {1: id, 22: InitializeRsp {1: success, 2: [Relationship]}}`;
-//!    every relationship of the account: friends (`relation 3`), pending requests (`1` sent, `2` received) and
-//!    blocked players (`blacklisted`, `relation 0`);
-//! 3. pushes `Downstream {2: Push {2: PushUpdatedStatus {1: Status, 2: is_initial_status}}}`, one per online friend
-//!    right after initializing and again on every change; `Push.1 PushUpdatedRelationship` when a relationship changes;
-//! 4. `Req.13 SetGameReq {1?: Game {1: uplay_id, 3: product_name}}` (empty = not in a game) → `Rsp.13 {1: success}`;
-//! 5. `Req.18 SetActivityStatusReq {1: Normal | Away | Busy | Invisible}` → `Rsp.18 {1: success}` (declared, not
-//!    captured): how [`daisy_ipc::UiCommand::SetPresence`] reaches Ubisoft.
+//! Schema: `mg.protocol.friends` from the descriptor in `upc.exe` (build 13423); only the messages used here are
+//! declared. Exchange (`captures/uno-denuvo.jsonl` L33–L90, see `docs/protocol.md`): `InitializeReq` (`Req.22`) → every
+//! relationship of the account; then status / relationship / game-invite pushes, and our `SetGameReq` (`Req.13`),
+//! `SetActivityStatusReq` (`Req.18`) and friend actions.
 //!
 //! The connection is what makes us "online" to friends, so it stays open: a client `KeepAlivePush` goes out every
 //! [`KEEP_ALIVE_INTERVAL`], and the driver ([`spawn`]) reconnects with back-off when it drops. Nothing here logs a
@@ -31,10 +21,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::AccountSession;
-use crate::dmx::{service_push, DataMessage, DmxClient, DmxError, Progress, Session as DemuxSession};
+use crate::dmx::{
+    redacted_debug, service_push, take_service_frame, within, DataMessage, DmxClient, DmxError, Progress,
+    Session as DemuxSession,
+};
 use crate::framing::{read_frame, write_frame};
 use crate::handler::AppState;
-use crate::MAX_FRAME_LEN;
 
 pub const FRIENDS_SERVICE: &str = "friends_service";
 /// `InitializeReq.proto_version`, as the real launcher sends it.
@@ -248,16 +240,7 @@ pub struct InitializeReq {
     pub session_id: Option<String>,
 }
 
-impl fmt::Debug for InitializeReq {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InitializeReq")
-            .field("proto_version", &self.proto_version)
-            .field("activity_status", &self.activity_status)
-            .field("ubi_ticket_len", &self.ubi_ticket.as_ref().map(String::len))
-            .field("localization", &self.localization)
-            .finish_non_exhaustive()
-    }
-}
+redacted_debug!(InitializeReq { proto_version, activity_status, localization; ubi_ticket, session_id });
 
 #[derive(Clone, PartialEq, Message)]
 pub struct InitializeRsp {
@@ -353,24 +336,8 @@ pub struct PushUpdatedStatus {
     pub is_initial_status: Option<bool>,
 }
 
-// The parts of demux's own envelope this module needs beyond `crate::dmx`: the client keep-alive and the server's
-// "connection closed" push (`Push.2`, e.g. `Connection_MultipleLogin`).
-
-#[derive(Clone, PartialEq, Message)]
-struct KeepAliveUpstream {
-    #[prost(message, optional, tag = "2")]
-    push: Option<KeepAlivePush>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct KeepAlivePush {
-    #[prost(message, optional, tag = "3")]
-    keep_alive: Option<Empty>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Empty {}
-
+/// Demux's `Downstream` as this module reads it: with the server's "connection closed" push (`Push.2`, e.g.
+/// `Connection_MultipleLogin`), which `crate::dmx` doesn't declare.
 #[derive(Clone, PartialEq, Message)]
 struct DemuxDownstream {
     #[prost(message, optional, tag = "2")]
@@ -386,9 +353,9 @@ struct DemuxPush {
     connection_closed: Option<Vec<u8>>,
 }
 
-/// `Upstream {2: Push {3: KeepAlivePush {}}}`: `12 02 1a 00`, as captured (`captures/dl.jsonl` L76).
+/// The client keep-alive, demux `Upstream {2: Push {3: KeepAlivePush {}}}`, as captured (`captures/dl.jsonl` L76).
 pub fn keep_alive_frame() -> Vec<u8> {
-    KeepAliveUpstream { push: Some(KeepAlivePush { keep_alive: Some(Empty {}) }) }.encode_to_vec()
+    vec![0x12, 0x02, 0x1a, 0x00]
 }
 
 // ───────────────────────────── building requests ─────────────────────────────
@@ -431,25 +398,18 @@ fn user(profile_id: &str) -> Friend {
 
 /// The request that carries out `action`.
 pub fn action_req(id: u32, action: &FriendAction) -> FriendsUpstream {
-    let r = match action {
-        FriendAction::Accept { profile_id } => {
-            FriendsReq { accept_friendship: Some(UserReq { user: Some(user(profile_id)) }), ..Default::default() }
+    let mut r = FriendsReq::default();
+    match action {
+        FriendAction::Accept { profile_id } => r.accept_friendship = Some(UserReq { user: Some(user(profile_id)) }),
+        FriendAction::Decline { profile_id } => r.decline_friendship = Some(UserReq { user: Some(user(profile_id)) }),
+        FriendAction::Request { profile_id } => r.request_friendships = Some(RequestFriendshipsReq { users: vec![user(profile_id)] }),
+        FriendAction::InviteToGame { profile_id, game } => {
+            r.join_game_invitation = Some(JoinGameInvitationReq { account_id_to: Some(profile_id.clone()), game: Some(game.clone()) })
         }
-        FriendAction::Decline { profile_id } => {
-            FriendsReq { decline_friendship: Some(UserReq { user: Some(user(profile_id)) }), ..Default::default() }
+        FriendAction::DeclineGameInvite { profile_id } => {
+            r.decline_game_invite = Some(DeclineGameInviteReq { account_id: Some(profile_id.clone()) })
         }
-        FriendAction::Request { profile_id } => {
-            FriendsReq { request_friendships: Some(RequestFriendshipsReq { users: vec![user(profile_id)] }), ..Default::default() }
-        }
-        FriendAction::InviteToGame { profile_id, game } => FriendsReq {
-            join_game_invitation: Some(JoinGameInvitationReq { account_id_to: Some(profile_id.clone()), game: Some(game.clone()) }),
-            ..Default::default()
-        },
-        FriendAction::DeclineGameInvite { profile_id } => FriendsReq {
-            decline_game_invite: Some(DeclineGameInviteReq { account_id: Some(profile_id.clone()) }),
-            ..Default::default()
-        },
-    };
+    }
     request(id, r)
 }
 
@@ -508,7 +468,8 @@ pub fn presence_of(online: OnlineStatus, activity: ActivityStatus) -> PresenceSt
     }
 }
 
-fn text(b: &Option<Vec<u8>>) -> Option<String> {
+/// `bytes` text, lossily decoded and trimmed; `None` if empty.
+pub(crate) fn text(b: &Option<Vec<u8>>) -> Option<String> {
     let s = String::from_utf8_lossy(b.as_deref()?).trim().to_owned();
     (!s.is_empty()).then_some(s)
 }
@@ -603,10 +564,7 @@ impl FriendsBook {
                     self.relationship(r, &old);
                 }
             }
-            FriendsEvent::Relationship(r) => {
-                let old = BTreeMap::new();
-                self.relationship(r, &old);
-            }
+            FriendsEvent::Relationship(r) => self.relationship(r, &BTreeMap::new()),
             FriendsEvent::Status(s) => self.status(s),
             FriendsEvent::GameInvite(_) | FriendsEvent::ActionDone { .. } => {}
         }
@@ -759,25 +717,6 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Every complete u32-BE service frame at the front of `inbox`.
-fn take_service_frames(inbox: &mut Vec<u8>) -> Result<Vec<Vec<u8>>, DmxError> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while inbox.len() - at >= 4 {
-        let n = u32::from_be_bytes(inbox[at..at + 4].try_into().expect("4 bytes")) as usize;
-        if n > MAX_FRAME_LEN {
-            return Err(DmxError::Protocol(format!("friends frame length {n} exceeds limit")));
-        }
-        if inbox.len() - at - 4 < n {
-            break;
-        }
-        out.push(inbox[at + 4..at + 4 + n].to_vec());
-        at += 4 + n;
-    }
-    inbox.drain(..at);
-    Ok(out)
-}
-
 /// The event a server push carries, if any.
 fn push_event(p: FriendsPush) -> Option<FriendsEvent> {
     if let Some(r) = p.updated_relationship.and_then(|r| r.relationship) {
@@ -850,10 +789,7 @@ impl FriendsProvider for DmxFriendsProvider {
             let leftover = s.inboxes.remove(&conn).unwrap_or_default();
             Ok::<_, DmxError>((stream, conn, init, early, leftover))
         };
-        let (stream, conn, init, early, mut inbox) = match tokio::time::timeout(self.client.timeout(), setup).await {
-            Ok(r) => r?,
-            Err(_) => return Err(DmxError::TimedOut(progress.last())),
-        };
+        let (stream, conn, init, early, mut inbox) = within(self.client.timeout(), &progress, setup).await?;
         if init.success != Some(true) {
             return Err(DmxError::Protocol(format!("friends_service InitializeRsp success = {:?}", init.success)));
         }
@@ -894,12 +830,13 @@ impl FriendsProvider for DmxFriendsProvider {
 
         let result = 'conn: loop {
             // Service frames that arrived with the InitializeRsp (or before the split).
-            let pending = match take_service_frames(&mut inbox) {
-                Ok(f) => f,
-                Err(e) => break Err(e),
-            };
-            for f in pending {
-                if !handle_frame(&f, &events, &mut actions) {
+            loop {
+                let frame = match take_service_frame(&mut inbox) {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break,
+                    Err(e) => break 'conn Err(e),
+                };
+                if !handle_frame(&frame, &events, &mut actions) {
                     break 'conn Ok(());
                 }
             }
@@ -919,25 +856,25 @@ impl FriendsProvider for DmxFriendsProvider {
                         Err(e) => tracing::warn!(len = raw.len(), error = %e, "friends: undecodable demux frame"),
                     },
                 },
-                cmd = commands.recv() => match cmd {
-                    None | Some(FriendsCommand::Refresh) => break Ok(()),
-                    Some(FriendsCommand::SetActivity(a)) => {
-                        tracing::info!(activity = ?a, request_id = next_id, "friends: SetActivityStatusReq");
-                        if let Err(e) = write_frame(&mut w, &service_push(conn, &set_activity_req(next_id, a)).encode_to_vec()).await {
-                            break Err(e.into());
+                cmd = commands.recv() => {
+                    let up = match cmd {
+                        None | Some(FriendsCommand::Refresh) => break Ok(()),
+                        Some(FriendsCommand::SetActivity(a)) => {
+                            tracing::info!(activity = ?a, request_id = next_id, "friends: SetActivityStatusReq");
+                            set_activity_req(next_id, a)
                         }
-                        next_id = next_id.wrapping_add(1).max(3);
-                    }
-                    Some(FriendsCommand::Action { id, action }) => {
-                        // The kind only: no profile ids in the log.
-                        tracing::info!(action = action_name(&action), request_id = next_id, "friends: action request");
-                        actions.insert(next_id, id);
-                        if let Err(e) = write_frame(&mut w, &service_push(conn, &action_req(next_id, &action)).encode_to_vec()).await {
-                            break Err(e.into());
+                        Some(FriendsCommand::Action { id, action }) => {
+                            // The kind only: no profile ids in the log.
+                            tracing::info!(action = action_name(&action), request_id = next_id, "friends: action request");
+                            actions.insert(next_id, id);
+                            action_req(next_id, &action)
                         }
-                        next_id = next_id.wrapping_add(1).max(3);
+                    };
+                    if let Err(e) = write_frame(&mut w, &service_push(conn, &up).encode_to_vec()).await {
+                        break Err(e.into());
                     }
-                },
+                    next_id = next_id.wrapping_add(1).max(3);
+                }
                 _ = keep_alive.tick() => {
                     tracing::trace!("friends: demux keep-alive");
                     if let Err(e) = write_frame(&mut w, &keep_alive_frame()).await {
@@ -953,7 +890,7 @@ impl FriendsProvider for DmxFriendsProvider {
 
 // ───────────────────────────── shared state + driver ─────────────────────────────
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -1465,18 +1402,6 @@ mod tests {
         }
         assert_eq!(activity_for(PresenceStatus::Offline), ActivityStatus::Invisible);
         assert_eq!(presence_of(OnlineStatus::Offline, ActivityStatus::Away), PresenceStatus::Offline);
-    }
-
-    #[test]
-    fn service_frames_split_and_wait_for_the_rest() {
-        let mut inbox = vec![0, 0, 0, 2, 0xaa, 0xbb, 0, 0, 0, 3, 0xcc];
-        assert_eq!(take_service_frames(&mut inbox).unwrap(), vec![vec![0xaa, 0xbb]]);
-        assert_eq!(inbox, [0, 0, 0, 3, 0xcc]);
-        inbox.extend([0xdd, 0xee]);
-        assert_eq!(take_service_frames(&mut inbox).unwrap(), vec![vec![0xcc, 0xdd, 0xee]]);
-        assert!(inbox.is_empty());
-        let mut huge = vec![0xff, 0xff, 0xff, 0xff];
-        assert!(take_service_frames(&mut huge).is_err());
     }
 
     #[test]

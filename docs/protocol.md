@@ -2,7 +2,7 @@
 
 Source: Frida sniffer on `upc.exe` (launcher build 13423), Siege launched from Steam, main menu + friends list, quit.
 Raw capture is local-only (`captures/`, git-ignored) — it contains the account's email, UbiServices ticket and CD keys.
-Field numbers below are from schema-less decoding; message names are **likely** matches from `protocol-names.txt`, not confirmed.
+Field numbers below are from schema-less decoding; message names are **likely** matches, not confirmed.
 
 ## Framing
 Every pipe, both directions: `u32 big-endian length` + one protobuf message. No other header.
@@ -17,7 +17,7 @@ All named `\\.\pipe\terminal_<session>_<name>` (session 1 here; derive from the 
 | `game_start_ipc_pipe_` | `UbisoftGameLauncher.exe` | **Yes** — start handshake |
 | `uplay_api_process_ipc_pipe_` | each Siege stage (3 connections) | **Yes** — process registration |
 | `uplay_ipc_pipe_` | each Siege stage (3 connections) | **Yes** — the game API |
-| `uplay_overlay_ipc_pipe_` | `overlay64.dll` (Ubisoft's, loaded in the game) | Optional — in-game overlay POC, see [In-game overlay](#in-game-overlay-uplay_overlay_ipc_pipe_) |
+| `uplay_overlay_ipc_pipe_` | `overlay64.dll` (Ubisoft's in-game overlay) | Not served: the Zero-Connect runtime leaves `overlay*.dll` out; Daisy's overlay is `daisy-app` |
 | `uplay_aux_ipc_pipe_` | `uplay_aux_r1(64).dll` in Denuvo games (UNO `3352`) | **Yes** for those games — see [Denuvo](#denuvo-uplay_aux_ipc_pipe_) |
 | `uplay_service_ipc_pipe_` | `UplayService.exe` (updater) | No |
 | `upc_api_process_ipc_pipe_standard`, `orbit_…`, `uplay_protocol_…`, `crash_reporter_…` | none seen | Create them anyway in case of probes? (open question) |
@@ -92,12 +92,8 @@ captured bytes exactly for every reply below.
 - Request ids are `n << 16` for the first request of a kind and then count up (`65536, 65537, …`).
 
 ## UbiServices Steam sign-in (for daisy-daemon)
-Source: the real `upc.exe` captured with `tools/sniffer/sniff_http.py` (redacted shape only: no ticket or account values
-were recorded). `upc.exe` is packed (`.ubx*` sections; its import table only shows `Secur32!DecryptMessage`,
-`WINHTTP!WinHttpCloseHandle` and the like), so the sniffer hooks Schannel (`sspicli!EncryptMessage`/`DecryptMessage`) plus
-the WinHTTP request APIs, attaches only to `upc.exe`, and records each UbiServices exchange as: method, path (non-public ids
-replaced by `<uuid>`), header names, values of non-secret headers, the `Authorization` scheme with the first 12 characters
-and length of the credential, JSON body keys, and the response status, error message and JSON shape.
+Source: the real `upc.exe` captured with a (since removed) Frida HTTP sniffer hooking Schannel and WinHTTP; redacted shape
+only, no ticket or account values were recorded.
 
 - **The request (confirmed, 200 OK):**
   ```
@@ -255,19 +251,10 @@ and length of the credential, JSON body keys, and the response status, error mes
 - **Sniffing caveat (upc.exe start-up race):** upc.exe aborts with `FATAL DataUser.cpp: Cannot switch modes after
   logging in` when its Steam sign-in finishes before its start-up thread logs `Client launched` (every good run in
   `launcher_log.txt` has `Client launched` first). That start-up thread makes its own UbiServices GETs (`connecturls`,
-  space `parameters`, 11–15 KB responses); an agent that forwarded those responses slowed it enough to lose the race.
-  `http_agent.js` therefore scans natively, forwards only request heads, follows responses for non-GET requests only,
-  and stops observing module loads once hooked. It also reports every place a game-ticket JWE (`{"enc":"A128CBC"…`)
-  appears in any decrypted TLS stream (with the TLS server name and the field holding it), to find where `InitRsp.8`
-  comes from.
+  space `parameters`, 11–15 KB responses); a hook that forwarded those responses slowed it enough to lose the race.
 - **`InitRsp.8` comes from demux.** The third capture saw the 684-character game ticket in a 712-byte response from
-  `dmx.upc.ubisoft.com`, as protobuf field `2` (length 684) at offset 28. To get the exchange that produces it,
-  `sniff_http.py` now also records the demux stream (on by default; `--no-dmx` turns it off). Records on TLS
-  connections whose Schannel server name is `dmx.upc.ubisoft.com` are forwarded both ways (≤ 64 KB per record,
-  ≤ 4 MB per connection and direction) and rebuilt into u32-BE length-prefixed frames. Each frame is decoded
-  schema-less. Only small integers, lowercase service/method names and version numbers are kept as they are.
-  Everything else becomes a description: tickets (`<jwe len=N>`), UUIDs, emails, CD keys, hex ids, other strings,
-  binary blobs and 64-bit integers.
+  `dmx.upc.ubisoft.com`, as protobuf field `2` (length 684) at offset 28. Later captures recorded the demux stream as
+  u32-BE length-prefixed frames decoded schema-less, with tickets, UUIDs, emails, CD keys and other strings redacted.
 - **Demux session (fourth capture, outer layer):** client sends `2 {4 {1: 13423}}` (launcher build), then
   `1 {1: 0, 2 {1 {3: <UbiServices ticket>}, 2: "uplay_pc", 4: 0}}` (authenticate) → `1 {1: 0, 2 {1: 1}}`; then
   `1 {1: 2, 3 {2: "ownership_service"}}` (open connection) → `1 {1: 2, 3 {1: 2, 2: 1}}` (connection id 2, ok).
@@ -493,42 +480,6 @@ our answer, is our reading of it.
   successful accept, and any decline (even if Ubisoft couldn't be told), closes it (`GameInviteClosed`). A new account
   session (the `friends_service` connection starting over) closes every open invite.
 
-## In-game overlay (`uplay_overlay_ipc_pipe_`)
-Package `mg.protocol.overlay`; schema from the descriptor embedded in `overlay64.dll` (`proto_overlay/overlay.proto`).
-Types: `crates/daisy-daemon/src/overlay_proto.rs` (the subset we use). Same framing as every pipe. The DLL connects
-**once**, early, and doesn't retry, so daisy-daemon creates this pipe before the game pipes (best effort: if it can't,
-the game still launches). Several connections may be open at once (one per game process).
-
-- **DLL → us: `Upstream {1: Req}`.** `Req.1 StartReq {width, height, pid}`, `.2 ResizeReq {width, height}`,
-  `.3 Win32KeyMessageReq {message, w_param, l_param}` (raw `WM_*`), `.5`/`.6 MouseButtonPressed/ReleasedReq {button}`,
-  `.7 MouseMovedReq {x, y, modifiers?, is_virtual?}`, `.8 MouseWheelMovedReq {scroll_x, scroll_y}`, `.10 CloseUiReq`,
-  `.15 BufferReadyReq`, `.21 UpdateFpsReq {fps}`, `.22 FocusEventReq {focus?}`. Others exist (IME, streaming,
-  screenshots, `.12 GetConfigurationReq`) and are only logged.
-- **Us → DLL: `Downstream {1: Push, 2: Rsp}`.** `Rsp.1 StartRsp {1: StartSuccessRsp | 2: failure}` where
-  `StartSuccessRsp = {1: shared_memory_name, 2: shared_memory_mutex_name, 3: product_id, 4?: ubiservices_application_id,
-  5?: ubiservices_space_id, 6?: virtual_controls_enabled}`; `Rsp.2 ResizeRsp {1: {1: name, 2: mutex name} | 2: failure}`;
-  `Rsp.3 ViewUpdatedRsp {1: [Rectangle {top_left_posX, top_left_posY, bottom_right_posX, bottom_right_posY}], 2: version}`.
-  `Push.3 CursorChangePush {cursor_id}` (Win32 `IDC_*`, `32512` = arrow), `Push.5 UiOpenedPush {success}`,
-  `Push.6 UiClosedPush {success}`.
-- **Surface:** a named pagefile-backed file mapping of `width * height * 4` bytes, BGRA with premultiplied alpha, plus a
-  named mutex held while either side touches the pixels. Names carry no `Local\`/`Global\` prefix (session namespace,
-  as the real launcher's). Each `ViewUpdatedRsp` must be acknowledged by `BufferReadyReq` before the next.
-
-**daisy-daemon (POC, `overlay.rs`):** on `StartReq` it creates `daisy_overlay_view_<pid>_<seq>` /
-`daisy_overlay_mutex_<pid>_<seq>` (zeroed = transparent), answers `StartSuccessRsp` (`product_id`, the game's UbiServices
-app id, `virtual_controls_enabled = false`, no space id) and pushes `CursorChangePush {32512}`. `ResizeReq` moves to a
-new surface and answers `ResizeSuccessRsp`. **Open** — the game's `IpcReq.9` (sent to the overlay connection of the
-asking pid, else every started one) or `Shift+F2`: lock, draw a centred 520×260 test card (charcoal
-`rgba(18,20,26,0.85)`, 2 px `#FFD23F` border, red/green/blue squares top-left), unlock, `ViewUpdatedRsp` (full frame,
-`version + 1`), `UiOpenedPush`, then `OverlayStateChangedPush(2)` on `uplay_ipc`. **Close** — `Esc`, right click
-(`button 1`), `CloseUiReq` or `Shift+F2`: clear the surface, `UiClosedPush`, `OverlayStateChangedPush(3)`, then
-`ViewUpdatedRsp`. An update made while the previous one is unacknowledged waits for `BufferReadyReq` (several coalesce
-into one). If the DLL disconnects while open, `3` is pushed so the game gets its cursor back. Key and button messages
-are logged at `info`; mouse moves and FPS at `trace`.
-
-Unconfirmed: the dirty rectangle's bottom-right is sent exclusive (`width, height`); whether the DLL forwards keys while
-the overlay is closed (for `Shift+F2` to open it) is what the `info` key log is there to find out.
-
 ## Daisy control pipe
 `\\.\pipe\terminal_<session>_daisy_control` (`daisy_ipc::control_pipe_name`), served by daisy-daemon for `daisy-app`.
 Not a Ubisoft pipe. Newline-delimited JSON, one object per line, tagged by `"type"`; types live in `crates/daisy-ipc`.
@@ -665,8 +616,8 @@ UNO's first frame (payload, 7 bytes): `08 01 12 03 08 98 1a` = `Req { requestId:
 - An open aux connection counts as a game connection for the idle-exit timer.
 
 ### Demux side: `GetOwnershipToken` + `denuvo_service` (captured)
-Cold-cache UNO launch through the real launcher, `captures/uno-denuvo-cold.jsonl` (`sniff_http.py`; secrets reduced to
-their lengths). The launcher's demux connection is long-lived: `ownership_service` was already open (conn 2) and
+Cold-cache UNO launch through the real launcher, `captures/uno-denuvo-cold.jsonl` (secrets reduced to their
+lengths). The launcher's demux connection is long-lived: `ownership_service` was already open (conn 2) and
 initialized (`InitializeReq`, L38 → L41) and had served the game ticket (`14`→`13`, L74/L75) before activation.
 
 | Line | Dir | Demux frame (payload len) | Meaning |
@@ -701,7 +652,7 @@ exactly the captured frame lengths (`tests/dmx_denuvo.rs`).
 4. Warm cache: whether the launcher reuses the ownership token until its expiry (we fetch a fresh one per activation;
    game tokens are cached per `uplayId` + `requestToken` in `uplay_aux`).
 5. Whether the launcher replies to `InvalidateCachedTokenReq` (we send an empty `ActivateRsp`), and what
-   `InitRsp.uplayPID`/`addonsToValidate` it sends (`sniff.py` on the pipe would show it). The DLL imports
+   `InitRsp.uplayPID`/`addonsToValidate` it sends (a pipe capture would show it). The DLL imports
    `GetNamedPipeServerProcessId`, `OpenProcessToken`/`GetTokenInformation` and has a `WindowsSecureFileToken` class: it
    probably checks the pipe server against `uplayPID`, maybe the server binary too; a signature check would fail for
    daisy-daemon and is untested.
@@ -1077,8 +1028,3 @@ runtime file is reported as `installer_format`.
 6. ~~Avatar pixel format and size layout~~ — answered: BGRA, no size fields (see [Avatars](#avatars)). Sizes `1`/`3` unseen.
 7. Whether any of the unused pipes must exist for Siege or `UbisoftGameLauncher` to proceed (`uplay_aux_ipc_pipe_` must, for
    Denuvo games: now served).
-
-## Sniffer blind spots
-The sniffer sees `ReadFile`/`WriteFile` and completions via `GetOverlappedResult(Ex)` / `GetQueuedCompletionStatus(Ex)`.
-It does **not** see `ReadFileEx` (APC completion) or threadpool I/O completed through `NtRemoveIoCompletion`.
-The Ubisoft pipes captured fine, but a pipe that shows only `out` traffic may be one of those cases.

@@ -15,6 +15,16 @@ fn file(name: &str, size: u64, slices: usize) -> File {
     File { name: name.into(), size, slices: vec![vec![7u8; 20]; slices], ..Default::default() }
 }
 
+/// `file` with this sliceList (one hash per entry).
+fn listed(name: &str, size: u64, slice_list: Vec<Slice>) -> File {
+    File { slices: vec![vec![7u8; 20]; slice_list.len()], slice_list, ..file(name, size, 0) }
+}
+
+/// A sliceList entry: `size` bytes, at `offset` when given.
+fn slice(size: u32, offset: Option<u64>) -> Slice {
+    Slice { size, file_offset: offset, ..Default::default() }
+}
+
 fn sample_manifest() -> Manifest {
     Manifest {
         chunks: vec![
@@ -34,7 +44,7 @@ fn sample_manifest() -> Manifest {
                 tags: Some("main".into()),
                 ..Default::default()
             },
-            Chunk { id: 2, files: vec![File { slice_list: vec![Slice { size: 5, ..Default::default() }], ..file("c.bin", 5, 1) }], ..Default::default() },
+            Chunk { id: 2, files: vec![listed("c.bin", 5, vec![slice(5, None)])], ..Default::default() },
         ],
         slice_size_deprecated: Some(2 * 1024 * 1024),
         is_compressed: Some(true),
@@ -44,8 +54,6 @@ fn sample_manifest() -> Manifest {
         ..Default::default()
     }
 }
-
-// ───────────────────────────── container ─────────────────────────────
 
 #[test]
 fn container_round_trip_and_id() {
@@ -141,8 +149,6 @@ fn errors_display_usefully() {
     assert!(e.to_string().contains("'..'"), "{e}");
 }
 
-// ───────────────────────────── summary ─────────────────────────────
-
 #[test]
 fn summary_counts_files_slices_and_sizes() {
     let parsed = ManifestFile::parse(&encode_container(&sample_manifest(), &[])).unwrap();
@@ -175,8 +181,6 @@ fn summary_counts_files_slices_and_sizes() {
     m.slicer_config = Some(daisy_daemon::manifest::SlicerConfig { slicer_type: Some(2), ..Default::default() });
     assert_eq!(m.summary().slicer.as_deref(), Some("fastcdc"));
 }
-
-// ───────────────────────────── paths ─────────────────────────────
 
 #[test]
 fn safe_paths_are_accepted() {
@@ -257,8 +261,6 @@ fn check_paths_flags_the_first_bad_name() {
     }
 }
 
-// ───────────────────────────── slices ─────────────────────────────
-
 #[test]
 fn fixed_size_slices_are_back_to_back() {
     let f = File { slices: (0..3u8).map(|i| vec![i; 20]).collect(), ..file("x", 25, 0) };
@@ -279,22 +281,11 @@ fn fixed_size_slices_are_back_to_back() {
 
 #[test]
 fn slice_list_sizes_and_offsets() {
-    let f = File {
-        slice_list: vec![Slice { size: 3, ..Default::default() }, Slice { size: 9, ..Default::default() }],
-        ..file("x", 12, 2)
-    };
-    let l = slice_layout(&f, 1024).unwrap();
+    let l = slice_layout(&listed("x", 12, vec![slice(3, None), slice(9, None)]), 1024).unwrap();
     assert_eq!((l[0].offset, l[0].len, l[1].offset, l[1].len), (0, 3, 3, 9));
 
     // Content-defined slicing gives offsets; they are used as given.
-    let f = File {
-        slice_list: vec![
-            Slice { size: 5, file_offset: Some(0), ..Default::default() },
-            Slice { size: 7, file_offset: Some(5), ..Default::default() },
-        ],
-        ..file("x", 12, 2)
-    };
-    let l = slice_layout(&f, 1024).unwrap();
+    let l = slice_layout(&listed("x", 12, vec![slice(5, Some(0)), slice(7, Some(5))]), 1024).unwrap();
     assert_eq!((l[1].offset, l[1].len), (5, 7));
 }
 
@@ -303,53 +294,33 @@ fn bad_layouts_are_errors() {
     let short_hash = File { slices: vec![vec![0; 19]], ..file("x", 1, 0) };
     assert_eq!(slice_layout(&short_hash, 10), Err(LayoutError::BadHash { index: 0, len: 19 }));
 
-    let mismatch = File { slice_list: vec![Slice { size: 1, ..Default::default() }], ..file("x", 2, 2) };
+    let mismatch = File { slice_list: vec![slice(1, None)], ..file("x", 2, 2) };
     assert_eq!(slice_layout(&mismatch, 10), Err(LayoutError::CountMismatch { hashes: 2, slice_list: 1 }));
 
     // Too few slices for the size, too many, a slice past the end, an empty slice, an overflowing offset.
     assert_eq!(slice_layout(&file("x", 25, 2), 10), Err(LayoutError::Coverage { covered: 20, size: 25 }));
     assert_eq!(slice_layout(&file("x", 15, 3), 10), Err(LayoutError::OutOfBounds { index: 2 }));
-    let past_end = File { slice_list: vec![Slice { size: 11, ..Default::default() }], ..file("x", 10, 1) };
-    assert_eq!(slice_layout(&past_end, 10), Err(LayoutError::OutOfBounds { index: 0 }));
-    let empty = File { slice_list: vec![Slice { size: 0, ..Default::default() }], ..file("x", 0, 1) };
-    assert_eq!(slice_layout(&empty, 10), Err(LayoutError::OutOfBounds { index: 0 }));
-    let far = File { slice_list: vec![Slice { size: 2, file_offset: Some(u64::MAX), ..Default::default() }], ..file("x", 2, 1) };
+    assert_eq!(slice_layout(&listed("x", 10, vec![slice(11, None)]), 10), Err(LayoutError::OutOfBounds { index: 0 }));
+    assert_eq!(slice_layout(&listed("x", 0, vec![slice(0, None)]), 10), Err(LayoutError::OutOfBounds { index: 0 }));
+    let far = listed("x", 2, vec![slice(2, Some(u64::MAX))]);
     assert_eq!(slice_layout(&far, 10), Err(LayoutError::NotContiguous { index: 0, offset: u64::MAX, expected: 0 }));
 }
 
 /// Overlapping slices whose sizes still add up to the file size would leave part of the file unhashed.
 #[test]
 fn overlapping_slices_are_rejected() {
-    let overlap = File {
-        slice_list: vec![
-            Slice { size: 5, file_offset: Some(0), ..Default::default() },
-            Slice { size: 5, file_offset: Some(0), ..Default::default() },
-        ],
-        ..file("x", 10, 2)
+    // (size, offset) per slice of a 10-byte file.
+    let layout = |list: &[(u32, u64)]| {
+        slice_layout(&listed("x", 10, list.iter().map(|&(n, o)| slice(n, Some(o))).collect()), 1024)
     };
-    let e = slice_layout(&overlap, 1024).unwrap_err();
+    let e = layout(&[(5, 0), (5, 0)]).unwrap_err();
     assert_eq!(e, LayoutError::NotContiguous { index: 1, offset: 0, expected: 5 });
     assert_eq!(e.to_string(), "slice 1 starts at 0, expected 5 (overlap or gap)");
 
     // Partial overlap, a gap (then a slice past the end), and a first slice that doesn't start at 0.
-    let partial = File {
-        slice_list: vec![
-            Slice { size: 6, file_offset: Some(0), ..Default::default() },
-            Slice { size: 4, file_offset: Some(4), ..Default::default() },
-        ],
-        ..file("x", 10, 2)
-    };
-    assert_eq!(slice_layout(&partial, 1024), Err(LayoutError::NotContiguous { index: 1, offset: 4, expected: 6 }));
-    let gap = File {
-        slice_list: vec![
-            Slice { size: 4, file_offset: Some(0), ..Default::default() },
-            Slice { size: 4, file_offset: Some(6), ..Default::default() },
-        ],
-        ..file("x", 10, 2)
-    };
-    assert_eq!(slice_layout(&gap, 1024), Err(LayoutError::NotContiguous { index: 1, offset: 6, expected: 4 }));
-    let late_start = File { slice_list: vec![Slice { size: 5, file_offset: Some(5), ..Default::default() }], ..file("x", 10, 1) };
-    assert_eq!(slice_layout(&late_start, 1024), Err(LayoutError::NotContiguous { index: 0, offset: 5, expected: 0 }));
+    assert_eq!(layout(&[(6, 0), (4, 4)]), Err(LayoutError::NotContiguous { index: 1, offset: 4, expected: 6 }));
+    assert_eq!(layout(&[(4, 0), (4, 6)]), Err(LayoutError::NotContiguous { index: 1, offset: 6, expected: 4 }));
+    assert_eq!(layout(&[(5, 5)]), Err(LayoutError::NotContiguous { index: 0, offset: 5, expected: 0 }));
 }
 
 #[test]
@@ -357,10 +328,12 @@ fn hostile_sizes_saturate() {
     let m = Manifest {
         chunks: vec![Chunk {
             id: 1,
-            files: vec![
-                File { slice_list: vec![Slice { size: u32::MAX, download_size: Some(u32::MAX), ..Default::default() }], ..file("a", u64::MAX, 1) },
-                File { slice_list: vec![Slice { size: u32::MAX, download_size: Some(u32::MAX), ..Default::default() }], ..file("b", u64::MAX, 1) },
-            ],
+            files: ["a", "b"]
+                .map(|n| {
+                    let huge = Slice { size: u32::MAX, download_size: Some(u32::MAX), ..Default::default() };
+                    listed(n, u64::MAX, vec![huge])
+                })
+                .to_vec(),
             ..Default::default()
         }],
         ..Default::default()
@@ -369,8 +342,6 @@ fn hostile_sizes_saturate() {
     assert_eq!(s.bytes_on_disk, u64::MAX);
     assert_eq!(s.download_size, Some(2 * u64::from(u32::MAX)));
 }
-
-// ───────────────────────────── install state ─────────────────────────────
 
 #[test]
 fn install_state_round_trips() {
@@ -394,8 +365,6 @@ fn install_state_round_trips() {
     assert_eq!(back.chunk_downloaded(3), None);
     assert!(parse_install_state(&[0x0A, 0x7F]).is_err());
 }
-
-// ───────────────────────────── the real UNO install (when this machine has it) ─────────────────────────────
 
 const UNO_DIR: &str = r"C:\Program Files (x86)\Ubisoft\Ubisoft Game Launcher\games\UNO";
 

@@ -22,23 +22,32 @@ impl AsyncRead for OneByte {
     }
 }
 
-fn varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push((v as u8) | 0x80);
-        v >>= 7;
+/// A hand-built protobuf message: `pb().v(tag, varint).b(tag, bytes).0`.
+struct Pb(Vec<u8>);
+
+fn pb() -> Pb {
+    Pb(Vec::new())
+}
+
+impl Pb {
+    fn varint(mut self, mut v: u64) -> Self {
+        while v >= 0x80 {
+            self.0.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+        self
     }
-    out.push(v as u8);
-}
 
-fn field_varint(tag: u32, v: u64, out: &mut Vec<u8>) {
-    varint((tag as u64) << 3, out);
-    varint(v, out);
-}
+    fn v(self, tag: u32, v: u64) -> Self {
+        self.varint((tag as u64) << 3).varint(v)
+    }
 
-fn field_bytes(tag: u32, b: &[u8], out: &mut Vec<u8>) {
-    varint(((tag as u64) << 3) | 2, out);
-    varint(b.len() as u64, out);
-    out.extend_from_slice(b);
+    fn b(self, tag: u32, b: &[u8]) -> Self {
+        let mut s = self.varint(((tag as u64) << 3) | 2).varint(b.len() as u64);
+        s.0.extend_from_slice(b);
+        s
+    }
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -97,35 +106,13 @@ fn game_start_progress_and_result_wire_match() {
 
 #[test]
 fn game_start_in_extracts_steam_block() {
-    let mut blob = Vec::new();
-    field_varint(1, 2, &mut blob);
-    field_bytes(5, &[0xab; 4], &mut blob);
-    let mut t7 = Vec::new();
-    field_varint(1, 99, &mut t7);
-    field_bytes(2, b"B64TICKET", &mut t7);
-    let mut steam = Vec::new();
-    field_bytes(1, b"7656119800000000", &mut steam);
-    field_bytes(2, &blob, &mut steam);
-    field_bytes(3, b"7656119800000000", &mut steam);
-    field_varint(4, 359550, &mut steam);
-    field_bytes(7, &t7, &mut steam);
-    field_bytes(9, b"deadbeef", &mut steam);
-    field_varint(11, 1, &mut steam);
-    field_bytes(12, b"C:\\Games\\Siege", &mut steam);
-    let mut info = Vec::new();
-    field_varint(1, 13423, &mut info);
-    field_varint(2, 1843, &mut info);
-    field_varint(4, 1, &mut info);
-    field_bytes(10, b"C:\\Games\\Siege\\RainbowSix.exe", &mut info);
-    field_bytes(11, b" -uplay_steam_mode", &mut info);
-    field_varint(12, 134408173427808777, &mut info);
-    field_varint(17, 2, &mut info);
-    field_bytes(22, &steam, &mut info);
-    field_bytes(23, &[], &mut info);
-    let mut req = Vec::new();
-    field_bytes(1, &info, &mut req);
-    let mut top = Vec::new();
-    field_bytes(1, &req, &mut top);
+    let blob = pb().v(1, 2).b(5, &[0xab; 4]).0;
+    let t7 = pb().v(1, 99).b(2, b"B64TICKET").0;
+    let steam = pb().b(1, b"7656119800000000").b(2, &blob).b(3, b"7656119800000000").v(4, 359550).b(7, &t7);
+    let steam = steam.b(9, b"deadbeef").v(11, 1).b(12, b"C:\\Games\\Siege").0;
+    let info = pb().v(1, 13423).v(2, 1843).v(4, 1).b(10, b"C:\\Games\\Siege\\RainbowSix.exe");
+    let info = info.b(11, b" -uplay_steam_mode").v(12, 134408173427808777).v(17, 2).b(22, &steam).b(23, &[]).0;
+    let top = pb().b(1, &pb().b(1, &info).0).0;
 
     let msg = GameStartIn::decode(top.as_slice()).unwrap();
     let info = msg.info().expect("game start info");
@@ -144,13 +131,7 @@ fn game_start_in_extracts_steam_block() {
 
 #[test]
 fn process_reg_roundtrip() {
-    let mut inner = Vec::new();
-    field_varint(1, 1843, &mut inner);
-    field_varint(2, 4242, &mut inner);
-    field_varint(3, 33556736, &mut inner);
-    field_varint(5, 1, &mut inner);
-    let mut top = Vec::new();
-    field_bytes(2, &inner, &mut top);
+    let top = pb().b(2, &pb().v(1, 1843).v(2, 4242).v(3, 33556736).v(5, 1).0).0;
 
     let reg = ApiProcessIn::decode(top.as_slice()).unwrap().register.unwrap();
     assert_eq!((reg.product_id, reg.pid, reg.api_version, reg.unknown5), (1843, 4242, 33556736, 1));
@@ -172,23 +153,12 @@ fn ipc_init_product_overlay_store_roundtrip() {
     let ov = req.overlay.unwrap().body.unwrap();
     assert_eq!((ov.req_id, ov.kind), (786432, 6));
 
-    let mut av = Vec::new();
-    field_varint(1, 327680, &mut av);
-    field_bytes(2, b"00000000-0000-0000-0000-000000000000", &mut av);
-    field_varint(3, 2, &mut av);
-    let mut av1 = Vec::new();
-    field_bytes(1, &av, &mut av1);
-    let mut top = Vec::new();
-    field_bytes(10, &av1, &mut top);
+    let av = pb().v(1, 327680).b(2, b"00000000-0000-0000-0000-000000000000").v(3, 2).0;
+    let top = pb().b(10, &pb().b(1, &av).0).0;
     let a = IpcReq::decode(top.as_slice()).unwrap().avatar.unwrap().body.unwrap();
     assert_eq!((a.req_id, a.profile_id.as_str(), a.size), (327680, "00000000-0000-0000-0000-000000000000", 2));
 
-    let mut init = Vec::new();
-    for (t, v) in [(1u32, 1843u64), (2, 7084), (3, 33556736), (4, 1), (5, 1), (11, 1)] {
-        field_varint(t, v, &mut init);
-    }
-    let mut top = Vec::new();
-    field_bytes(1, &init, &mut top);
+    let top = pb().b(1, &pb().v(1, 1843).v(2, 7084).v(3, 33556736).v(4, 1).v(5, 1).v(11, 1).0).0;
     let i = IpcReq::decode(top.as_slice()).unwrap().init.unwrap();
     assert_eq!((i.product_id, i.pid, i.api_version), (1843, 7084, 33556736));
 
@@ -275,20 +245,13 @@ fn ipc_init_product_overlay_store_roundtrip() {
 
 #[test]
 fn inspect_unknown_req_extracts_field_and_req_id() {
-    let mut inner = Vec::new();
-    field_varint(1, 65540, &mut inner);
-    let mut sub = Vec::new();
-    field_bytes(1, &inner, &mut sub);
-    let mut top = Vec::new();
-    field_bytes(42, &sub, &mut top);
+    let top = pb().b(42, &pb().b(1, &pb().v(1, 65540).0).0).0;
     assert_eq!(inspect_unknown_req(&top), Some((42, Some(65540))));
 
     // Overlay-style request id at <sub>.3.1 is found too.
     assert_eq!(inspect_unknown_req(&hex("4208 1a06 08808030 1006")), Some((8, Some(786432))));
     // No request id.
-    let mut top = Vec::new();
-    field_varint(99, 5, &mut top);
-    assert_eq!(inspect_unknown_req(&top), Some((99, None)));
+    assert_eq!(inspect_unknown_req(&pb().v(99, 5).0), Some((99, None)));
     // Garbage.
     assert_eq!(inspect_unknown_req(&[0xff]), None);
     assert_eq!(inspect_unknown_req(&[]), None);

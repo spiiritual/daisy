@@ -31,12 +31,11 @@ pub fn resolve_pipe_name() -> String {
 
 /// Run until the UI goes away (`events` closed) or stops sending commands (`commands` closed).
 ///
-/// The last `SetOverlayOpen` the UI asked for is remembered: the daemon forgets it when we disconnect (and tells the
-/// game the overlay is hidden), so after a reconnect we re-send `SetOverlayOpen { open: true }` if it is still up.
-/// Likewise the last `SetPresence` is re-sent on every connect (a restarted daemon starts out `Online`). Commands
-/// sent while disconnected are otherwise dropped (`RequestSnapshot` / `RefreshFriends` are moot: every connect gets a
-/// snapshot), except that an action (accept, invite, …) that can't be sent is answered at once with a failed
-/// `ActionResult`, so the UI never waits on it.
+/// The daemon forgets `SetOverlayOpen` when we disconnect (and tells the game the overlay is hidden), and a restarted
+/// daemon starts out `Online`, so after every connect we re-send `SetOverlayOpen { open: true }` if the overlay is
+/// still up and the last `SetPresence`. Other commands sent while disconnected are dropped (every connect gets a
+/// snapshot anyway), except that an action (accept, invite, …) is answered at once with a failed `ActionResult`, so
+/// the UI never waits on it.
 pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut commands: UnboundedReceiver<UiCommand>) {
     let mut overlay_open = false;
     let mut presence = None;
@@ -95,7 +94,6 @@ pub async fn run(pipe_name: String, events: UnboundedSender<ControlMsg>, mut com
                         }
                         match daisy_ipc::from_line::<DaemonEvent>(&line) {
                             Ok(ev) => {
-                                // Friends' names and ids stay out of the log: counts only.
                                 log_event(&ev);
                                 if events.send(ControlMsg::Event(ev)).is_err() {
                                     return;
@@ -161,7 +159,7 @@ fn log_event(ev: &DaemonEvent) {
 }
 
 /// The failed `ActionResult` for an action command that never reached the daemon (`None`: not an action).
-pub fn unsent(cmd: &UiCommand) -> Option<ControlMsg> {
+fn unsent(cmd: &UiCommand) -> Option<ControlMsg> {
     Some(ControlMsg::Event(DaemonEvent::ActionResult {
         action_id: cmd.action_id()?,
         action: cmd.action_kind()?,
@@ -171,12 +169,8 @@ pub fn unsent(cmd: &UiCommand) -> Option<ControlMsg> {
 }
 
 async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, cmd: &UiCommand) -> bool {
-    let line = match daisy_ipc::to_line(cmd) {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::error!(error = %e, "failed to encode UiCommand");
-            return true;
-        }
+    let Ok(line) = daisy_ipc::to_line(cmd).inspect_err(|e| tracing::error!(error = %e, "failed to encode UiCommand")) else {
+        return true;
     };
     match w.write_all(line.as_bytes()).await {
         Ok(()) => {

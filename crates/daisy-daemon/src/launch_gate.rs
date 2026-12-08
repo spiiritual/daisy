@@ -1,9 +1,5 @@
-//! `-gamelauncher_wait_handle`: the event `UbisoftGameLauncher.exe` waits on before it starts the game.
-//!
-//! The game starter (`UplayConnection.cpp`) handles the `game_start` grant (`StartGrantedRsp`) by building the game's
-//! command line, then, if it was given a wait handle, `WaitForSingleObject(handle, INFINITE)` + `CloseHandle`, and only
-//! then `CreateProcess` on `-upc_exe_path`. So whoever passes the handle must signal it once the grant is sent, or the
-//! launcher waits forever. Without the flag it starts the game at once.
+//! `-gamelauncher_wait_handle`: after the `game_start` grant, `UbisoftGameLauncher.exe` waits on this event
+//! (`INFINITE`) before `CreateProcess`, so whoever passes it must signal it once the grant is sent.
 
 use std::io;
 use std::sync::Arc;

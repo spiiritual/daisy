@@ -18,8 +18,6 @@ use daisy_daemon::library::{self, LibraryGame, ProductConfig, ASSET_CDN};
 use daisy_daemon::manifest::{self, DownloadInstallState};
 use prost::Message;
 
-// ───────────────────────────── fixtures (shapes of the live list) ─────────────────────────────
-
 const UNO_CONFIG: &str = r"version: 2.0
 root:
   name: UNO
@@ -113,15 +111,18 @@ fn install(root: &Path, product: u32, dir: &str, exe: &str) -> InstalledGame {
     InstalledGame { product_id: product, install_dir: dir, executable: Some(exe) }
 }
 
+/// The library of one account ("p1") owning `list`.
+fn build_one(list: OwnedGames, installed: &[InstalledGame]) -> Vec<LibraryGame> {
+    library::build(&[(acct("p1", "One"), list)], installed)
+}
+
 fn by_id(lib: &[LibraryGame], id: u32) -> &LibraryGame {
     lib.iter().find(|g| g.product_id == id).unwrap_or_else(|| panic!("{id} missing from {lib:#?}"))
 }
 
-// ───────────────────────────── build ─────────────────────────────
-
 #[test]
 fn keeps_only_playable_owned_base_games() {
-    let lib = library::build(&[(acct("p1", "One"), account_one())], &[]);
+    let lib = build_one(account_one(), &[]);
     let ids: Vec<u32> = lib.iter().map(|g| g.product_id).collect();
     // Sorted by name: Rainbow Six (Tom Clancy's…), UNO, WATCH_DOGS 2.
     assert_eq!(ids, [635, 3352, 3619], "{lib:#?}");
@@ -145,7 +146,7 @@ fn keeps_only_playable_owned_base_games() {
 
 #[test]
 fn folds_steam_copies_into_an_owned_ubisoft_edition() {
-    let lib = library::build(&[(acct("p1", "One"), account_one())], &[]);
+    let lib = build_one(account_one(), &[]);
     let siege = by_id(&lib, 635);
     assert_eq!(siege.name, "Tom Clancy's Rainbow Six\u{ae} Siege", "localized name");
     assert_eq!(siege.steam_app_id, Some(359550), "from the folded Steam copy 1843");
@@ -159,7 +160,7 @@ fn folds_steam_copies_into_an_owned_ubisoft_edition() {
 
     // The edition alone (no Steam copy owned) still gets a Steam id from the table.
     let only_edition = OwnedGames { games: vec![owned(635, &siege_config("Siege"))] };
-    assert_eq!(library::build(&[(acct("p1", "One"), only_edition)], &[])[0].steam_app_id, Some(359550));
+    assert_eq!(build_one(only_edition, &[])[0].steam_app_id, Some(359550));
 }
 
 #[test]
@@ -193,7 +194,7 @@ fn an_installed_steam_copy_marks_its_edition_installed() {
     let root = tempfile::tempdir().unwrap();
     // The configuration names an exe that isn't there: discovery's is used.
     let installed = vec![install(root.path(), 1843, "Siege", "RainbowSix_Vulkan.exe")];
-    let lib = library::build(&[(acct("p1", "One"), account_one())], &installed);
+    let lib = build_one(account_one(), &installed);
     let siege = by_id(&lib, 635);
     assert!(siege.installed);
     assert!(siege.exe.as_deref().unwrap().ends_with("RainbowSix_Vulkan.exe"));
@@ -208,8 +209,6 @@ fn nothing_owned_lists_the_installs() {
     assert_eq!((lib[0].name.as_str(), lib[0].owned, lib[0].steam_app_id), ("UNO", false, Some(470220)));
     assert!(library::build(&[], &[]).is_empty());
 }
-
-// ───────────────────────────── updates ─────────────────────────────
 
 const BUILD_OLD: &str = "1111111111111111111111111111111111111111";
 const BUILD_NEW: &str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
@@ -234,7 +233,7 @@ fn uno_with_latest(latest: &str) -> OwnedGames {
 fn flags_an_install_that_is_not_the_latest_build() {
     let root = tempfile::tempdir().unwrap();
     let uno = install(root.path(), 3352, "UNO", r"Executables\Exe\uno.exe");
-    let lib_with = |installed: &InstalledGame| library::build(&[(acct("p1", "One"), uno_with_latest(BUILD_NEW))], std::slice::from_ref(installed));
+    let lib_with = |installed: &InstalledGame| build_one(uno_with_latest(BUILD_NEW), std::slice::from_ref(installed));
 
     // An older build installed: update available, both ids reported (upper case).
     write_state(&uno.install_dir, Some(BUILD_OLD), None, Some(3352));
@@ -266,13 +265,13 @@ fn flags_an_install_that_is_not_the_latest_build() {
     write_state(&uno.install_dir, Some(BUILD_OLD), None, Some(3352));
     for latest in [None, Some(&b"not-a-sha1"[..])] {
         let list = OwnedGames { games: vec![OwnedGame { latest_manifest: latest.map(<[u8]>::to_vec), ..owned(3352, UNO_CONFIG) }] };
-        let g = library::build(&[(acct("p1", "One"), list)], std::slice::from_ref(&uno)).remove(0);
+        let g = build_one(list, std::slice::from_ref(&uno)).remove(0);
         assert!(!g.update_available && g.latest_manifest.is_none(), "{latest:?}");
         assert!(serde_json::to_value(&g).unwrap().get("latest_manifest").is_none());
     }
 
     // Not installed: never an update.
-    let g = library::build(&[(acct("p1", "One"), uno_with_latest(BUILD_NEW))], &[]).remove(0);
+    let g = build_one(uno_with_latest(BUILD_NEW), &[]).remove(0);
     assert!(!g.installed && !g.update_available && g.installed_manifest.is_none());
     assert_eq!(g.latest_manifest.as_deref(), Some(BUILD_NEW));
 }
@@ -307,11 +306,9 @@ fn skip_reasons() {
     }
 }
 
-// ───────────────────────────── JSON / text output ─────────────────────────────
-
 #[test]
 fn json_output_is_ascii_and_has_the_documented_fields() {
-    let lib = library::build(&[(acct("p1", "One"), account_one())], &[]);
+    let lib = build_one(account_one(), &[]);
     let report = commands::LibraryReport {
         games: lib,
         errors: vec![commands::LibraryFailure { profile_id: "p9".into(), display_name: "N\u{e9}".into(), error: "expired".into() }],
@@ -349,14 +346,12 @@ fn games_and_accounts_json() {
 
 #[test]
 fn text_output() {
-    let lib = library::build(&[(acct("p1", "One"), account_one())], &[]);
+    let lib = build_one(account_one(), &[]);
     let text = library::format_library(&lib);
     assert!(text.contains("3352") && text.contains("UNO") && text.contains("steam:470220"), "{text}");
     assert!(text.contains("(Steam copy)"), "{text}");
     assert!(library::format_library(&[]).contains("No Ubisoft games"));
 }
-
-// ───────────────────────────── the command, with fakes ─────────────────────────────
 
 /// UbiServices that signs each remember-me ticket in as its own profile; `RM_BAD` is refused.
 #[derive(Default)]
@@ -404,6 +399,11 @@ impl OwnedGamesProvider for FakeOwned {
     }
 }
 
+/// p1 owns [`account_one`], p2 [`account_two`].
+fn both_accounts() -> FakeOwned {
+    FakeOwned(HashMap::from([("TICKET_p1".to_string(), account_one()), ("TICKET_p2".to_string(), account_two())]))
+}
+
 fn store_with(accounts: &[(&str, &str)]) -> (tempfile::TempDir, Arc<MemorySecretStore>, AccountStore<Arc<MemorySecretStore>>) {
     let dir = tempfile::tempdir().unwrap();
     let secrets = Arc::new(MemorySecretStore::new());
@@ -429,7 +429,7 @@ async fn library_command_reads_every_account_and_reports_failures() {
     let (_d, secrets, store) = store_with(&[("p1", "RM_P1"), ("p2", "RM_P2"), ("p3", "RM_BAD"), ("p4", "RM_P4")]);
     let auth = FakeAuth::default();
     // p4 signs in but demux fails for it.
-    let owned = FakeOwned(HashMap::from([("TICKET_p1".to_string(), account_one()), ("TICKET_p2".to_string(), account_two())]));
+    let owned = both_accounts();
 
     let r = commands::library(&store, &auth, Some(&owned), &reg, None, &[]).await.unwrap();
     let ids: Vec<u32> = r.games.iter().map(|g| g.product_id).collect();
@@ -450,7 +450,7 @@ async fn library_command_for_one_account_or_without_demux() {
     let root = tempfile::tempdir().unwrap();
     let reg = installs(root.path());
     let (_d, _s, store) = store_with(&[("p1", "RM_P1"), ("p2", "RM_P2")]);
-    let owned = FakeOwned(HashMap::from([("TICKET_p1".to_string(), account_one()), ("TICKET_p2".to_string(), account_two())]));
+    let owned = both_accounts();
 
     let auth = FakeAuth::default();
     let r = commands::library(&store, &auth, Some(&owned), &reg, Some("p2"), &[]).await.unwrap();
@@ -503,8 +503,6 @@ async fn library_command_adds_the_install_folders_it_is_given() {
     assert!(uno_dir.contains("UNO") && !uno_dir.contains("Elsewhere"), "{uno:#?}");
 }
 
-// ───────────────────────────── the demux exchange ─────────────────────────────
-
 const CONN: u32 = 7;
 
 /// Plays dmx.upc.ubisoft.com up to `InitializeRsp`, answering with `owned` (or a list that doesn't decode).
@@ -529,21 +527,18 @@ async fn demux_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut
             assert!(req.initialize.is_some(), "only InitializeReq is sent");
             seen.push(format!("init {:?}", req.request_id));
             // InitializeRsp {1: result, 2: owned games} by hand, so the raw list can be anything.
-            let mut init = vec![0x08];
-            prost::encoding::encode_varint(u64::from(init_result), &mut init);
+            let varint = |tag: u8, v: u64| {
+                let mut out = vec![tag];
+                prost::encoding::encode_varint(v, &mut out);
+                out
+            };
+            let bytes = |tag: u8, body: &[u8]| [varint(tag, body.len() as u64), body.to_vec()].concat();
+            let mut init = varint(0x08, u64::from(init_result));
             if let Some(list) = &owned {
-                init.push(0x12);
-                prost::encoding::encode_varint(list.len() as u64, &mut init);
-                init.extend_from_slice(list);
+                init.extend(bytes(0x12, list));
             }
-            let mut rsp = vec![0x08];
-            prost::encoding::encode_varint(u64::from(req.request_id.unwrap()), &mut rsp);
-            rsp.push(0x12);
-            prost::encoding::encode_varint(init.len() as u64, &mut rsp);
-            rsp.extend_from_slice(&init);
-            let mut down = vec![0x0a];
-            prost::encoding::encode_varint(rsp.len() as u64, &mut down);
-            down.extend_from_slice(&rsp);
+            let rsp = [varint(0x08, u64::from(req.request_id.unwrap())), bytes(0x12, &init)].concat();
+            let down = bytes(0x0a, &rsp);
             let mut framed = (down.len() as u32).to_be_bytes().to_vec();
             framed.extend_from_slice(&down);
             // Split across two pushes, like large lists are.

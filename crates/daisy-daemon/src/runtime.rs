@@ -1,35 +1,14 @@
-//! Zero-Connect mode (`daisy-daemon setup`): a minimal Ubisoft runtime folder, by default
-//! `%ProgramFiles%\Daisy\runtime\` (admin-only; see [`machine_root`]), that holds `upc.exe` (= daisy-daemon) and only
-//! the genuine, signed Ubisoft runtime files games load ([`RUNTIME_FILES`]). It never holds UplayWebCore, libcef/Chromium, the services or the installer.
-//! The launcher's `InstallDir` is then switched to that folder, so games load the UPC API from it and start our
-//! `upc.exe`.
+//! Zero-Connect mode (`daisy-daemon setup`): a minimal Ubisoft runtime folder (default `%ProgramFiles%\Daisy\runtime`,
+//! admin-only) holding `upc.exe` (= daisy-daemon) and only the genuine, signed runtime files games load
+//! ([`RUNTIME_FILES`]), with the launcher's `InstallDir` switched to it. See `docs/protocol.md`.
 //!
-//! Where the files come from ([`Source`]):
-//! - `local`: copied (read-only) from an existing Ubisoft Connect install;
-//! - `cdn`: fetched from Ubisoft's own public CDN, straight out of the official `UbisoftConnectInstaller.exe`
-//!   ([`INSTALLER_URL`]), file by file with HTTP range requests (about 9 MB of compressed data instead of the
-//!   263 MB installer). Daisy never ships or mirrors Ubisoft binaries itself. That installer is a non-solid NSIS
-//!   archive (see [`nsis`] and `docs/protocol.md`).
-//!
-//! Every file is checked before it goes into place:
-//! - executables and DLLs need a valid Authenticode signature from their expected signer ([`SignatureCheck`]);
-//! - a local copy must match its source's size and SHA1;
-//! - a CDN file must inflate to exactly its stream's end.
-//!
-//! What was staged (sizes and SHA1s) goes into [`RUNTIME_MANIFEST`]; `setup --status` re-hashes the files against it.
-//!
-//! The registry switch can be undone completely. Before `InstallDir` is first changed, its original value (or the
-//! fact that there was none) goes into `%ProgramFiles%\Daisy\runtime-backup.json`, which later runs never overwrite.
-//! `setup --restore` puts the original value back and only then deletes the backup.
-//!
-//! `upc_r2_loader64.dll` (which games ship) reads only `HKEY_LOCAL_MACHINE\SOFTWARE\Ubisoft\Launcher\InstallDir` in
-//! the 32-bit view (`KEY_READ | KEY_WOW64_32KEY`, i.e. `WOW6432Node`). There is no per-user (HKCU) fallback, so
-//! switching it needs an elevated process ([`RuntimeError::NeedsElevation`]). `setup` checks that first, before
-//! downloading or writing anything. It also refuses a `--dir` that is (or is inside) the Ubisoft Connect folder or that
-//! holds somebody else's `upc.exe` ([`RuntimeError::WouldClobber`]).
-//!
-//! The registry, the HTTP fetcher and the signature check are traits, so tests never touch the real registry, the
-//! network or the real Ubisoft Connect install.
+//! - Files come from an existing Ubisoft Connect install (`local`, read-only) or straight out of the official installer
+//!   on Ubisoft's CDN (`cdn`, HTTPS range requests into the non-solid NSIS archive; Daisy never ships Ubisoft binaries).
+//! - Every file is checked before it goes into place: Authenticode signer, source size + SHA1 (local), exact deflate
+//!   end (cdn). What was staged goes into [`RUNTIME_MANIFEST`].
+//! - The original `InstallDir` is backed up once (`create_new`, never overwritten); `--restore` puts it back.
+//! - Games' loaders read only `HKLM` (32-bit view), so `setup` needs elevation and checks that before downloading.
+//! - Registry, fetcher and signature check are traits: tests never touch the real registry, network or install.
 
 use std::fmt;
 use std::fs;
@@ -57,13 +36,9 @@ pub const RUNTIME_DIR_NAME: &str = "runtime";
 /// The backup of the original `InstallDir`, under [`machine_root`] next to the runtime.
 pub const BACKUP_FILE: &str = "runtime-backup.json";
 
-/// Where the runtime and its backup live: `%ProgramFiles%\Daisy` (64-bit Program Files, `ProgramW6432`, even from a
-/// 32-bit build). `HKLM\…\InstallDir` is machine-wide and elevated games (anti-cheat included) load DLLs from it, so
-/// the folder must not be writable without elevation: Program Files' inherited ACL (Administrators/SYSTEM/
-/// TrustedInstaller write, Users read + execute) gives exactly that, with no ACL code of ours. Keeping the backup there
-/// too means an unelevated program can't plant the value `--restore` writes back, and `--status`/`--restore` find it
-/// from any token (elevated or not, any admin account). `DAISY_RUNTIME_ROOT` overrides it (development).
-/// `var` reads an environment variable.
+/// Where the runtime and its backup live: `%ProgramFiles%\Daisy` (64-bit Program Files, `ProgramW6432`), whose
+/// inherited ACL keeps it admin-only, so no unelevated program can swap DLLs elevated games load or plant the value
+/// `--restore` writes back. `DAISY_RUNTIME_ROOT` overrides it (development). `var` reads an environment variable.
 pub fn machine_root(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     var("DAISY_RUNTIME_ROOT")
         .map(PathBuf::from)
@@ -95,13 +70,8 @@ const fn ubi(name: &'static str, role: &'static str) -> RuntimeFile {
     RuntimeFile { name, signer: Some(UBISOFT_SIGNER), role }
 }
 
-/// The minimal runtime, from the loaders and the PE import tables (December 2026, launcher 13423). The `uplay_*`,
-/// `ubiorbitapi_*` and `uplay_aux_*` DLLs import only system DLLs (`KERNEL32`, `USER32`, `ADVAPI32`, `SHELL32`).
-/// `UbisoftGameLauncher*.exe` also import `discord-rpc.*.dll` and `steam_api*.dll`, so they are here too. There is no
-/// MSVC runtime or OpenSSL among the imports (everything is statically linked). Left out on purpose: `upc.exe` (ours
-/// replaces it), `UplayWebCore.exe`, `libcef.dll` and the rest of Chromium, `UplayService.exe`,
-/// `UpcElevationService.exe`, `UplayCrashReporter.exe`, `overlay*.dll` (Ubisoft's in-game overlay; Daisy has its own),
-/// the GL/Vulkan DLLs and the installer/uninstaller.
+/// The minimal runtime, from the loaders and the PE import tables (launcher 13423; see `docs/protocol.md`). No
+/// Chromium, services, overlay or installer, and no `upc.exe` (ours replaces it).
 pub const RUNTIME_FILES: &[RuntimeFile] = &[
     ubi("uplay_r264.dll", "UPC API r2, 64-bit (upc_r2_loader64.dll loads <InstallDir>\\uplay_r264.dll)"),
     ubi("uplay_r2.dll", "UPC API r2, 32-bit (upc_r2_loader.dll)"),
@@ -120,13 +90,9 @@ pub const RUNTIME_FILES: &[RuntimeFile] = &[
     RuntimeFile { name: "version.txt", signer: None, role: "launcher build number (e.g. 13423)" },
 ];
 
-// ---------------------------------------------------------------------------------------------------------------
-// Errors
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
-    /// Writing `HKLM` (or the admin-only runtime folder) was refused: run from an elevated terminal. `action` says
-    /// what, e.g. `writing HKLM\…\InstallDir`.
+    /// Writing `HKLM` (or the admin-only runtime folder) was refused. `action` says what.
     NeedsElevation { action: String },
     /// `--dir` names the Ubisoft Connect folder (or one inside it), or a folder holding some other `upc.exe`.
     WouldClobber(String),
@@ -214,15 +180,16 @@ fn io_err(path: &Path, e: io::Error) -> RuntimeError {
 }
 
 fn registry_err(action: &'static str, e: io::Error) -> RuntimeError {
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        RuntimeError::NeedsElevation { action: format!("{action} {LAUNCHER_KEY_DISPLAY}\\{INSTALL_DIR_VALUE}") }
-    } else {
-        RuntimeError::Registry(format!("{action} {LAUNCHER_KEY_DISPLAY}\\{INSTALL_DIR_VALUE}: {e}"))
+    let what = format!("{action} {LAUNCHER_KEY_DISPLAY}\\{INSTALL_DIR_VALUE}");
+    match e.kind() {
+        io::ErrorKind::PermissionDenied => RuntimeError::NeedsElevation { action: what },
+        _ => RuntimeError::Registry(format!("{what}: {e}")),
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Traits: registry, HTTP, signatures
+fn unsafe_link(p: &Path) -> RuntimeError {
+    RuntimeError::UnsafePath(format!("{} is a symlink or junction", p.display()))
+}
 
 /// `HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\InstallDir`.
 pub trait LauncherKey: Send + Sync {
@@ -231,8 +198,7 @@ pub trait LauncherKey: Send + Sync {
     fn write_install_dir(&self, value: &str) -> io::Result<()>;
     /// Remove the value (restoring "there was none"); a missing value is fine.
     fn delete_install_dir(&self) -> io::Result<()>;
-    /// Whether this process may write the value (without writing anything): `PermissionDenied` when it isn't
-    /// elevated. `setup` asks before downloading anything.
+    /// Whether this process may write the value (without writing anything): `PermissionDenied` when not elevated.
     fn check_write_access(&self) -> io::Result<()>;
 }
 
@@ -260,9 +226,7 @@ impl MemoryLauncherKey {
     }
 
     fn set(&self, v: Option<String>) -> io::Result<()> {
-        if self.deny_writes {
-            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-        }
+        self.check_write_access()?;
         *self.value.lock().unwrap_or_else(|e| e.into_inner()) = v;
         *self.writes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(())
@@ -308,15 +272,14 @@ impl LauncherKey for WindowsLauncherKey {
     }
 }
 
-/// `len` bytes of `url` from `offset` (an HTTP range request). Fewer only when the file ends sooner (as HTTP clips a
-/// range at the end of the file); callers that need an exact length check it.
+/// `len` bytes of `url` from `offset` (an HTTP range request); fewer only when the file ends sooner.
 #[async_trait::async_trait]
 pub trait RangeFetcher: Send + Sync {
     async fn fetch(&self, url: &str, offset: u64, len: u64) -> Result<Vec<u8>, RuntimeError>;
 }
 
-/// HTTPS range requests. A server that ignores `Range` (answers 200) is refused rather than read to the end. HTTPS
-/// only, redirects included: a redirect to `http://` fails instead of downgrading.
+/// HTTPS range requests (redirects included: no downgrade to `http://`). A server that ignores `Range` (answers 200)
+/// is refused rather than read to the end; the served range is checked against `Content-Range`.
 pub struct HttpRangeFetcher {
     /// No fallback to a default client if building fails: that one would allow plain HTTP.
     http: Result<reqwest::Client, String>,
@@ -486,11 +449,7 @@ impl SignatureCheck for Authenticode {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// NSIS
-
-/// Just enough NSIS 3 to find files in the official installer: Unicode strings, a zlib-compressed (raw deflate),
-/// non-solid archive. See `docs/protocol.md`.
+/// Just enough NSIS 3 to find files in the official installer (Unicode, non-solid raw deflate). See `docs/protocol.md`.
 pub mod nsis {
     /// The `firstheader` signature after the 4-byte flags.
     pub const SIGNATURE: &[u8; 16] = b"\xEF\xBE\xAD\xDENullsoftInst";
@@ -717,9 +676,6 @@ pub async fn fetch_installer_file(
     inflate_exact(&raw, MAX_RUNTIME_FILE).map_err(|problem| RuntimeError::Integrity { file: name.into(), problem })
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Backup, manifest, status
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
     pub format: u32,
@@ -806,21 +762,20 @@ fn sha1_hex(data: &[u8]) -> String {
     hex(&sha1_smol::Sha1::from(data).digest().bytes())
 }
 
+/// Size and SHA1 of the file at `path`.
 fn file_sha1(path: &Path) -> io::Result<(u64, String)> {
     use std::io::Read;
     let mut f = fs::File::open(path)?;
-    let mut h = sha1_smol::Sha1::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut n = 0u64;
+    let (mut h, mut buf, mut n) = (sha1_smol::Sha1::new(), vec![0u8; 256 * 1024], 0u64);
     loop {
-        let r = f.read(&mut buf)?;
-        if r == 0 {
-            break;
+        match f.read(&mut buf)? {
+            0 => return Ok((n, hex(&h.digest().bytes()))),
+            r => {
+                h.update(&buf[..r]);
+                n += r as u64;
+            }
         }
-        h.update(&buf[..r]);
-        n += r as u64;
     }
-    Ok((n, hex(&h.digest().bytes())))
 }
 
 /// Same directory? (Case-insensitive, `/` = `\`, trailing separators ignored.)
@@ -874,12 +829,9 @@ pub fn check_runtime(dir: &Path) -> (Option<RuntimeManifest>, Vec<FileStatus>) {
         };
         out.push(FileStatus { name: rf.name.into(), ok: problem.is_none(), problem });
     }
-    let upc = dir.join(UPC_EXE);
-    out.push(FileStatus {
-        name: UPC_EXE.into(),
-        ok: upc.is_file(),
-        problem: (!upc.is_file()).then(|| "missing (daisy-daemon is copied here as upc.exe)".to_string()),
-    });
+    let ok = dir.join(UPC_EXE).is_file();
+    let problem = (!ok).then(|| "missing (daisy-daemon is copied here as upc.exe)".to_string());
+    out.push(FileStatus { name: UPC_EXE.into(), ok, problem });
     (manifest, out)
 }
 
@@ -908,8 +860,8 @@ pub fn is_runtime_dir(dir: &Path) -> bool {
     dir.join(RUNTIME_MANIFEST).is_file()
 }
 
-/// The Ubisoft Connect folder: what `InstallDir` named before Daisy switched it (from the backup), else `InstallDir`
-/// now unless that is a Daisy runtime. For finding existing saves, and the files `--source local` copies.
+/// The Ubisoft Connect folder: the backup's original `InstallDir`, else `InstallDir` now unless that is a Daisy
+/// runtime. Where existing saves are, and what `--source local` copies.
 pub fn original_launcher_dir(current: Option<&str>, backup: Option<&Backup>) -> Option<PathBuf> {
     if let Some(b) = backup {
         return b.original.as_deref().and_then(crate::games::normalize_install_dir);
@@ -917,13 +869,9 @@ pub fn original_launcher_dir(current: Option<&str>, backup: Option<&Backup>) -> 
     current.and_then(crate::games::normalize_install_dir).filter(|d| !is_runtime_dir(d))
 }
 
-/// Where launcher mode (`upc.exe` launched by a game) keeps `savegames/`:
-/// - `launcher_dir_env` (`DAISY_LAUNCHER_DIR`) if set;
-/// - running from a runtime folder (`exe_dir` has [`RUNTIME_MANIFEST`]): the original Ubisoft Connect folder if it
-///   has a `savegames` folder (existing progress carries on), else Daisy's per-user data directory
-///   (`%LOCALAPPDATA%\daisy`), so the admin-only runtime folder is never written by games and `run` and launcher mode
-///   agree;
-/// - otherwise (swapped in at the real `upc.exe` path by `upcswap`), next to the executable, like the real one.
+/// Where launcher mode (`upc.exe` launched by a game) keeps `savegames/`: `DAISY_LAUNCHER_DIR` if set; else, running
+/// from a runtime folder, the original Ubisoft Connect folder if it has `savegames` (progress carries on), else
+/// Daisy's per-user data directory (games never write the admin-only runtime); otherwise next to the executable.
 pub fn launcher_mode_save_root(
     launcher_dir_env: Option<PathBuf>,
     exe_dir: Option<PathBuf>,
@@ -941,9 +889,6 @@ pub fn launcher_mode_save_root(
         None => data_dir.or(exe_dir),
     }
 }
-
-// ---------------------------------------------------------------------------------------------------------------
-// Setup / restore
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -998,7 +943,7 @@ pub struct SetupReport {
 /// Refuse a runtime folder that is a symlink or junction (files written into it could land anywhere).
 fn check_dir(dir: &Path) -> Result<(), RuntimeError> {
     match fs::symlink_metadata(dir) {
-        Ok(m) if is_link(&m) => Err(RuntimeError::UnsafePath(format!("{} is a symlink or junction", dir.display()))),
+        Ok(m) if is_link(&m) => Err(unsafe_link(dir)),
         Ok(m) if !m.is_dir() => Err(RuntimeError::UnsafePath(format!("{} is not a folder", dir.display()))),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1075,12 +1020,8 @@ pub fn user_writable_warning(dir: &Path, user_dirs: &[PathBuf]) -> Option<String
 fn put_file(dir: &Path, name: &str, data: &[u8], verify: impl FnOnce(&Path) -> Result<(), RuntimeError>) -> Result<(), RuntimeError> {
     let part = dir.join(format!("{name}.part"));
     let fin = dir.join(name);
-    for p in [&part, &fin] {
-        if let Ok(m) = fs::symlink_metadata(p) {
-            if is_link(&m) {
-                return Err(RuntimeError::UnsafePath(format!("{} is a symlink or junction", p.display())));
-            }
-        }
+    if let Some(p) = [&part, &fin].into_iter().find(|p| fs::symlink_metadata(p).is_ok_and(|m| is_link(&m))) {
+        return Err(unsafe_link(p));
     }
     fs::write(&part, data).map_err(|e| io_err(&part, e))?;
     if let Err(e) = verify(&part) {
@@ -1115,11 +1056,40 @@ pub fn has_runtime_files(dir: &Path) -> bool {
     RUNTIME_FILES.iter().all(|f| dir.join(f.name).is_file())
 }
 
+/// Put one runtime file's `data` in place: its version (for `version.txt`), then `<name>.part`, re-read and checked
+/// against `data` when `recheck` (a local copy), then its signer; returns what goes into the manifest.
+fn stage_file(
+    dir: &Path,
+    rf: &RuntimeFile,
+    data: &[u8],
+    sig: &dyn SignatureCheck,
+    recheck: bool,
+    version: &mut String,
+) -> Result<StagedFile, RuntimeError> {
+    if rf.name.eq_ignore_ascii_case("version.txt") {
+        *version = parse_version(rf.name, data)?;
+    }
+    let (size, sha1) = (data.len() as u64, sha1_hex(data));
+    let mut signer = None;
+    put_file(dir, rf.name, data, |part| {
+        if recheck {
+            let (got_size, got) = file_sha1(part).map_err(|e| io_err(part, e))?;
+            if got_size != size || got != sha1 {
+                let problem = "copy differs from the source".into();
+                return Err(RuntimeError::Integrity { file: rf.name.into(), problem });
+            }
+        }
+        signer = check_signer(sig, rf, part)?;
+        Ok(())
+    })?;
+    Ok(StagedFile { name: rf.name.into(), size, sha1, signer })
+}
+
 /// Copy the runtime files out of a Ubisoft Connect folder (read-only there): size + SHA1 against the source, then
 /// the signature.
 fn stage_local(src: &Path, dir: &Path, sig: &dyn SignatureCheck) -> Result<(Vec<StagedFile>, String), RuntimeError> {
-    let mut staged = Vec::new();
     let mut version = String::new();
+    let mut staged = Vec::new();
     for rf in RUNTIME_FILES {
         let from = src.join(rf.name);
         let meta = fs::symlink_metadata(&from).map_err(|e| match e.kind() {
@@ -1133,23 +1103,10 @@ fn stage_local(src: &Path, dir: &Path, sig: &dyn SignatureCheck) -> Result<(Vec<
             return Err(RuntimeError::Integrity { file: rf.name.into(), problem: format!("{} bytes", meta.len()) });
         }
         let data = fs::read(&from).map_err(|e| io_err(&from, e))?;
-        let (src_size, sha1) = (data.len() as u64, sha1_hex(&data));
-        if src_size != meta.len() {
+        if data.len() as u64 != meta.len() {
             return Err(RuntimeError::Integrity { file: rf.name.into(), problem: "source changed while copying".into() });
         }
-        if rf.name.eq_ignore_ascii_case("version.txt") {
-            version = parse_version(rf.name, &data)?;
-        }
-        let mut signer = None;
-        put_file(dir, rf.name, &data, |part| {
-            let (size, got) = file_sha1(part).map_err(|e| io_err(part, e))?;
-            if size != src_size || got != sha1 {
-                return Err(RuntimeError::Integrity { file: rf.name.into(), problem: "copy differs from the source".into() });
-            }
-            signer = check_signer(sig, rf, part)?;
-            Ok(())
-        })?;
-        staged.push(StagedFile { name: rf.name.into(), size: src_size, sha1, signer });
+        staged.push(stage_file(dir, rf, &data, sig, true, &mut version)?);
     }
     Ok((staged, version))
 }
@@ -1158,23 +1115,15 @@ fn stage_local(src: &Path, dir: &Path, sig: &dyn SignatureCheck) -> Result<(Vec<
 async fn stage_cdn(env: &SetupEnv<'_>, dir: &Path) -> Result<(Vec<StagedFile>, String), RuntimeError> {
     let index = read_installer_index(env.fetcher, &env.installer_url).await?;
     tracing::info!(files = index.files.len(), "setup: read the Ubisoft Connect installer's file list");
-    let mut staged = Vec::new();
     let mut version = String::new();
+    let mut staged = Vec::new();
     for rf in RUNTIME_FILES {
         let data = fetch_installer_file(env.fetcher, &env.installer_url, &index, rf.name).await?;
-        if rf.name.eq_ignore_ascii_case("version.txt") {
-            version = parse_version(rf.name, &data)?;
-        } else if !data.starts_with(b"MZ") {
+        if !rf.name.eq_ignore_ascii_case("version.txt") && !data.starts_with(b"MZ") {
             return Err(RuntimeError::Integrity { file: rf.name.into(), problem: "not a Windows executable".into() });
         }
-        let sha1 = sha1_hex(&data);
-        let mut signer = None;
-        put_file(dir, rf.name, &data, |part| {
-            signer = check_signer(env.signatures, rf, part)?;
-            Ok(())
-        })?;
+        staged.push(stage_file(dir, rf, &data, env.signatures, false, &mut version)?);
         tracing::info!(file = rf.name, bytes = data.len(), "setup: staged from the CDN");
-        staged.push(StagedFile { name: rf.name.into(), size: data.len() as u64, sha1, signer });
     }
     Ok((staged, version))
 }
@@ -1237,26 +1186,16 @@ pub async fn setup(source: Source, runtime_dir: &Path, backup_path: &Path, env: 
         (None, Some(m.origin), m.version, Vec::new())
     } else {
         let local = original_dir.as_deref().filter(|d| has_runtime_files(d));
-        let used = match (source, local) {
-            (Source::Local, None) => {
-                return Err(RuntimeError::NoLocalLauncher(match &original_dir {
-                    Some(d) => format!("{} does not hold all the runtime files", d.display()),
-                    None => format!("{LAUNCHER_KEY_DISPLAY}\\{INSTALL_DIR_VALUE} names no Ubisoft Connect folder"),
-                }))
-            }
-            (Source::Local, Some(_)) | (Source::Auto, Some(_)) => Source::Local,
-            _ => Source::Cdn,
-        };
-        let (files, version, origin) = match used {
-            Source::Local => {
-                let src = local.expect("local source checked");
-                let (f, v) = stage_local(src, runtime_dir, env.signatures)?;
-                (f, v, src.display().to_string())
-            }
-            _ => {
-                let (f, v) = stage_cdn(env, runtime_dir).await?;
-                (f, v, env.installer_url.clone())
-            }
+        if source == Source::Local && local.is_none() {
+            return Err(RuntimeError::NoLocalLauncher(match &original_dir {
+                Some(d) => format!("{} does not hold all the runtime files", d.display()),
+                None => format!("{LAUNCHER_KEY_DISPLAY}\\{INSTALL_DIR_VALUE} names no Ubisoft Connect folder"),
+            }));
+        }
+        // `auto` prefers the local copy.
+        let (used, ((files, version), origin)) = match local.filter(|_| source != Source::Cdn) {
+            Some(src) => (Source::Local, (stage_local(src, runtime_dir, env.signatures)?, src.display().to_string())),
+            None => (Source::Cdn, (stage_cdn(env, runtime_dir).await?, env.installer_url.clone())),
         };
         let names = files.iter().map(|f| f.name.clone()).collect();
         let manifest = RuntimeManifest {

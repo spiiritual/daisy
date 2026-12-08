@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use daisy_app::data::{AvatarTint, Presence};
+use daisy_app::state::Corner;
 use gpui::{
     canvas, div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, Background, BoxShadow, Canvas,
     Div, FontWeight, Hsla, ObjectFit, SharedString, Stateful, StyledImage, TransformationMatrix,
@@ -29,32 +30,28 @@ pub fn hex(c: u32) -> Hsla {
     rgb(c).into()
 }
 pub fn hexa(c: u32, a: f32) -> Hsla {
-    let mut h: Hsla = rgb(c).into();
-    h.a = a;
-    h
+    Hsla { a, ..hex(c) }
 }
 
 /// `--acc`: the gold accent.
-pub const ACC: u32 = 0xE5C46B;
 pub fn acc() -> Hsla {
-    hex(ACC)
+    hex(0xE5C46B)
 }
 pub fn acc_a(a: f32) -> Hsla {
-    hexa(ACC, a)
+    hexa(0xE5C46B, a)
 }
 /// Body text.
 pub fn fg() -> Hsla {
     hex(0xECEDEF)
 }
-/// Bright text (`#F2F2F3`).
+/// Bright text.
 pub fn fg_hi() -> Hsla {
     hex(0xF2F2F3)
 }
-/// `--t2`
+/// `--t2` / `--t3`: secondary and tertiary text.
 pub fn t2() -> Hsla {
     wa(0.5)
 }
-/// `--t3`
 pub fn t3() -> Hsla {
     wa(0.36)
 }
@@ -64,55 +61,33 @@ pub fn hair() -> Hsla {
 }
 /// `--card`: opaque panel background.
 pub const CARD: u32 = 0x0E1014;
-/// `.surf` background (`rgba(17,18,20,.955)`).
-pub fn surf_bg() -> Hsla {
-    hexa(0x111214, 0.955)
-}
 /// Popover / tooltip background.
 pub const POP: u32 = 0x18191C;
 pub const ONLINE: u32 = 0x46C287;
-pub const AWAY: u32 = 0xD4A84B;
-pub const DND: u32 = 0xD86A5F;
 
-/// `.surf` drop shadows (the 1px ring is drawn as a border, the top highlight as an inset shadow).
-pub fn surf_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(1.), wa(0.045)).inset(),
-        BoxShadow::new(px(0.), px(24.), ba(0.5)).blur_radius(px(60.)),
-        BoxShadow::new(px(0.), px(4.), ba(0.25)).blur_radius(px(14.)),
-    ]
+pub fn shadow(y: f32, a: f32, blur: f32) -> BoxShadow {
+    BoxShadow::new(px(0.), px(y), ba(a)).blur_radius(px(blur))
 }
-/// `.card.front`: a slightly deeper shadow for the front-most panel.
-pub fn front_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(1.), wa(0.045)).inset(),
-        BoxShadow::new(px(0.), px(28.), ba(0.55)).blur_radius(px(70.)),
-        BoxShadow::new(px(0.), px(4.), ba(0.25)).blur_radius(px(14.)),
-    ]
-}
-pub fn pop_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow::new(px(0.), px(28.), ba(0.6)).blur_radius(px(70.)),
-        BoxShadow::new(px(0.), px(6.), ba(0.3)).blur_radius(px(16.)),
-    ]
+/// `.surf` shadows (the 1px ring is a border, the top highlight an inset shadow); `.card.front` is a little deeper.
+pub fn card_shadow(front: bool) -> Vec<BoxShadow> {
+    let (y, a, blur) = if front { (28., 0.55, 70.) } else { (24., 0.5, 60.) };
+    vec![BoxShadow::new(px(0.), px(1.), wa(0.045)).inset(), shadow(y, a, blur), shadow(4., 0.25, 14.)]
 }
 
 /// A `.surf` box: translucent dark fill, hairline ring, soft shadow.
 pub fn surf() -> Div {
-    div().bg(surf_bg()).border_1().border_color(wa(0.08)).shadow(surf_shadow())
+    div().bg(hexa(0x111214, 0.955)).border_1().border_color(wa(0.08)).shadow(card_shadow(false))
 }
 
-pub fn tint_bg(t: AvatarTint) -> Background {
-    let (a, b) = match t {
-        AvatarTint::Moss => (0x4a5a52, 0x27302b),
-        AvatarTint::Plum => (0x4f4760, 0x2a2533),
-        AvatarTint::Slate => (0x3e5168, 0x212b38),
-        AvatarTint::Clay => (0x66544a, 0x362c26),
-        AvatarTint::Olive => (0x5c5a48, 0x302f25),
-        AvatarTint::Steel => (0x4a4d55, 0x26282d),
-        AvatarTint::Me => (0x6b6f7a, 0x3a3d45),
-    };
-    gradient(a, b)
+/// Layout shorthands: a centred flex box, a vertically centred row with `gap`, a column.
+pub fn center() -> Div {
+    div().flex().items_center().justify_center()
+}
+pub fn hbox(gap: f32) -> Div {
+    div().flex().items_center().gap(px(gap))
+}
+pub fn vbox() -> Div {
+    div().flex().flex_col()
 }
 
 pub fn gradient(a: u32, b: u32) -> Background {
@@ -124,72 +99,59 @@ pub fn presence_dot(p: Presence, size: f32, ring: Hsla, ring_w: f32) -> Div {
     let d = div().size(px(size)).rounded_full().border(px(ring_w)).border_color(ring);
     match p {
         Presence::Online => d.bg(hex(ONLINE)),
-        Presence::Away => d.bg(hex(AWAY)),
-        Presence::DoNotDisturb => d.bg(hex(DND)),
+        Presence::Away => d.bg(hex(0xD4A84B)),
+        Presence::DoNotDisturb => d.bg(hex(0xD86A5F)),
         // Hollow: an inner 1.5px ring inside the outer ring.
-        Presence::Invisible | Presence::Offline => d.bg(ring).child(
-            div()
-                .size_full()
-                .rounded_full()
-                .border(px(1.5))
-                .border_color(hex(if p == Presence::Invisible { 0x8a8d93 } else { 0x6b6e75 })),
-        ),
+        Presence::Invisible | Presence::Offline => {
+            let c = if p == Presence::Invisible { 0x8a8d93 } else { 0x6b6e75 };
+            d.bg(ring).child(div().size_full().rounded_full().border(px(1.5)).border_color(hex(c)))
+        }
     }
 }
 
-/// Corner radius of the crisp-square avatars (`.av`).
-pub const AVATAR_RADIUS: f32 = 4.0;
+/// Places a layer on the avatar frame's outer edge (layers inside the 1px border are laid out from the padding box).
+fn on_frame<E: Styled>(e: E, size: f32) -> E {
+    e.absolute().top(px(-1.)).left(px(-1.)).size(px(size)).rounded(px(4.))
+}
 
-/// A crisp 4px-rounded square avatar with an optional round presence dot, ringed in `ring` (the surface behind it),
-/// nestled over the bottom-right corner.
-///
-/// `pic` is the profile picture's cached file ([`daisy_app::avatars`]). It fills the frame (cover, 4px corners) under
-/// the frame's hairline and the dot. The tinted initial tile underneath shows whenever there is no picture: none
-/// cached, still decoding, or undecodable.
+/// A crisp 4px-rounded square avatar: the cached profile picture `pic` (cover) over a tinted initial tile, which shows
+/// whenever there is no picture (none cached, decoding, undecodable); plus an optional round presence dot, ringed in
+/// `ring` (the surface behind it), over the bottom-right corner.
 pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence>, ring: Hsla, pic: Option<Arc<Path>>) -> Div {
     let initial: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
-    let dot = if size >= 30.0 { 9.0 } else { 8.0 };
-    let ring_w = if size >= 30.0 { 2.5 } else { 2.0 };
-    // Layers inside the 1px border are laid out from the padding box; -1px puts them on the frame's outer edge.
-    let frame = || div().absolute().top(px(-1.)).left(px(-1.)).size(px(size)).rounded(px(AVATAR_RADIUS));
-    div()
+    let (a, b) = match tint {
+        AvatarTint::Moss => (0x4a5a52, 0x27302b),
+        AvatarTint::Plum => (0x4f4760, 0x2a2533),
+        AvatarTint::Slate => (0x3e5168, 0x212b38),
+        AvatarTint::Clay => (0x66544a, 0x362c26),
+        AvatarTint::Olive => (0x5c5a48, 0x302f25),
+        AvatarTint::Steel => (0x4a4d55, 0x26282d),
+        AvatarTint::Me => (0x6b6f7a, 0x3a3d45),
+    };
+    let (dot, ring_w) = if size >= 30.0 { (9.0, 2.5) } else { (8.0, 2.0) };
+    center()
         .relative()
         .flex_none()
         .size(px(size))
-        .rounded(px(AVATAR_RADIUS))
-        .bg(tint_bg(tint))
+        .rounded(px(4.))
+        .bg(gradient(a, b))
         .border_1()
         .border_color(wa(0.08))
-        .flex()
-        .items_center()
-        .justify_center()
         .text_color(wa(0.92))
         .text_size(px((size * 0.38).round()))
         .font_weight(W550)
         .child(initial)
         .when_some(pic, |d, path| {
-            d.child(
-                img(path)
-                    .absolute()
-                    .top(px(-1.))
-                    .left(px(-1.))
-                    .size(px(size))
-                    .rounded(px(AVATAR_RADIUS))
-                    .overflow_hidden()
-                    .object_fit(ObjectFit::Cover)
-                    // Nothing while decoding or on error: the initial tile shows through.
-                    .with_loading(|| div().into_any_element())
-                    .with_fallback(|| div().into_any_element()),
-            )
-            // The `.av` inset hairline, back on top of the photo.
-            .child(frame().border_1().border_color(wa(0.08)))
+            // Nothing while decoding or on error: the initial tile shows through. The `.av` hairline goes back on top.
+            let pic = img(path).overflow_hidden().object_fit(ObjectFit::Cover);
+            d.child(on_frame(pic, size).with_loading(|| div().into_any_element()).with_fallback(|| div().into_any_element()))
+                .child(on_frame(div(), size).border_1().border_color(wa(0.08)))
         })
         .when_some(presence, |d, p| {
-            // `.av .p { right: -2px; bottom: -2px }` from the avatar's outer edge; insets here are measured from
-            // inside the 1px border, and the ring is drawn outside the dot.
-            let total = dot + ring_w * 2.0;
+            // `.av .p { right: -2px; bottom: -2px }` from the outer edge; insets here start inside the 1px border, and
+            // the ring is drawn outside the dot.
             let inset = -3.0 - ring_w;
-            d.child(presence_dot(p, total, ring, ring_w).absolute().right(px(inset)).bottom(px(inset)))
+            d.child(presence_dot(p, dot + ring_w * 2.0, ring, ring_w).absolute().right(px(inset)).bottom(px(inset)))
         })
 }
 
@@ -283,24 +245,21 @@ pub fn icon(name: Icon, size: f32) -> Canvas<()> {
     icon_w(name, size, 1.6)
 }
 
-/// The official Daisy mark (`assets/soft-2.svg`: a soft scalloped six-petal bloom with a gold centre).
-///
-/// GPUI rasterises an SVG as a single-colour alpha mask, so the two colours are two vector layers stacked
-/// exactly: the white bloom (`assets/daisy-mark-bloom.svg`) and the `#E6C25A` centre (`assets/daisy-mark-center.svg`).
-/// Both are re-rasterised at the drawn size and scale factor, so the mark stays sharp at any DPI.
+/// The Daisy mark (Mark #2). GPUI rasterises an SVG as a one-colour alpha mask, so the white bloom and the `#E6C25A`
+/// centre are two exactly stacked layers, re-rasterised at the drawn size (sharp at any DPI).
 pub fn mark(size: f32) -> Div {
-    const BLOOM: &[u8] = include_bytes!("../../assets/daisy-mark-bloom.svg");
-    const CENTER: &[u8] = include_bytes!("../../assets/daisy-mark-center.svg");
+    let layer = |data: &'static [u8], color| svg().data(data).absolute().top_0().left_0().size(px(size)).text_color(hex(color));
     div()
         .relative()
         .flex_none()
         .size(px(size))
-        .child(svg().data(BLOOM).absolute().top_0().left_0().size(px(size)).text_color(hex(0xFFFFFF)))
-        .child(svg().data(CENTER).absolute().top_0().left_0().size(px(size)).text_color(hex(0xE6C25A)))
+        .child(layer(include_bytes!("../../assets/daisy-mark-bloom.svg"), 0xFFFFFF))
+        .child(layer(include_bytes!("../../assets/daisy-mark-center.svg"), 0xE6C25A))
 }
 
-/// The notification-corner glyph: a screen outline with the chosen corner filled.
-pub fn corner_glyph(top: bool, left: bool) -> Canvas<()> {
+/// The notification-corner glyph: a screen outline with corner `c` filled.
+pub fn corner_glyph(c: Corner) -> Canvas<()> {
+    let (top, left) = (c.is_top(), c.is_left());
     let x = if left { 2.6 } else { 8.4 };
     let y = if top { 2.6 } else { 6.4 };
     let src = format!(
@@ -327,28 +286,15 @@ pub enum Btn {
 
 /// `.btn`: 28px, crisp 6px corners.
 pub fn btn(id: impl Into<gpui::ElementId>, kind: Btn) -> Stateful<Div> {
-    let b = div()
-        .id(id)
-        .h(px(28.))
-        .px(px(12.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .text_size(px(12.5))
-        .font_weight(W550)
-        .whitespace_nowrap()
-        .rounded(px(6.));
+    let b = center().id(id).h(px(28.)).px(px(12.)).flex_none().gap(px(6.)).text_size(px(12.5)).font_weight(W550);
+    let b = b.whitespace_nowrap().rounded(px(6.));
     match kind {
         Btn::White => b.bg(hex(0xEDEDEF)).text_color(hex(0x0d0e10)).cursor_pointer().hover(|s| s.bg(hex(0xffffff))),
         Btn::Soft => b.bg(wa(0.065)).text_color(wa(0.88)).cursor_pointer().hover(|s| s.bg(wa(0.1))),
-        Btn::Quiet => b
-            .text_color(wa(0.66))
-            .border_1()
-            .border_color(wa(0.1))
-            .cursor_pointer()
-            .hover(|s| s.text_color(hex(0xffffff)).bg(wa(0.05))),
+        Btn::Quiet => {
+            let b = b.text_color(wa(0.66)).border_1().border_color(wa(0.1)).cursor_pointer();
+            b.hover(|s| s.text_color(hex(0xffffff)).bg(wa(0.05)))
+        }
         Btn::Ghost => b.text_color(wa(0.55)).cursor_pointer().hover(|s| s.text_color(hex(0xffffff))),
         Btn::Ok => b.text_color(acc()).bg(acc_a(0.1)),
         Btn::Disabled => b.text_color(t3()).border_1().border_color(wa(0.06)),
@@ -357,14 +303,11 @@ pub fn btn(id: impl Into<gpui::ElementId>, kind: Btn) -> Stateful<Div> {
 
 /// `.ib`: a square icon button.
 pub fn icon_btn(id: impl Into<gpui::ElementId>, name: Icon, icon_size: f32, size: f32) -> Stateful<Div> {
-    div()
+    center()
         .id(id)
         .size(px(size))
         .flex_none()
         .rounded(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
         .text_color(wa(0.5))
         .cursor_pointer()
         .hover(|s| s.bg(wa(0.07)).text_color(hex(0xffffff)))
@@ -375,26 +318,18 @@ pub fn icon_btn(id: impl Into<gpui::ElementId>, name: Icon, icon_size: f32, size
 pub fn spinner(size: f32) -> Div {
     const TRACK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><circle cx="6" cy="6" r="5.25" fill="none" stroke="#000" stroke-width="1.5"/></svg>"##;
     const ARC: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M6 .75A5.25 5.25 0 0 1 11.25 6" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round"/></svg>"##;
+    let spin = gpui::TimedTransformation::rotation(std::time::Duration::from_millis(700), gpui::Transformation::default());
     div()
         .relative()
         .flex_none()
         .size(px(size))
         .child(svg().data(TRACK).absolute().size(px(size)).text_color(acc_a(0.25)))
-        .child(
-            svg()
-                .data(ARC)
-                .absolute()
-                .size(px(size))
-                .text_color(acc())
-                .with_timed_transformation(gpui::TimedTransformation::rotation(
-                    std::time::Duration::from_millis(700),
-                    gpui::Transformation::default(),
-                )),
-        )
+        .child(svg().data(ARC).absolute().size(px(size)).text_color(acc()).with_timed_transformation(spin))
 }
 
 /// `.sw`: a 30×18 toggle switch.
 pub fn switch(on: bool) -> Div {
+    let knob = div().absolute().top(px(2.)).left(px(if on { 14. } else { 2. })).size(px(14.)).rounded(px(2.5));
     div()
         .relative()
         .flex_none()
@@ -402,38 +337,22 @@ pub fn switch(on: bool) -> Div {
         .h(px(18.))
         .rounded(px(4.))
         .bg(if on { hex(0xEDEDEF) } else { wa(0.12) })
-        .child(
-            div()
-                .absolute()
-                .top(px(2.))
-                .left(px(if on { 14. } else { 2. }))
-                .size(px(14.))
-                .rounded(px(2.5))
-                .bg(if on { hex(0x111111) } else { wa(0.7) }),
-        )
+        .child(knob.bg(if on { hex(0x111111) } else { wa(0.7) }))
 }
 
 /// `.bar`: a thin 3px progress bar.
 pub fn progress(fraction: f32, fill: Hsla) -> Div {
-    div()
-        .h(px(3.))
-        .w_full()
-        .rounded(px(3.))
-        .bg(wa(0.08))
-        .overflow_hidden()
-        .child(div().h_full().w(gpui::relative(fraction.clamp(0.0, 1.0))).rounded(px(3.)).bg(fill))
+    let bar = div().h_full().w(gpui::relative(fraction.clamp(0.0, 1.0))).rounded(px(3.)).bg(fill);
+    div().h(px(3.)).w_full().rounded(px(3.)).bg(wa(0.08)).overflow_hidden().child(bar)
 }
 
 /// `.count`: a small number chip (gold with `accent`).
 pub fn count(n: u32, accent: bool) -> Div {
-    div()
+    center()
         .h(px(16.))
         .min_w(px(16.))
         .px(px(5.))
         .rounded(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
         .text_size(px(10.5))
         .font_weight(W600)
         .bg(if accent { acc_a(0.16) } else { wa(0.1) })
@@ -448,75 +367,50 @@ pub fn badge() -> Div {
 
 /// `.kb`: a key cap label.
 pub fn kb(label: impl Into<SharedString>, h: f32, size: f32) -> Div {
-    div()
-        .h(px(h))
-        .px(px(6.))
-        .rounded(px(4.))
-        .bg(wa(0.07))
-        .text_color(wa(0.6))
-        .text_size(px(size))
-        .flex()
-        .items_center()
-        .whitespace_nowrap()
-        .child(label.into())
+    let d = div().flex().items_center().h(px(h)).px(px(6.)).rounded(px(4.)).bg(wa(0.07)).text_color(wa(0.6));
+    d.text_size(px(size)).whitespace_nowrap().child(label.into())
 }
 
 /// `.tag.gold` / `.tag.dim`.
 pub fn tag(gold: bool) -> Div {
-    div()
+    hbox(4.)
         .h(px(22.))
         .px(px(8.))
         .rounded(px(5.))
-        .flex()
         .flex_none()
-        .items_center()
-        .gap(px(4.))
         .text_size(px(11.))
         .font_weight(W550)
         .whitespace_nowrap()
-        .when(gold, |d| d.text_color(acc()).bg(acc_a(0.12)))
-        .when(!gold, |d| d.text_color(t2()).bg(wa(0.06)))
+        .text_color(if gold { acc() } else { t2() })
+        .bg(if gold { acc_a(0.12) } else { wa(0.06) })
 }
 
 /// `.thumb`: a 34px 6px-rounded tile with an icon (gold for earned/free things).
 pub fn thumb(name: Icon, icon_size: f32, gold: bool, dim: bool) -> Div {
-    let d = div().size(px(34.)).flex_none().rounded(px(6.)).flex().items_center().justify_center();
+    let d = center().size(px(34.)).flex_none().rounded(px(6.)).border_1();
     let d = if gold {
-        d.bg(gradient(0x3a3324, 0x1c1a15)).border_1().border_color(acc_a(0.18)).text_color(acc())
+        d.bg(gradient(0x3a3324, 0x1c1a15)).border_color(acc_a(0.18)).text_color(acc())
     } else {
-        d.bg(gradient(0x2a2c31, 0x18191c)).border_1().border_color(wa(0.07)).text_color(if dim { wa(0.3) } else { wa(0.55) })
+        d.bg(gradient(0x2a2c31, 0x18191c)).border_color(wa(0.07)).text_color(if dim { wa(0.3) } else { wa(0.55) })
     };
     d.child(icon(name, icon_size))
 }
 
 /// `.sec`: a small section label.
 pub fn sec(label: impl Into<SharedString>) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(7.))
-        .text_size(px(11.5))
-        .font_weight(W500)
-        .text_color(t3())
-        .mt(px(16.))
-        .mb(px(4.))
-        .mx(px(10.))
-        .child(label.into())
+    let d = hbox(7.).text_size(px(11.5)).font_weight(W500).text_color(t3());
+    d.mt(px(16.)).mb(px(4.)).mx(px(10.)).child(label.into())
 }
 
-/// `.hr`-style divider line.
-pub fn hairline_v(h: f32) -> Div {
-    div().w(px(1.)).h(px(h)).bg(hair()).mx(px(8.))
+/// `.t1` / `.t2`: a primary and a secondary text line.
+pub fn t1(title: impl IntoElement) -> Div {
+    div().text_size(px(13.5)).font_weight(W500).child(title)
 }
-
-/// Primary + secondary text lines (`.t1` / `.t2`).
+pub fn t2_line(sub: impl IntoElement) -> Div {
+    div().text_size(px(12.)).text_color(t2()).mt(px(1.)).child(sub)
+}
 pub fn two_lines(title: impl IntoElement, sub: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .child(div().text_size(px(13.5)).font_weight(W500).child(title))
-        .child(div().text_size(px(12.)).text_color(t2()).mt(px(1.)).truncate().child(sub))
+    vbox().min_w_0().child(t1(title)).child(t2_line(sub).truncate())
 }
 
 pub fn spacer() -> Div {

@@ -31,7 +31,6 @@ serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 daisy-ipc = { path = "../daisy-ipc" }
-upcswap = { path = "../upcswap" }
 # The one-time `login` window: bindings for the system's Edge WebView2 Runtime (the loader is linked statically).
 webview2-com = "0.39"
 
@@ -39,6 +38,7 @@ webview2-com = "0.39"
 version = "0.62"
 features = [
     "Win32_Foundation",
+    # WNDCLASSW (its hbrBackground) needs it.
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
@@ -60,11 +60,9 @@ features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
-    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
-    "Win32_UI_Input_KeyboardAndMouse",
 ]
 
 [dev-dependencies]

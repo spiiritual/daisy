@@ -1,12 +1,6 @@
-//! The Ubisoft CDN: manifests and slice blobs over HTTP(S), with mirror failover, retries and integrity checks.
-//!
-//! A slice goes through three checks before a byte of it is written: the blob's size against `Slice.downloadSize`,
-//! its SHA1 against `Slice.downloadSha1`, and, once decompressed (`Manifest.compressionMethod`: Zstd for UNO, also
-//! Deflate; Lzham is refused), the SHA1 of the data against `File.slices[i]`. A blob that fails any check is fetched
-//! again (another mirror first). Every read is bounded: by `downloadSize` when the manifest gives it, else by
-//! [`MAX_SLICE_BYTES`].
-//!
-//! The URLs are signed (their query is the token): they are never logged.
+//! The Ubisoft CDN: manifests and slice blobs with mirror failover, retries and integrity checks ([`check_slice`]:
+//! blob size and SHA1, bounded decompression, slice SHA1). Every read is bounded. The URLs are signed (their query is
+//! the token): they are never logged.
 
 use std::fmt;
 use std::io::Read;
@@ -74,7 +68,7 @@ pub struct SliceSpec {
     pub compression: Option<CompressionMethod>,
 }
 
-fn sha1(data: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1(data: &[u8]) -> [u8; 20] {
     sha1_smol::Sha1::from(data).digest().bytes()
 }
 
@@ -219,10 +213,9 @@ impl CdnClient {
         }
         let mut last = CdnError::NoMirrors;
         for attempt in 0..self.attempts {
-            let blob = self.get(urls, limit).await?;
-            let spec2 = spec.clone();
+            let (blob, spec) = (self.get(urls, limit).await?, spec.clone());
             // Hashing and decompressing are CPU work: off the async threads.
-            let checked = tokio::task::spawn_blocking(move || check_slice(&spec2, &blob))
+            let checked = tokio::task::spawn_blocking(move || check_slice(&spec, &blob))
                 .await
                 .map_err(|e| CdnError::Decompress(format!("worker: {e}")))?;
             match checked {

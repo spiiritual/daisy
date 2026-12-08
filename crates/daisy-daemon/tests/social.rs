@@ -16,7 +16,7 @@ use daisy_daemon::handler::{handle_control, handle_ipc, AppState, StubAvatarProv
 use daisy_daemon::profiles::{ProfileLookup, ProfileMatch};
 use daisy_daemon::proto::{InitReq, IpcReq, IpcRsp};
 use daisy_daemon::social::{DllGameSession, FriendSelectionFilter, IpcFriendsReq, SetGameSessionReq, ShowFriendSelectionUiReq};
-use daisy_ipc::{DaemonEvent, PickerPurpose, UiCommand};
+use daisy_ipc::{DaemonEvent, FriendPicker, GameInviteInfo, PickerPurpose, UiCommand};
 use prost::Message;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf};
 use tokio::sync::mpsc;
@@ -128,13 +128,8 @@ async fn setup(with_profiles: bool) -> Setup {
     let fake = Arc::new(FakeFriends::default());
     friends::spawn(state.clone(), fake.clone());
     state.set_session(AccountSession { profile_id: "me".into(), display_name: "spiiritual".into(), ..Default::default() });
-    for _ in 0..500 {
-        if state.friends().connected() && fake.events.lock().unwrap().is_some() {
-            return Setup { state, friends: fake };
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("friends never connected");
+    assert!(eventually(|| state.friends().connected() && fake.events.lock().unwrap().is_some()).await, "friends never connected");
+    Setup { state, friends: fake }
 }
 
 /// An overlay on the control pipe.
@@ -166,6 +161,22 @@ impl Ui {
                 return t;
             }
         }
+    }
+
+    async fn picker(&mut self) -> FriendPicker {
+        self.wait_for(|e| match e {
+            DaemonEvent::FriendPickerRequested { picker } => Some(picker),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn invite(&mut self) -> GameInviteInfo {
+        self.wait_for(|e| match e {
+            DaemonEvent::GameInviteReceived { invite } => Some(invite),
+            _ => None,
+        })
+        .await
     }
 
     async fn send(&mut self, c: &UiCommand) {
@@ -220,6 +231,23 @@ impl GameConn {
 
 fn friends_req(r: IpcFriendsReq) -> IpcReq {
     IpcReq { friends: Some(r), ..Default::default() }
+}
+
+/// `ShowFriendSelectionUIReq` `id`, limited to `allowed` if given.
+fn show_picker(id: u32, allowed: Option<&str>) -> IpcReq {
+    let filter = allowed.map(|a| FriendSelectionFilter { allowed_account_ids: vec![a.into()] });
+    friends_req(IpcFriendsReq { show_friend_selection: Some(ShowFriendSelectionUiReq { request_id: Some(id), filter }), ..Default::default() })
+}
+
+/// Poll `f` every 10 ms, for up to 5 s.
+async fn eventually(mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..500 {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 #[tokio::test]
@@ -291,16 +319,8 @@ async fn game_friend_picker_round_trip() {
     let mut ui = Ui::connect(&s.state).await;
     let mut game = GameConn::connect(&s.state, false).await;
 
-    game.send(friends_req(IpcFriendsReq {
-        show_friend_selection: Some(ShowFriendSelectionUiReq { request_id: Some(5), filter: None }),
-        ..Default::default()
-    }))
-    .await;
-    let picker = ui.wait_for(|e| match e {
-        DaemonEvent::FriendPickerRequested { picker } => Some(picker),
-        _ => None,
-    })
-    .await;
+    game.send(show_picker(5, None)).await;
+    let picker = ui.picker().await;
     assert_eq!((picker.product_id, picker.max_picks, picker.purpose), (UNO, 1, PickerPurpose::Select));
     assert_eq!(picker.game_pid, Some(std::process::id()));
 
@@ -320,16 +340,8 @@ async fn game_friend_picker_round_trip() {
     assert!(s.state.social().pickers().is_empty());
 
     // Again, cancelled from the overlay (an empty selection).
-    game.send(friends_req(IpcFriendsReq {
-        show_friend_selection: Some(ShowFriendSelectionUiReq { request_id: Some(6), filter: None }),
-        ..Default::default()
-    }))
-    .await;
-    let picker = ui.wait_for(|e| match e {
-        DaemonEvent::FriendPickerRequested { picker } => Some(picker),
-        _ => None,
-    })
-    .await;
+    game.send(show_picker(6, None)).await;
+    let picker = ui.picker().await;
     let (ok, msg) = ui.act(|id| UiCommand::SubmitFriendPicker { action_id: id, picker_id: picker.picker_id, selected: vec![] }).await;
     assert!(ok);
     assert_eq!(msg, "Cancelled");
@@ -337,14 +349,7 @@ async fn game_friend_picker_round_trip() {
     assert_eq!((sel.request_id, sel.cancelled.is_some()), (Some(6), true));
 
     // Nobody allowed is a friend: emptyList at once, no picker.
-    game.send(friends_req(IpcFriendsReq {
-        show_friend_selection: Some(ShowFriendSelectionUiReq {
-            request_id: Some(7),
-            filter: Some(FriendSelectionFilter { allowed_account_ids: vec!["stranger".into()] }),
-        }),
-        ..Default::default()
-    }))
-    .await;
+    game.send(show_picker(7, Some("stranger"))).await;
     let sel = game.recv().await.friends.unwrap().show_friend_selection.unwrap();
     assert_eq!((sel.request_id, sel.empty_list.is_some()), (Some(7), true));
 }
@@ -359,11 +364,7 @@ async fn invite_picker_sends_game_invites_with_the_published_session() {
     game.send(IpcReq { set_game_session: Some(SetGameSessionReq { game_session: Some(published) }), ..Default::default() }).await;
 
     game.send(friends_req(IpcFriendsReq { show_invite_friends_ui: Some(FriendSelectionFilter::default()), ..Default::default() })).await;
-    let picker = ui.wait_for(|e| match e {
-        DaemonEvent::FriendPickerRequested { picker } => Some(picker),
-        _ => None,
-    })
-    .await;
+    let picker = ui.picker().await;
     assert_eq!(picker.purpose, PickerPurpose::Invite);
     let (ok, msg) = ui.act(|id| UiCommand::SubmitFriendPicker { action_id: id, picker_id: picker.picker_id, selected: vec!["f-kes".into(), "f-vir".into()] }).await;
     assert!(ok, "{msg}");
@@ -391,13 +392,7 @@ async fn invite_picker_sends_game_invites_with_the_published_session() {
 
     // The session goes with the game that published it: later invites don't point friends at a dead lobby.
     drop(game);
-    for _ in 0..500 {
-        if s.state.social().game_session().is_none() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(s.state.social().game_session().is_none(), "cleared when its game disconnected");
+    assert!(eventually(|| s.state.social().game_session().is_none()).await, "cleared when its game disconnected");
 }
 
 #[tokio::test]
@@ -426,11 +421,7 @@ async fn received_invites_reach_the_overlay_and_the_game_and_can_be_answered() {
     let mut game = GameConn::connect(&s.state, false).await;
 
     s.friends.push(invite("f-kes", UNO));
-    let inv = ui.wait_for(|e| match e {
-        DaemonEvent::GameInviteReceived { invite } => Some(invite),
-        _ => None,
-    })
-    .await;
+    let inv = ui.invite().await;
     assert_eq!((inv.from_profile_id.as_str(), inv.from_name.as_str(), inv.product_id), ("f-kes", "Kestrel_9", UNO));
     assert_eq!(inv.product_name.as_deref(), Some("UNO"));
     let push = game.recv().await.friends.unwrap().game_invite.unwrap();
@@ -450,11 +441,7 @@ async fn received_invites_reach_the_overlay_and_the_game_and_can_be_answered() {
 
     // Declined: friends_service hears about it.
     s.friends.push(invite("f-vir", UNO));
-    let inv = ui.wait_for(|e| match e {
-        DaemonEvent::GameInviteReceived { invite } => Some(invite),
-        _ => None,
-    })
-    .await;
+    let inv = ui.invite().await;
     let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: false }).await;
     assert!(ok);
     assert_eq!(msg, "Declined Vireo’s invite");
@@ -469,11 +456,7 @@ async fn multiplayer_games_get_multiplayer_pushes_and_other_games_invites_stay_i
     let mut game = GameConn::connect(&s.state, true).await;
 
     s.friends.push(invite("f-kes", UNO));
-    let inv = ui.wait_for(|e| match e {
-        DaemonEvent::GameInviteReceived { invite } => Some(invite),
-        _ => None,
-    })
-    .await;
+    let inv = ui.invite().await;
     let push = game.recv().await.multiplayer.unwrap().invite_received.unwrap();
     assert_eq!(push.sender_id.as_deref(), Some("f-kes"));
     assert_eq!(push.session.unwrap().id.as_deref(), Some("9"));
@@ -483,11 +466,7 @@ async fn multiplayer_games_get_multiplayer_pushes_and_other_games_invites_stay_i
 
     // For another game: shown, but accepting can't join it from here.
     s.friends.push(invite("f-vir", 635));
-    let inv = ui.wait_for(|e| match e {
-        DaemonEvent::GameInviteReceived { invite } => Some(invite),
-        _ => None,
-    })
-    .await;
+    let inv = ui.invite().await;
     let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: true }).await;
     assert!(!ok);
     assert_eq!(msg, "Vireo invited you to UNO, which isn't the game running");
@@ -503,11 +482,7 @@ async fn accepting_with_no_game_connected_keeps_the_invite_for_later() {
     let s = setup(true).await;
     let mut ui = Ui::connect(&s.state).await;
     s.friends.push(invite("f-kes", UNO));
-    let inv = ui.wait_for(|e| match e {
-        DaemonEvent::GameInviteReceived { invite } => Some(invite),
-        _ => None,
-    })
-    .await;
+    let inv = ui.invite().await;
     let (ok, msg) = ui.act(|id| UiCommand::RespondGameInvite { action_id: id, invite_id: inv.invite_id, accept: true }).await;
     assert!(!ok);
     assert_eq!(msg, "No game is connected to join Kestrel_9");
@@ -526,11 +501,7 @@ async fn a_new_friends_session_closes_old_invites() {
     let s = setup(true).await;
     let mut ui = Ui::connect(&s.state).await;
     s.friends.push(invite("f-kes", UNO));
-    let inv = ui.wait_for(|e| match e {
-        DaemonEvent::GameInviteReceived { invite } => Some(invite),
-        _ => None,
-    })
-    .await;
+    let inv = ui.invite().await;
     // Signed in again (a new account session): the friends connection starts over.
     s.state.set_session(AccountSession { profile_id: "me".into(), display_name: "spiiritual".into(), ..Default::default() });
     let closed = ui.wait_for(|e| match e {
@@ -547,17 +518,8 @@ async fn pickers_are_cancelled_when_the_last_overlay_leaves() {
     let s = setup(true).await;
     let ui = Ui::connect(&s.state).await;
     let mut game = GameConn::connect(&s.state, false).await;
-    game.send(friends_req(IpcFriendsReq {
-        show_friend_selection: Some(ShowFriendSelectionUiReq { request_id: Some(8), filter: None }),
-        ..Default::default()
-    }))
-    .await;
-    for _ in 0..500 {
-        if !s.state.social().pickers().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    game.send(show_picker(8, None)).await;
+    eventually(|| !s.state.social().pickers().is_empty()).await;
     assert_eq!(s.state.social().pickers().len(), 1);
     drop(ui);
     let sel = game.recv().await.friends.unwrap().show_friend_selection.unwrap();

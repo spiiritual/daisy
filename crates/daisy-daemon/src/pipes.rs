@@ -29,10 +29,7 @@ pub struct PipeNames {
     pub game_start: String,
     pub api_process: String,
     pub ipc: String,
-    /// `uplay_overlay_ipc_pipe_`: Ubisoft's in-game `overlay64.dll` (`mg.protocol.overlay`; see `crate::overlay`).
-    pub overlay: String,
-    /// `uplay_aux_ipc_pipe_`: Ubisoft's `uplay_aux_r1(64).dll` in Denuvo games (`mg.protocol.uplayauxdll`; see
-    /// `crate::uplay_aux`). UNO connects at start-up and blocks until it is answered.
+    /// `uplay_aux_ipc_pipe_`: Denuvo activation (`crate::uplay_aux`).
     pub aux: String,
     /// The Daisy control pipe (`daisy-app` ↔ daemon, newline-delimited JSON; see `daisy_ipc`).
     pub control: String,
@@ -60,7 +57,6 @@ impl PipeNames {
             game_start: p("game_start_ipc_pipe_"),
             api_process: p("uplay_api_process_ipc_pipe_"),
             ipc: p("uplay_ipc_pipe_"),
-            overlay: p("uplay_overlay_ipc_pipe_"),
             aux: p("uplay_aux_ipc_pipe_"),
             control: p("daisy_control"),
             stubs: STUB_PIPES.iter().map(|n| p(n)).collect(),
@@ -73,7 +69,6 @@ enum Kind {
     GameStart,
     ApiProcess,
     Ipc,
-    Overlay,
     Aux,
     Control,
     Stub,
@@ -85,7 +80,6 @@ async fn serve_connection(kind: Kind, path: Arc<str>, pipe: NamedPipeServer, sta
         Kind::GameStart => handler::handle_game_start(pipe, state).await,
         Kind::ApiProcess => handler::handle_api_process(pipe, state).await,
         Kind::Ipc => handler::handle_ipc(pipe, state).await,
-        Kind::Overlay => crate::overlay::handle_overlay(pipe, state).await,
         Kind::Aux => crate::uplay_aux::handle_uplay_aux(pipe, state).await,
         Kind::Control => handler::handle_control(pipe, state).await,
         Kind::Stub => handler::handle_stub(path.to_string(), pipe).await,
@@ -102,8 +96,8 @@ fn create_instance(path: &str) -> io::Result<NamedPipeServer> {
     ServerOptions::new().create(path)
 }
 
-/// Accept clients forever. A fresh instance is created the moment one is taken, so a client
-/// arriving during a stage handoff never sees `ERROR_PIPE_BUSY`.
+/// Accept clients forever. A fresh instance is created the moment one is taken, so a client arriving during a stage
+/// handoff never sees `ERROR_PIPE_BUSY`.
 async fn accept_loop(
     kind: Kind,
     path: Arc<str>,
@@ -121,8 +115,7 @@ async fn accept_loop(
     }
 }
 
-/// A transient `CreateNamedPipe` failure must not take the pipes down while the game is running:
-/// retry with back-off, and give up only if it keeps failing for about half a minute.
+/// A transient `CreateNamedPipe` failure must not take the pipes down mid-game: retry with back-off for ~30 s.
 async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedPipeServer> {
     let mut delay = Duration::from_millis(50);
     let mut waited = Duration::ZERO;
@@ -142,34 +135,24 @@ async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedP
 
 const CREATE_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
-/// Serve the four Ubisoft game pipes (plus stubs if asked), the overlay pipe and the Daisy control pipe until
-/// `shutdown` becomes `true`. Fails at once if any game pipe already exists (e.g. the real launcher is running).
-///
-/// The overlay and control pipes are best effort: the game must never depend on them, so if one can't be created (say
-/// another process holds the name) or its accept loop dies, that is logged and the game pipes carry on without it.
-/// The overlay pipe is created first, before any game pipe can accept: `overlay64.dll` connects once, early, and
-/// never retries.
+/// Serve the game pipes (plus stubs if asked) and the Daisy control pipe until `shutdown` becomes `true`. Fails at
+/// once if a game pipe already exists (e.g. the real launcher is running); the control pipe is best effort.
 pub async fn serve_all(
     names: PipeNames,
     state: Arc<AppState>,
     mut shutdown: watch::Receiver<bool>,
     bind_stub_pipes: bool,
 ) -> io::Result<()> {
-    // Optional pipes: their loops ending is logged, never fatal.
     let mut optional = JoinSet::new();
-    for (kind, path, without) in [
-        (Kind::Overlay, names.overlay, "running without the in-game overlay"),
-        (Kind::Control, names.control, "running without daisy-app"),
-    ] {
-        match ServerOptions::new().first_pipe_instance(true).create(&path) {
-            Ok(server) => {
-                tracing::info!(pipe = %path, "listening");
-                let path: Arc<str> = Arc::from(path);
-                let lp = accept_loop(kind, path.clone(), server, state.clone(), Arc::new(create_instance));
-                optional.spawn(async move { (path, lp.await) });
-            }
-            Err(e) => tracing::warn!(pipe = %path, error = %e, "cannot create the pipe; {without}"),
+    let path = names.control;
+    match ServerOptions::new().first_pipe_instance(true).create(&path) {
+        Ok(server) => {
+            tracing::info!(pipe = %path, "listening");
+            let path: Arc<str> = Arc::from(path);
+            let lp = accept_loop(Kind::Control, path.clone(), server, state.clone(), Arc::new(create_instance));
+            optional.spawn(async move { (path, lp.await) });
         }
+        Err(e) => tracing::warn!(pipe = %path, error = %e, "cannot create the pipe; running without daisy-app"),
     }
 
     let mut pipes = vec![

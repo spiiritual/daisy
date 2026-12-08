@@ -1,20 +1,17 @@
-//! Uninstall: delete exactly what the install's `uplay_install.manifest` lists, nothing else.
-//!
-//! - every listed file goes, after [`crate::install::guarded_path`]: an unsafe name, or a path through a symlink or
-//!   junction, is skipped (and reported), so nothing outside the install directory is ever touched;
-//! - directories go only once empty (deepest first): saves, configs and anything else the game wrote stay, and so
-//!   does the install directory if anything is left in it;
-//! - then `uplay_download`, `uplay_install.manifest` / `.state`, the `.url` shortcuts the state names (only those that
-//!   launch this product), and the launcher's registry entries;
-//! - unless a listed file could not be deleted (in use): then all of that stays and the result is
-//!   [`InstallError::FilesLeft`], so `uninstall` can be run again once the game is closed.
+//! Uninstall: delete exactly what the install's `uplay_install.manifest` lists, never through a symlink or junction
+//! ([`crate::install::guarded_path`]); directories go only once empty, so saves and configs stay. Then
+//! `uplay_download`, the manifest and state, the `.url` shortcuts that launch this product, and the registry entries.
+//! If a listed file can't be deleted (in use), all of that stays ([`InstallError::FilesLeft`]) so it can be rerun.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::events::{Event, EventSink, Phase};
-use crate::install::{check_no_links, guarded_path, io_err, is_link, remove_file, InstallError, DOWNLOAD_DIR};
+use crate::install::{
+    check_no_links, emit_warnings, guarded_path, io_err, is_link, remove_download_dir, remove_file, InstallError,
+};
 use crate::launcher_registry::LauncherRegistry;
 use crate::manifest::{self, ManifestError, ManifestFile, INSTALL_MANIFEST, INSTALL_STATE};
 
@@ -38,13 +35,8 @@ impl UninstallOptions {
 /// The user's and the public desktop, and the Start menu (and its `Ubisoft` folder).
 pub fn default_shortcut_dirs() -> Vec<PathBuf> {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let mut dirs = Vec::new();
-    if let Some(p) = env("USERPROFILE") {
-        dirs.push(p.join("Desktop"));
-    }
-    if let Some(p) = env("PUBLIC") {
-        dirs.push(p.join("Desktop"));
-    }
+    let mut dirs: Vec<PathBuf> =
+        ["USERPROFILE", "PUBLIC"].into_iter().filter_map(env).map(|p| p.join("Desktop")).collect();
     if let Some(p) = env("APPDATA") {
         let programs = p.join(r"Microsoft\Windows\Start Menu\Programs");
         dirs.push(programs.join("Ubisoft"));
@@ -94,21 +86,19 @@ fn shortcut_launches(path: &Path, product_id: u32) -> bool {
     if !m.is_file() || is_link(&m) || m.len() > MAX_SHORTCUT_BYTES {
         return false;
     }
-    let Ok(bytes) = fs::read(path) else { return false };
-    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
-    text.contains(&format!("uplay://launch/{product_id}/"))
+    fs::read(path).is_ok_and(|b| {
+        String::from_utf8_lossy(&b).to_ascii_lowercase().contains(&format!("uplay://launch/{product_id}/"))
+    })
 }
 
-fn remove_shortcuts(opts: &UninstallOptions, state: Option<&manifest::DownloadInstallState>, report: &mut UninstallReport) {
-    let Some(state) = state else { return };
+fn remove_shortcuts(opts: &UninstallOptions, state: &manifest::DownloadInstallState, report: &mut UninstallReport) {
     let mut names: Vec<&str> = state.shortcuts.iter().map(|s| s.name.as_str()).collect();
     names.extend(state.shortcut_name.as_deref());
     names.sort_unstable();
     names.dedup();
     for name in names {
         // A single safe file name, nothing that could point elsewhere.
-        let single = manifest::safe_relative_path(name).is_ok_and(|p| p.components().count() == 1);
-        if !single {
+        if !manifest::safe_relative_path(name).is_ok_and(|p| p.components().count() == 1) {
             report.warnings.push(format!("skipped shortcut with an unsafe name {name:?}"));
             continue;
         }
@@ -142,7 +132,7 @@ pub fn uninstall(opts: &UninstallOptions, registry: &dyn LauncherRegistry, event
     let mut report = UninstallReport::default();
 
     // Files, and every directory that holds one (relative, so depth is the component count).
-    let mut dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
     let mut failed: Vec<String> = Vec::new();
     for f in mf.manifest.files() {
         let rel = match manifest::safe_relative_path(&f.name) {
@@ -179,53 +169,39 @@ pub fn uninstall(opts: &UninstallOptions, registry: &dyn LauncherRegistry, event
     // Some files are still there (in use?): keep the manifest, state, registry entries and shortcuts, so the install
     // stays known and `uninstall` can simply be run again.
     if let Some(first) = failed.first() {
-        for w in &report.warnings {
-            events.emit(Event::Warning { product_id: pid, message: w.clone() });
-        }
+        emit_warnings(events, pid, &report.warnings);
         return Err(InstallError::FilesLeft { failed: failed.len() as u64, first: first.clone() });
     }
     let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
-    for rel in dirs {
-        if check_no_links(root, &rel).is_err() {
-            continue;
-        }
-        let path = root.join(&rel);
+    for rel in dirs.iter().filter(|rel| check_no_links(root, rel).is_ok()) {
+        let path = root.join(rel);
         // Only empty directories go; anything the game or the user put there keeps its directory.
         if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) && fs::remove_dir(&path).is_ok() {
             report.removed_dirs += 1;
         }
     }
 
-    let download_dir = root.join(DOWNLOAD_DIR);
-    match fs::symlink_metadata(&download_dir) {
-        Ok(m) if is_link(&m) => report.warnings.push(format!("{} is a link; left alone", download_dir.display())),
-        Ok(m) if m.is_dir() => {
-            if let Err(e) = fs::remove_dir_all(&download_dir) {
-                report.warnings.push(format!("could not remove {}: {e}", download_dir.display()));
-            }
-        }
-        _ => {}
+    if let Err(w) = remove_download_dir(root) {
+        report.warnings.push(w);
     }
-    remove_shortcuts(opts, state.as_ref(), &mut report);
+    if let Some(state) = &state {
+        remove_shortcuts(opts, state, &mut report);
+    }
     for name in [INSTALL_STATE, INSTALL_MANIFEST] {
         let p = root.join(name);
         remove_plain_file(&p).map_err(|e| io_err(&p, e))?;
     }
 
     report.kept_files = count_files(root);
-    if report.kept_files == 0 && fs::remove_dir(root).is_ok() {
-        report.removed_install_dir = true;
-    }
+    report.removed_install_dir = report.kept_files == 0 && fs::remove_dir(root).is_ok();
     if let Err(e) = registry.remove_install(pid) {
         report.warnings.push(format!("could not remove the launcher's Installs\\{pid} key: {e}"));
     }
     if let Err(e) = registry.remove_uninstall(pid) {
         report.warnings.push(format!("could not remove the \"Uplay Install {pid}\" Apps entry: {e}"));
     }
-    for w in &report.warnings {
-        events.emit(Event::Warning { product_id: pid, message: w.clone() });
-    }
+    emit_warnings(events, pid, &report.warnings);
     events.emit(Event::Phase { product_id: pid, phase: Phase::Done });
     Ok(report)
 }

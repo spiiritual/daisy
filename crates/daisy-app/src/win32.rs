@@ -11,9 +11,9 @@ use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SET_WINDOW_POS_FLAGS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 /// A window handle we can hold across threads/closures (HWNDs are process-global integers).
@@ -50,11 +50,7 @@ impl Rect {
     }
     /// 0 for empty/inverted rects.
     pub fn area(&self) -> i64 {
-        if self.width() <= 0 || self.height() <= 0 {
-            0
-        } else {
-            self.width() as i64 * self.height() as i64
-        }
+        self.width().max(0) as i64 * self.height().max(0) as i64
     }
     fn from_win(r: RECT) -> Self {
         Self { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
@@ -88,11 +84,7 @@ pub fn wait_for_process_exit(pid: u32) -> std::io::Result<()> {
         let r = WaitForSingleObject(h, INFINITE);
         let e = std::io::Error::last_os_error();
         CloseHandle(h);
-        if r == WAIT_OBJECT_0 {
-            Ok(())
-        } else {
-            Err(e)
-        }
+        if r == WAIT_OBJECT_0 { Ok(()) } else { Err(e) }
     }
 }
 
@@ -181,15 +173,20 @@ pub fn window_rect(hwnd: Hwnd) -> Option<Rect> {
     }
 }
 
+/// `SetWindowPos(HWND_TOPMOST)` without moving or resizing; `flags` adds to `SWP_NOMOVE | SWP_NOSIZE`.
+fn set_topmost(hwnd: Hwnd, flags: SET_WINDOW_POS_FLAGS) {
+    unsafe { SetWindowPos(hwnd.raw(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | flags) };
+}
+
 /// One-time styling of the GPUI window: tool window (no taskbar button / Alt+Tab entry) and always on top.
 pub fn make_overlay_window(hwnd: Hwnd) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd.raw(), GWL_EXSTYLE) as u32;
         let new_ex = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         SetWindowLongPtrW(hwnd.raw(), GWL_EXSTYLE, new_ex as isize);
-        // WS_EX_TOPMOST only really takes effect through SetWindowPos(HWND_TOPMOST).
-        SetWindowPos(hwnd.raw(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    // WS_EX_TOPMOST only really takes effect through SetWindowPos(HWND_TOPMOST).
+    set_topmost(hwnd, SWP_NOACTIVATE);
 }
 
 /// The window rect that gives a client area of exactly `target`, given the window's current window and client
@@ -225,10 +222,8 @@ pub fn place_topmost(hwnd: Hwnd, rect: Rect) {
 
 /// Show, raise and activate the overlay. Returns whether it actually became the foreground window.
 pub fn show_and_focus(hwnd: Hwnd) -> bool {
-    unsafe {
-        ShowWindow(hwnd.raw(), SW_SHOW);
-        SetWindowPos(hwnd.raw(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-    }
+    unsafe { ShowWindow(hwnd.raw(), SW_SHOW) };
+    set_topmost(hwnd, SWP_SHOWWINDOW);
     force_foreground(hwnd)
 }
 
@@ -238,14 +233,8 @@ pub fn hide(hwnd: Hwnd) {
 
 /// Show the overlay topmost without activating it (the closed-state HUD / toasts layer).
 pub fn show_no_activate(hwnd: Hwnd) {
-    unsafe {
-        ShowWindow(hwnd.raw(), SW_SHOWNOACTIVATE);
-        SetWindowPos(hwnd.raw(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
-}
-
-pub fn is_visible(hwnd: Hwnd) -> bool {
-    unsafe { IsWindowVisible(hwnd.raw()) != 0 }
+    unsafe { ShowWindow(hwnd.raw(), SW_SHOWNOACTIVATE) };
+    set_topmost(hwnd, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 /// Make the overlay ignore the mouse and never take focus (closed state: HUD and toasts over a playable game), or
@@ -266,16 +255,8 @@ pub fn set_click_through(hwnd: Hwnd, on: bool) {
         if new_ex & WS_EX_LAYERED != 0 && ex & WS_EX_LAYERED == 0 {
             SetLayeredWindowAttributes(hwnd.raw(), 0, 255, LWA_ALPHA);
         }
-        SetWindowPos(
-            hwnd.raw(),
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
     }
+    set_topmost(hwnd, SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 /// `SetForegroundWindow`, falling back to briefly attaching to the current foreground thread's input queue when the
@@ -305,8 +286,8 @@ pub fn force_foreground(hwnd: Hwnd) -> bool {
 mod tests {
     use super::*;
 
-    fn r(l: i32, t: i32, rr: i32, b: i32) -> Rect {
-        Rect { left: l, top: t, right: rr, bottom: b }
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect { left, top, right, bottom }
     }
 
     #[test]

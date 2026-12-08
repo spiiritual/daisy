@@ -1,71 +1,64 @@
-//! daisy-daemon.exe — sits at the real `upc.exe` path (via `upcswap install`), serves the game's pipes and the Daisy
-//! control pipe. Run directly, it also signs in Ubisoft accounts, lists their games and starts installed non-Steam
-//! games, verifies installed games' files, installs, updates and uninstalls games from the CDN, lists friends, and
-//! sets up Zero-Connect mode (`login`, `accounts`, `games`, `library`, `friends`, `run`, `verify`, `install`, `update`,
-//! `uninstall`, `setup`; see [`daisy_daemon::cli::USAGE`]).
+//! daisy-daemon.exe: runs as `upc.exe` (from the Zero-Connect runtime folder, see `setup`) and serves the game's pipes
+//! and the Daisy control pipe; run directly, it runs the subcommands in [`daisy_daemon::cli::USAGE`].
 //!
 //! Settings come from `DAISY_*` environment variables, falling back to the old `UPC_LITE_*` names.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs::{self, File, OpenOptions};
+use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::watch;
+use tokio::task::{JoinError, JoinHandle};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
-use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager};
+use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager, StoredAccount};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use daisy_daemon::cdn::CdnClient;
 use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, RunArgs, SetupAction, SetupArgs, USAGE};
-use daisy_daemon::runtime::{self, LauncherKey};
-use daisy_daemon::events::{Event, EventSink, NdjsonSink, TextSink};
-use daisy_daemon::launcher_registry::WindowsLauncherRegistry;
-use daisy_daemon::commands;
+use daisy_daemon::commands::{self, CommandError, InstallOutcome};
 use daisy_daemon::console::{ensure_console, StdioPrompter};
 use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider};
+use daisy_daemon::events::{ErrorInfo, Event, EventSink, NdjsonSink, TextSink};
 use daisy_daemon::friends::{self, DmxFriendsProvider};
 use daisy_daemon::games::{self, WindowsInstallRegistry};
-use daisy_daemon::library;
-use daisy_daemon::verify;
-use daisy_daemon::{weblogin, webview_login};
 use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
 use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
 use daisy_daemon::launch_gate::{self, WaitEvent};
+use daisy_daemon::launcher_registry::WindowsLauncherRegistry;
 use daisy_daemon::lifecycle::{wait_after_child_exit, wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
 use daisy_daemon::overlay_spawn;
 use daisy_daemon::pipes::{self, PipeNames};
 use daisy_daemon::proto::SIEGE_PRODUCT_ID;
-use daisy_daemon::{env_var, env_var_os};
+use daisy_daemon::runtime::{self, LauncherKey};
+use daisy_daemon::{env_var, env_var_os, library, verify, weblogin, webview_login};
 
-const MARKER_LEN: usize = upcswap::LITE_MARKER.len();
-
-/// `upcswap` recognises a daisy-daemon (formerly upc-lite) build by this byte string. A byte-array copy in our
-/// own `#[used]` static survives LTO and stripping in every profile.
+/// The Millennium plugin recognises a Daisy build at the launcher's `upc.exe` path by this byte string; `#[used]`
+/// keeps it through LTO and stripping.
 #[used]
-static LITE_MARKER: [u8; MARKER_LEN] = {
-    let mut a = [0u8; MARKER_LEN];
-    let mut i = 0;
-    while i < MARKER_LEN {
-        a[i] = upcswap::LITE_MARKER[i];
-        i += 1;
-    }
-    a
-};
+static LITE_MARKER: [u8; 18] = *b"UPC-LITE-MARKER-v1";
 
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
-fn log_dir() -> Option<PathBuf> {
-    if let Some(d) = env_var_os("LOG_DIR") {
-        return Some(PathBuf::from(d));
-    }
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("daisy"))
+/// `friends`: how long to wait for more status pushes after the last one before listing, and at most in all.
+const FRIENDS_SETTLE: Duration = Duration::from_secs(3);
+const FRIENDS_LIMIT: Duration = Duration::from_secs(15);
+
+/// After the game process `run` started exits, how long the pipes stay up in case it relaunched itself (a hand-off to
+/// `UbisoftGameLauncher.exe` gets launcher mode's longer timeouts instead; see [`wait_after_child_exit`]).
+const RELAUNCH_GRACE: Duration = Duration::from_secs(10);
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from))
 }
 
 fn open_log() -> Option<File> {
-    let dir = log_dir()?;
+    let dir = env_var_os("LOG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("daisy")))?;
     fs::create_dir_all(&dir).ok()?;
     let path = dir.join("daisy-daemon.log");
     if fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
@@ -82,6 +75,10 @@ fn init_logging() {
     let file_layer = open_log().map(|f| fmt::layer().with_ansi(false).with_writer(Mutex::new(f)));
     let stderr_layer = cfg!(debug_assertions).then(|| fmt::layer().with_writer(std::io::stderr));
     tracing_subscriber::registry().with(filter).with(file_layer).with(stderr_layer).init();
+}
+
+fn session_id() -> Option<u32> {
+    pipes::current_session_id().inspect_err(|e| tracing::error!(error = %e, "cannot determine Windows session id")).ok()
 }
 
 /// Hold a per-session named mutex for the life of the process; `false` if another daisy-daemon has it.
@@ -132,13 +129,7 @@ fn with_denuvo_from_env(state: AppState) -> AppState {
     }
 }
 
-/// `friends`: how long to wait for more status pushes after the last one before listing…
-const FRIENDS_SETTLE: Duration = Duration::from_secs(3);
-/// …and at most this long in all.
-const FRIENDS_LIMIT: Duration = Duration::from_secs(15);
-
-/// Live friends and presence for the overlay (demux's `friends_service`, held open for the session), unless demux is
-/// disabled or `DAISY_FRIENDS=off`.
+/// Live friends and presence for the overlay, unless demux is disabled or `DAISY_FRIENDS=off`.
 fn spawn_friends(state: &Arc<AppState>) {
     if env_var("FRIENDS").as_deref() == Some("off") {
         tracing::warn!("friends disabled (DAISY_FRIENDS / UPC_LITE_FRIENDS = off): the overlay shows no friends");
@@ -157,21 +148,11 @@ fn ubiservices(product_id: u32) -> Arc<UbiServicesAuth> {
     Arc::new(UbiServicesAuth::new(base, app_id))
 }
 
-/// Launcher mode's savegame root: `DAISY_LAUNCHER_DIR`, else daisy-daemon's own directory (swapped in at `upc.exe`'s
-/// path, that is the real launcher's directory, like the real upc.exe's saves). From a Zero-Connect runtime folder:
-/// the original Ubisoft Connect folder's saves if there are any, else `%LOCALAPPDATA%\daisy` (see
-/// [`runtime::launcher_mode_save_root`]).
+/// Launcher mode's savegame root: see [`runtime::launcher_mode_save_root`].
 fn launcher_mode_dir() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let exe_dir = exe_dir();
     let original = exe_dir.as_deref().is_some_and(runtime::is_runtime_dir).then(original_ubisoft_dir).flatten();
     runtime::launcher_mode_save_root(env_var_os("LAUNCHER_DIR").map(PathBuf::from), exe_dir, original, daisy_daemon::data_dir())
-}
-
-/// The Ubisoft Connect folder, even after `setup` pointed `InstallDir` at the runtime (from the backup). Read-only.
-fn original_ubisoft_dir() -> Option<PathBuf> {
-    let backup = runtime_backup_path().and_then(|p| runtime::Backup::load(&p).ok().flatten());
-    let current = runtime::WindowsLauncherKey.read_install_dir().ok().flatten();
-    runtime::original_launcher_dir(current.as_deref(), backup.as_ref())
 }
 
 /// `%ProgramFiles%\Daisy` (admin-only): where `setup` puts the runtime and its backup.
@@ -179,9 +160,11 @@ fn machine_root() -> Option<PathBuf> {
     runtime::machine_root(|k| std::env::var_os(k))
 }
 
-/// `%ProgramFiles%\Daisy\runtime-backup.json`.
-fn runtime_backup_path() -> Option<PathBuf> {
-    machine_root().map(|d| d.join(runtime::BACKUP_FILE))
+/// The Ubisoft Connect folder, even after `setup` pointed `InstallDir` at the runtime (from the backup). Read-only.
+fn original_ubisoft_dir() -> Option<PathBuf> {
+    let backup = machine_root().and_then(|d| runtime::Backup::load(&d.join(runtime::BACKUP_FILE)).ok().flatten());
+    let current = runtime::WindowsLauncherKey.read_install_dir().ok().flatten();
+    runtime::original_launcher_dir(current.as_deref(), backup.as_ref())
 }
 
 /// The shared pipe state for `product_id`: avatars as configured, saves under `launcher_dir/savegames/`.
@@ -195,23 +178,24 @@ fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<P
         None => Arc::new(CdnAvatarProvider::new(AVATAR_CDN_URL)),
     };
     // The same UbiServices client resolves names for "add friend".
-    let mut state = AppState::new(auth.clone(), avatars, product_id).with_profiles(auth);
+    let state = AppState::new(auth.clone(), avatars, product_id).with_profiles(auth);
     match launcher_dir {
-        Some(dir) => state = state.with_launcher_dir(dir),
-        None => tracing::warn!("cannot locate daisy-daemon's directory; the game gets no savegame directory"),
+        Some(dir) => state.with_launcher_dir(dir),
+        None => {
+            tracing::warn!("cannot locate daisy-daemon's directory; the game gets no savegame directory");
+            state
+        }
     }
-    state
 }
 
-/// Start the overlay UI (`daisy-app`) whenever a game is connected and no UI is, until `stop`; see
-/// [`overlay_spawn`]. `None` when `DAISY_OVERLAY=off` or there's no `daisy-app.exe` to start.
-fn spawn_overlay(state: &Arc<AppState>, stop: watch::Receiver<bool>) -> Option<tokio::task::JoinHandle<()>> {
+/// Start the overlay UI (`daisy-app`) whenever a game is connected and no UI is, until `stop`. `None` when
+/// `DAISY_OVERLAY=off` or there's no `daisy-app.exe` to start.
+fn spawn_overlay(state: &Arc<AppState>, stop: watch::Receiver<bool>) -> Option<JoinHandle<()>> {
     if !overlay_spawn::overlay_enabled(env_var("OVERLAY").as_deref()) {
         tracing::warn!("overlay UI disabled (DAISY_OVERLAY = off): daisy-app is not started");
         return None;
     }
-    let daemon_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
-    let Some(exe) = overlay_spawn::locate_app(env_var_os("APP_EXE"), daemon_dir.as_deref()) else {
+    let Some(exe) = overlay_spawn::locate_app(env_var_os("APP_EXE"), exe_dir().as_deref()) else {
         tracing::warn!("no daisy-app.exe next to daisy-daemon (or DAISY_APP_EXE); the overlay UI won't start by itself");
         return None;
     };
@@ -219,71 +203,90 @@ fn spawn_overlay(state: &Arc<AppState>, stop: watch::Receiver<bool>) -> Option<t
     Some(tokio::spawn(overlay_spawn::supervise(state.clone(), launcher, stop, overlay_spawn::SuperviseOptions::default())))
 }
 
-/// After `stop` has been sent: give the overlay supervisor time to let daisy-app quit (or kill it).
-async fn stop_overlay(overlay: Option<tokio::task::JoinHandle<()>>) {
-    if let Some(task) = overlay {
-        let grace = overlay_spawn::SuperviseOptions::default().grace + Duration::from_secs(1);
-        let _ = tokio::time::timeout(grace, task).await;
+/// The pipe server and overlay supervisor for one launch.
+struct Serving {
+    state: Arc<AppState>,
+    stop: watch::Sender<bool>,
+    overlay: Option<JoinHandle<()>>,
+    server: JoinHandle<std::io::Result<()>>,
+}
+
+/// Why serving ends: the pipe server task finished on its own, or we decided to exit.
+enum Ended {
+    Server(Result<std::io::Result<()>, JoinError>),
+    Exit(ExitCode),
+}
+
+impl Serving {
+    fn start(state: AppState, sid: u32, bind_stub_pipes: bool) -> Self {
+        let state = Arc::new(state);
+        spawn_friends(&state);
+        let (stop, stop_rx) = watch::channel(false);
+        let overlay = spawn_overlay(&state, stop_rx.clone());
+        let server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, bind_stub_pipes));
+        Self { state, stop, overlay, server }
+    }
+
+    /// Stop the pipes, then give the overlay supervisor time to let daisy-app quit (or kill it).
+    async fn finish(self, ended: Ended) -> ExitCode {
+        let _ = self.stop.send(true);
+        let code = match ended {
+            Ended::Exit(code) => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), self.server).await;
+                Ok(code)
+            }
+            // The server task is finished; its handle must not be awaited again.
+            Ended::Server(r) => Err(r),
+        };
+        if let Some(task) = self.overlay {
+            let grace = overlay_spawn::SuperviseOptions::default().grace + Duration::from_secs(1);
+            let _ = tokio::time::timeout(grace, task).await;
+        }
+        code.unwrap_or_else(|r| match r {
+            Ok(Ok(())) => {
+                tracing::info!("pipe server stopped");
+                ExitCode::SUCCESS
+            }
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "pipe server failed");
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "pipe server panicked");
+                ExitCode::FAILURE
+            }
+        })
     }
 }
 
+/// Launcher mode: serve the pipes until the game is gone.
 async fn run(cli: Cli, sid: u32) -> ExitCode {
     let product_id = cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID);
     let mut state = app_state(ubiservices(product_id), product_id, launcher_mode_dir());
     if let Some(p) = game_tickets_from_env() {
         state = state.with_game_tickets(p);
     }
-    let state = Arc::new(with_denuvo_from_env(state));
-    spawn_friends(&state);
-
-    let (stop, stop_rx) = watch::channel(false);
-    let overlay = spawn_overlay(&state, stop_rx.clone());
-    let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, cli.bind_stub_pipes));
-
-    let code = tokio::select! {
-        r = &mut server => {
-            // The server task is finished; return without awaiting its handle again.
-            let _ = stop.send(true);
-            stop_overlay(overlay).await;
-            return server_result(r);
-        }
-        reason = wait_for_exit(&state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
+    let mut s = Serving::start(with_denuvo_from_env(state), sid, cli.bind_stub_pipes);
+    let ended = tokio::select! {
+        r = &mut s.server => Ended::Server(r),
+        reason = wait_for_exit(&s.state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
             tracing::info!(?reason, "exiting");
-            ExitCode::SUCCESS
+            Ended::Exit(ExitCode::SUCCESS)
         }
-        // `Ok(())` only: if the console handler can't be registered (windowless build), this branch
-        // is disabled rather than firing at once.
+        // `Ok(())` only: if the console handler can't be registered (windowless build), this branch is disabled
+        // rather than firing at once.
         Ok(()) = tokio::signal::ctrl_c() => {
             tracing::info!("Ctrl+C; exiting");
-            ExitCode::SUCCESS
+            Ended::Exit(ExitCode::SUCCESS)
         }
     };
-    let _ = stop.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-    stop_overlay(overlay).await;
-    code
+    s.finish(ended).await
 }
-
-fn server_result(r: Result<std::io::Result<()>, tokio::task::JoinError>) -> ExitCode {
-    match r {
-        Ok(Ok(())) => { tracing::info!("pipe server stopped"); ExitCode::SUCCESS }
-        Ok(Err(e)) => { tracing::error!(error = %e, "pipe server failed"); ExitCode::FAILURE }
-        Err(e) => { tracing::error!(error = %e, "pipe server panicked"); ExitCode::FAILURE }
-    }
-}
-
-/// After the game process we started exits, how long the pipes stay up in case it relaunched itself (a relaunched
-/// process isn't our child, but it reconnects to the pipes). A hand-off to `UbisoftGameLauncher.exe` (a `game_start`
-/// request) gets launcher mode's longer timeouts instead; see [`wait_after_child_exit`].
-const RELAUNCH_GRACE: Duration = Duration::from_secs(10);
 
 /// `run <product_id>`: sign in from the stored account, serve the pipes already signed in, start the game and exit
 /// when it's gone.
 async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
-    let store = match account_store() {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
+    let Some(store) = account_store() else { return ExitCode::FAILURE };
     let auth = ubiservices(args.product_id);
     let tickets = game_tickets_from_env();
     let prepared = match commands::prepare_run(&args, &store, auth.as_ref(), tickets.as_deref(), &WindowsInstallRegistry).await {
@@ -301,8 +304,6 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
         has_game_ticket = prepared.session.game_ticket.is_some(),
         "run: signed in; starting the game"
     );
-    // Saves: the Ubisoft launcher's existing ones for this profile + product if there are any, else
-    // %LOCALAPPDATA%\daisy\savegames (never next to the binary, which for a dev build is target\).
     let save_root = commands::run_launcher_dir(
         env_var_os("LAUNCHER_DIR").map(PathBuf::from),
         original_ubisoft_dir(),
@@ -310,12 +311,8 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
         &prepared.session.profile_id,
         prepared.product_id,
     );
-    let state = Arc::new(with_denuvo_from_env(app_state(auth, prepared.product_id, save_root)).with_session(prepared.session.clone()));
-    spawn_friends(&state);
-
-    let (stop, stop_rx) = watch::channel(false);
-    let overlay = spawn_overlay(&state, stop_rx.clone());
-    let mut server = tokio::spawn(pipes::serve_all(PipeNames::for_session(sid), state.clone(), stop_rx, args.bind_stub_pipes));
+    let state = with_denuvo_from_env(app_state(auth, prepared.product_id, save_root)).with_session(prepared.session.clone());
+    let mut s = Serving::start(state, sid, args.bind_stub_pipes);
 
     // Like the real upc.exe: hand the game to UbisoftGameLauncher.exe, which does the game_start handshake and starts
     // it. Only without one is the game's exe started directly.
@@ -331,55 +328,41 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
     // The game starter blocks on the wait handle right before it creates the game process: release it once the
     // game_start grant has gone out, as upc.exe does. Without this it waits forever.
     if let Some(event) = wait_event.clone() {
-        launch_gate::release_on_grant(state.clone(), event);
+        launch_gate::release_on_grant(s.state.clone(), event);
     }
     let mut child = match tokio::process::Command::new(&plan.program).args(&plan.args).current_dir(&plan.current_dir).spawn() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!(error = %e, program = %plan.program.display(), "run: cannot start the game");
             eprintln!("error: cannot start {}: {e}", plan.program.display());
-            let _ = stop.send(true);
-            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-            stop_overlay(overlay).await;
-            return ExitCode::FAILURE;
+            return s.finish(Ended::Exit(ExitCode::FAILURE)).await;
         }
     };
     tracing::info!(pid = ?child.id(), "run: game started");
 
-    let code = tokio::select! {
-        r = &mut server => {
-            let _ = stop.send(true);
-            stop_overlay(overlay).await;
-            return server_result(r);
-        }
+    let ended = tokio::select! {
+        r = &mut s.server => Ended::Server(r),
         status = child.wait() => {
             tracing::info!(?status, "run: game process exited; waiting in case it relaunched itself or handed off to the launcher");
             tokio::select! {
-                r = &mut server => {
-                    let _ = stop.send(true);
-                    stop_overlay(overlay).await;
-                    return server_result(r);
-                }
-                reason = wait_after_child_exit(&state, RELAUNCH_GRACE, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_millis(500)) => {
+                r = &mut s.server => Ended::Server(r),
+                reason = wait_after_child_exit(&s.state, RELAUNCH_GRACE, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_millis(500)) => {
                     tracing::info!(?reason, "run: exiting");
-                    ExitCode::SUCCESS
+                    Ended::Exit(ExitCode::SUCCESS)
                 }
-                Ok(()) = tokio::signal::ctrl_c() => ExitCode::SUCCESS,
+                Ok(()) = tokio::signal::ctrl_c() => Ended::Exit(ExitCode::SUCCESS),
             }
         }
-        reason = wait_for_exit(&state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
+        reason = wait_for_exit(&s.state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
             tracing::info!(?reason, "run: game pipes idle; exiting");
-            ExitCode::SUCCESS
+            Ended::Exit(ExitCode::SUCCESS)
         }
         Ok(()) = tokio::signal::ctrl_c() => {
             tracing::info!("Ctrl+C; exiting");
-            ExitCode::SUCCESS
+            Ended::Exit(ExitCode::SUCCESS)
         }
     };
-    let _ = stop.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-    stop_overlay(overlay).await;
-    code
+    s.finish(ended).await
 }
 
 /// `UbisoftGameLauncher.exe`: `DAISY_GAME_LAUNCHER` (a path, or `off` to start games directly), else the one next to
@@ -399,12 +382,7 @@ fn game_launcher() -> Option<PathBuf> {
         }
         None => {}
     }
-    let mut dirs = Vec::new();
-    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
-        dirs.push(d);
-    }
-    dirs.extend(games::ubisoft_launcher_dir());
-    dirs.extend(original_ubisoft_dir());
+    let dirs: Vec<PathBuf> = exe_dir().into_iter().chain(games::ubisoft_launcher_dir()).chain(original_ubisoft_dir()).collect();
     let found = commands::find_game_launcher(&dirs);
     if found.is_none() {
         tracing::warn!(searched = ?dirs, "no UbisoftGameLauncher.exe found; starting the game directly");
@@ -423,35 +401,60 @@ fn wait_event() -> Option<WaitEvent> {
         .ok()
 }
 
-fn account_store() -> Result<AccountStore<CredentialManager>, ExitCode> {
-    match default_index_path() {
-        Some(path) => Ok(AccountStore::new(path, CredentialManager)),
-        None => {
-            eprintln!("error: cannot locate %LOCALAPPDATA% for the account index");
-            Err(ExitCode::FAILURE)
-        }
+fn account_store() -> Option<AccountStore<CredentialManager>> {
+    let store = default_index_path().map(|path| AccountStore::new(path, CredentialManager));
+    if store.is_none() {
+        eprintln!("error: cannot locate %LOCALAPPDATA% for the account index");
     }
+    store
 }
 
 fn report<T>(r: Result<T, impl std::fmt::Display>) -> Option<T> {
-    match r {
-        Ok(v) => Some(v),
-        Err(e) => {
-            tracing::error!(error = %e, "command failed");
-            eprintln!("error: {e}");
-            None
-        }
+    r.inspect_err(|e| {
+        tracing::error!(error = %e, "command failed");
+        eprintln!("error: {e}");
+    })
+    .ok()
+}
+
+/// Run `f` to completion on a fresh runtime; `None` if the runtime can't start.
+fn block_on<F: Future>(f: F) -> Option<F::Output> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .inspect_err(|e| tracing::error!(error = %e, "cannot start async runtime"))
+        .ok()?;
+    let out = rt.block_on(f);
+    rt.shutdown_timeout(Duration::from_secs(1));
+    Some(out)
+}
+
+fn exit(ok: bool) -> ExitCode {
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
-fn new_runtime() -> Option<tokio::runtime::Runtime> {
-    match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
-        Ok(rt) => Some(rt),
-        Err(e) => {
-            tracing::error!(error = %e, "cannot start async runtime");
-            None
-        }
+fn print_json<T: serde::Serialize + ?Sized>(v: &T) {
+    println!("{}", commands::ascii_json(v));
+}
+
+/// `v` as one line of ASCII JSON with `--json`, else the text `text` makes of it.
+fn print_as<T: serde::Serialize + ?Sized>(json: bool, v: &T, text: impl FnOnce(&T) -> String) {
+    if json {
+        print_json(v);
+    } else {
+        print!("{}", text(v));
     }
+}
+
+fn signed_in(r: Result<StoredAccount, CommandError>) -> ExitCode {
+    exit(report(r)
+        .map(|a| println!("Signed in as {} ({}){}.", a.display_name, a.profile_id, if a.default { " (default)" } else { "" }))
+        .is_some())
 }
 
 /// NDJSON on stdout with `--json`, a status line on stderr otherwise.
@@ -465,28 +468,24 @@ fn event_sink(json: bool) -> Box<dyn EventSink> {
 
 /// `install` / `update`.
 fn install_command(args: InstallArgs, update: bool) -> ExitCode {
-    ensure_console(false);
     let pid = args.product_id;
     let sink = event_sink(args.json);
-    let fail = |e: &dyn std::fmt::Display, info: daisy_daemon::events::ErrorInfo| {
+    let finished = |manifest: Option<String>, install_dir: Option<String>, up_to_date, downloaded, error: Option<ErrorInfo>| {
+        sink.emit(Event::InstallFinished { product_id: pid, ok: error.is_none(), manifest, install_dir, up_to_date, downloaded, error })
+    };
+    let fail = |e: &CommandError| {
         tracing::error!(error = %e, "install failed");
-        sink.emit(Event::InstallFinished { product_id: pid, ok: false, manifest: None, install_dir: None, up_to_date: false, downloaded: 0, error: Some(info) });
+        finished(None, None, false, 0, Some(e.event_error()));
         if !args.json {
             eprintln!("error: {e}");
         }
         ExitCode::FAILURE
     };
-    let store = match account_store() {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
+    let Some(store) = account_store() else { return ExitCode::FAILURE };
     let Some(dmx) = dmx_from_env() else {
-        let e = commands::CommandError::Input("demux is disabled (DAISY_DMX_ADDR=off); installing needs it".into());
-        return fail(&e, e.event_error());
+        return fail(&CommandError::Input("demux is disabled (DAISY_DMX_ADDR=off); installing needs it".into()));
     };
-    let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
     let auth = ubiservices(0);
-    let uninstall_command = std::env::current_exe().ok().map(|exe| format!("\"{}\" uninstall {pid}", exe.display()));
     let env = commands::InstallEnv {
         store: &store,
         auth: auth.as_ref(),
@@ -495,28 +494,18 @@ fn install_command(args: InstallArgs, update: bool) -> ExitCode {
         installs: &WindowsInstallRegistry,
         launcher: &WindowsLauncherRegistry,
         default_root: daisy_daemon::data_dir().map(|d| d.join("games")),
-        uninstall_command,
+        uninstall_command: std::env::current_exe().ok().map(|exe| format!("\"{}\" uninstall {pid}", exe.display())),
         events: sink.as_ref(),
     };
-    let r = rt.block_on(commands::install_game(&args, update, &env));
-    rt.shutdown_timeout(Duration::from_secs(1));
+    let Some(r) = block_on(commands::install_game(&args, update, &env)) else { return ExitCode::FAILURE };
     match r {
-        Ok(commands::InstallOutcome::UpToDate { manifest_id, install_dir }) => {
-            sink.emit(Event::InstallFinished {
-                product_id: pid,
-                ok: true,
-                manifest: Some(manifest_id.clone()),
-                install_dir: Some(install_dir.display().to_string()),
-                up_to_date: true,
-                downloaded: 0,
-                error: None,
-            });
+        Ok(InstallOutcome::UpToDate { manifest_id, install_dir }) => {
+            finished(Some(manifest_id.clone()), Some(install_dir.display().to_string()), true, 0, None);
             if !args.json {
                 println!("Product {pid} is up to date ({manifest_id}) in {}.", install_dir.display());
             }
-            ExitCode::SUCCESS
         }
-        Ok(commands::InstallOutcome::Installed { report, install_dir }) => {
+        Ok(InstallOutcome::Installed { report, install_dir }) => {
             tracing::info!(
                 product_id = pid,
                 manifest = %report.manifest_id,
@@ -528,20 +517,12 @@ fn install_command(args: InstallArgs, update: bool) -> ExitCode {
                 bytes = report.bytes_downloaded,
                 "install finished"
             );
-            sink.emit(Event::InstallFinished {
-                product_id: pid,
-                ok: true,
-                manifest: Some(report.manifest_id.clone()),
-                install_dir: Some(install_dir.display().to_string()),
-                up_to_date: false,
-                downloaded: report.bytes_downloaded,
-                error: None,
-            });
+            let dir = install_dir.display().to_string();
+            finished(Some(report.manifest_id.clone()), Some(dir.clone()), false, report.bytes_downloaded, None);
             if !args.json {
                 println!(
-                    "Installed {} in {}: {} files ({} already right), {} slices downloaded ({:.1} MiB), {} reused from disk.",
+                    "Installed {} in {dir}: {} files ({} already right), {} slices downloaded ({:.1} MiB), {} reused from disk.",
                     report.manifest_id,
-                    install_dir.display(),
                     report.files_total,
                     report.files_unchanged,
                     report.slices_downloaded,
@@ -549,15 +530,53 @@ fn install_command(args: InstallArgs, update: bool) -> ExitCode {
                     report.slices_copied + report.slices_resumed
                 );
             }
+        }
+        Err(e) => return fail(&e),
+    }
+    ExitCode::SUCCESS
+}
+
+/// `uninstall`.
+fn uninstall_command(product_id: u32, dir: Option<PathBuf>, json: bool) -> ExitCode {
+    let sink = event_sink(json);
+    let daisy_root = daisy_daemon::data_dir().map(|d| d.join("games"));
+    let r = commands::uninstall_game(product_id, dir, &WindowsInstallRegistry, daisy_root.as_deref(), &WindowsLauncherRegistry, sink.as_ref());
+    sink.emit(match &r {
+        Ok(rep) => Event::UninstallFinished {
+            product_id,
+            ok: true,
+            removed_files: rep.removed_files,
+            kept_files: rep.kept_files,
+            error: None,
+        },
+        Err(e) => Event::UninstallFinished { product_id, ok: false, removed_files: 0, kept_files: 0, error: Some(e.event_error()) },
+    });
+    match r {
+        Ok(rep) => {
+            tracing::info!(product_id, removed = rep.removed_files, kept = rep.kept_files, "uninstall finished");
+            if !json {
+                println!(
+                    "Removed {} files and {} folders{}; {} other files kept.",
+                    rep.removed_files,
+                    rep.removed_dirs,
+                    if rep.removed_shortcuts > 0 { format!(", {} shortcuts", rep.removed_shortcuts) } else { String::new() },
+                    rep.kept_files
+                );
+            }
             ExitCode::SUCCESS
         }
-        Err(e) => fail(&e, e.event_error()),
+        Err(e) => {
+            tracing::error!(error = %e, "uninstall failed");
+            if !json {
+                eprintln!("error: {e}");
+            }
+            ExitCode::FAILURE
+        }
     }
 }
 
 /// `setup`: Zero-Connect mode. `--json` prints one object: the report, or `{"ok": false, "error": {kind, message}}`.
 fn setup_command(args: SetupArgs) -> ExitCode {
-    ensure_console(false);
     let Some(root) = machine_root() else {
         eprintln!("error: cannot locate %ProgramFiles% for Daisy's runtime folder");
         return ExitCode::FAILURE;
@@ -572,15 +591,16 @@ fn setup_command(args: SetupArgs) -> ExitCode {
         .collect();
     let user_dir_warning = runtime::user_writable_warning(&runtime_dir, &user_dirs);
     let key = runtime::WindowsLauncherKey;
+    let text = !args.json;
     let r: Result<serde_json::Value, runtime::RuntimeError> = match args.action {
         SetupAction::Status => runtime::status(&runtime_dir, &backup, &key).map(|s| {
-            if !args.json {
+            if text {
                 print!("{}", format_status(&s));
             }
             serde_json::json!({ "ok": true, "status": s })
         }),
         SetupAction::Restore => runtime::restore(&backup, &key).map(|rep| {
-            if !args.json {
+            if text {
                 match &rep.install_dir {
                     Some(d) => println!("Restored InstallDir to {d}."),
                     None => println!("Removed InstallDir again (there was none before setup)."),
@@ -597,7 +617,6 @@ fn setup_command(args: SetupArgs) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
             let fetcher = runtime::HttpRangeFetcher::new();
             let env = runtime::SetupEnv {
                 key: &key,
@@ -606,14 +625,13 @@ fn setup_command(args: SetupArgs) -> ExitCode {
                 daemon_exe,
                 installer_url: runtime::INSTALLER_URL.into(),
             };
-            if !args.json {
+            if text {
                 println!("Setting up the Daisy runtime in {}…", runtime_dir.display());
             }
-            let r = rt.block_on(runtime::setup(args.source, &runtime_dir, &backup, &env));
-            rt.shutdown_timeout(Duration::from_secs(1));
+            let Some(r) = block_on(runtime::setup(args.source, &runtime_dir, &backup, &env)) else { return ExitCode::FAILURE };
             r.map(|mut rep| {
                 rep.warnings.extend(user_dir_warning);
-                if !args.json {
+                if text {
                     print!("{}", format_setup(&rep));
                 }
                 serde_json::json!({ "ok": true, "setup": rep })
@@ -623,15 +641,14 @@ fn setup_command(args: SetupArgs) -> ExitCode {
     match r {
         Ok(v) => {
             if args.json {
-                println!("{}", commands::ascii_json(&v));
+                print_json(&v);
             }
             ExitCode::SUCCESS
         }
         Err(e) => {
             tracing::error!(error = %e, "setup failed");
             if args.json {
-                let v = serde_json::json!({ "ok": false, "error": { "kind": e.kind(), "message": e.to_string() } });
-                println!("{}", commands::ascii_json(&v));
+                print_json(&serde_json::json!({ "ok": false, "error": { "kind": e.kind(), "message": e.to_string() } }));
             } else {
                 eprintln!("error: {e}");
             }
@@ -703,44 +720,35 @@ fn format_status(st: &runtime::Status) -> String {
 /// The direct-use subcommands. Everything printed for the person goes to stdout/stderr; the log gets no emails,
 /// passwords or tickets.
 fn direct(cmd: Command) -> ExitCode {
-    let ok = |b: bool| if b { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    match &cmd {
+        Command::Run(_) => {}
+        // A console of our own: a shell that doesn't wait for a GUI program would read the same keystrokes.
+        Command::Login { cli: true, .. } => ensure_console(true),
+        _ => ensure_console(false),
+    }
     match cmd {
         Command::Help => {
-            ensure_console(false);
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
         Command::Games { json } => {
-            ensure_console(false);
             let Some(list) = report(games::discover(&WindowsInstallRegistry)) else { return ExitCode::FAILURE };
             if json {
-                println!("{}", commands::ascii_json(&commands::games_json(&list)));
+                print_json(&commands::games_json(&list));
             } else {
                 print!("{}", commands::format_games(&list));
             }
             ExitCode::SUCCESS
         }
         Command::Library { account, json, installs } => {
-            ensure_console(false);
-            let store = match account_store() {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
-            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let Some(store) = account_store() else { return ExitCode::FAILURE };
             let auth = ubiservices(0);
             let dmx = dmx_from_env();
             let provider = dmx.as_ref().map(|d| d as &dyn OwnedGamesProvider);
-            let r = rt.block_on(commands::library(
-                &store,
-                auth.as_ref(),
-                provider,
-                &WindowsInstallRegistry,
-                account.as_deref(),
-                &installs,
-            ));
-            let Some(lib) = report(r) else { return ExitCode::FAILURE };
+            let r = block_on(commands::library(&store, auth.as_ref(), provider, &WindowsInstallRegistry, account.as_deref(), &installs));
+            let Some(lib) = r.and_then(report) else { return ExitCode::FAILURE };
             if json {
-                println!("{}", commands::ascii_json(&lib));
+                print_json(&lib);
             } else {
                 print!("{}", library::format_library(&lib.games));
                 for e in &lib.errors {
@@ -750,63 +758,46 @@ fn direct(cmd: Command) -> ExitCode {
             ExitCode::SUCCESS
         }
         Command::Friends { account, json } => {
-            ensure_console(false);
-            let store = match account_store() {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
+            let Some(store) = account_store() else { return ExitCode::FAILURE };
             let Some(dmx) = dmx_from_env() else {
                 eprintln!("error: demux is disabled (DAISY_DMX_ADDR=off)");
                 return ExitCode::FAILURE;
             };
-            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
             let auth = ubiservices(0);
-            let r = rt.block_on(async {
+            let r = block_on(async {
                 let acct = store.resolve(account.as_deref()).map_err(|e| e.to_string())?;
                 let session = commands::sign_in(&store, auth.as_ref(), &acct).await.map_err(|e| e.to_string())?;
                 let provider = DmxFriendsProvider::new(dmx);
                 friends::fetch_once(&provider, &session, FRIENDS_SETTLE, FRIENDS_LIMIT).await.map_err(|e| e.to_string())
             });
-            let Some((list, requests)) = report(r) else { return ExitCode::FAILURE };
+            let Some((list, requests)) = r.and_then(report) else { return ExitCode::FAILURE };
             // Names stay on stdout; the log only gets counts.
             tracing::info!(friends = list.len(), requests = requests.len(), "friends listed");
-            if json {
-                println!("{}", commands::ascii_json(&serde_json::json!({ "friends": list, "requests": requests })));
-            } else {
-                print!("{}", friends::format_friends(&list, &requests));
-            }
+            print_as(json, &serde_json::json!({ "friends": list, "requests": requests }), |_| friends::format_friends(&list, &requests));
             ExitCode::SUCCESS
         }
         Command::Accounts(action) => {
-            ensure_console(false);
-            let store = match account_store() {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
+            let Some(store) = account_store() else { return ExitCode::FAILURE };
             match action {
                 AccountsCommand::List { json } => {
                     let Some(list) = report(store.list()) else { return ExitCode::FAILURE };
                     if json {
-                        println!("{}", commands::ascii_json(&commands::accounts_json(&list)));
+                        print_json(&commands::accounts_json(&list));
                     } else {
                         print!("{}", commands::format_accounts(&list));
                     }
                     ExitCode::SUCCESS
                 }
-                AccountsCommand::Default(sel) => ok(report(store.set_default(&sel))
+                AccountsCommand::Default(sel) => exit(report(store.set_default(&sel))
                     .map(|a| println!("Default account: {} ({})", a.display_name, a.profile_id))
                     .is_some()),
-                AccountsCommand::Remove(sel) => ok(report(store.remove(&sel))
+                AccountsCommand::Remove(sel) => exit(report(store.remove(&sel))
                     .map(|a| println!("Removed {} ({}) and its saved sign-in.", a.display_name, a.profile_id))
                     .is_some()),
             }
         }
         Command::Login { cli: false, .. } => {
-            ensure_console(false);
-            let store = match account_store() {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
+            let Some(store) = account_store() else { return ExitCode::FAILURE };
             println!("Opening Ubisoft's sign-in page in a new window…");
             // On this (main) thread, before any runtime: the window's thread must be a COM single-threaded apartment.
             let capture = match webview_login::sign_in(&weblogin::login_url()) {
@@ -822,34 +813,15 @@ fn direct(cmd: Command) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
             let auth = ubiservices(0);
-            let r = rt.block_on(commands::complete_web_login(auth.as_ref(), &store, &capture));
-            ok(report(r)
-                .map(|a| {
-                    let default = if a.default { " (default)" } else { "" };
-                    println!("Signed in as {} ({}){default}.", a.display_name, a.profile_id);
-                })
-                .is_some())
+            block_on(commands::complete_web_login(auth.as_ref(), &store, &capture)).map_or(ExitCode::FAILURE, signed_in)
         }
         Command::Login { cli: true, email } => {
-            ensure_console(true);
-            let store = match account_store() {
-                Ok(s) => s,
-                Err(code) => return code,
-            };
-            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
+            let Some(store) = account_store() else { return ExitCode::FAILURE };
             let auth = ubiservices(0);
-            let r = rt.block_on(commands::login(auth.as_ref(), &store, email, &mut StdioPrompter));
-            ok(report(r)
-                .map(|a| {
-                    let default = if a.default { " (default)" } else { "" };
-                    println!("Signed in as {} ({}){default}.", a.display_name, a.profile_id);
-                })
-                .is_some())
+            block_on(commands::login(auth.as_ref(), &store, email, &mut StdioPrompter)).map_or(ExitCode::FAILURE, signed_in)
         }
         Command::Verify { product_id, dir, json } => {
-            ensure_console(false);
             // A status line on stderr (text mode only), at most a few times a second.
             let last = Mutex::new(std::time::Instant::now());
             let status = |p: verify::Progress| {
@@ -874,79 +846,25 @@ fn direct(cmd: Command) -> ExitCode {
                 elapsed_ms = report.elapsed_ms,
                 "verify finished"
             );
-            if json {
-                println!("{}", commands::ascii_json(&report));
+            print_as(json, &report, verify::format_report);
+            if report.is_clean() {
+                ExitCode::SUCCESS
             } else {
-                print!("{}", verify::format_report(&report));
+                ExitCode::from(3)
             }
-            if report.is_clean() { ExitCode::SUCCESS } else { ExitCode::from(3) }
         }
         Command::Setup(args) => setup_command(args),
         Command::Install(args) => install_command(args, false),
         Command::Update(args) => install_command(args, true),
-        Command::Uninstall { product_id, dir, json } => {
-            ensure_console(false);
-            let sink = event_sink(json);
-            let daisy_root = daisy_daemon::data_dir().map(|d| d.join("games"));
-            let r = commands::uninstall_game(
-                product_id,
-                dir,
-                &WindowsInstallRegistry,
-                daisy_root.as_deref(),
-                &WindowsLauncherRegistry,
-                sink.as_ref(),
-            );
-            let finished = match &r {
-                Ok(rep) => Event::UninstallFinished {
-                    product_id,
-                    ok: true,
-                    removed_files: rep.removed_files,
-                    kept_files: rep.kept_files,
-                    error: None,
-                },
-                Err(e) => Event::UninstallFinished { product_id, ok: false, removed_files: 0, kept_files: 0, error: Some(e.event_error()) },
-            };
-            sink.emit(finished);
-            match r {
-                Ok(rep) => {
-                    tracing::info!(product_id, removed = rep.removed_files, kept = rep.kept_files, "uninstall finished");
-                    if !json {
-                        println!(
-                            "Removed {} files and {} folders{}; {} other files kept.",
-                            rep.removed_files,
-                            rep.removed_dirs,
-                            if rep.removed_shortcuts > 0 { format!(", {} shortcuts", rep.removed_shortcuts) } else { String::new() },
-                            rep.kept_files
-                        );
-                    }
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "uninstall failed");
-                    if !json {
-                        eprintln!("error: {e}");
-                    }
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        Command::Uninstall { product_id, dir, json } => uninstall_command(product_id, dir, json),
         Command::Run(args) => {
-            let sid = match pipes::current_session_id() {
-                Ok(sid) => sid,
-                Err(e) => {
-                    tracing::error!(error = %e, "cannot determine Windows session id");
-                    return ExitCode::FAILURE;
-                }
-            };
+            let Some(sid) = session_id() else { return ExitCode::FAILURE };
             if !claim_single_instance(sid) {
                 tracing::error!(sid, "run: daisy-daemon is already serving this session");
                 eprintln!("error: another daisy-daemon is already running in this session");
                 return ExitCode::FAILURE;
             }
-            let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
-            let code = rt.block_on(run_game(args, sid));
-            rt.shutdown_timeout(Duration::from_secs(1));
-            code
+            block_on(run_game(args, sid)).unwrap_or(ExitCode::FAILURE)
         }
         Command::Serve(_) => unreachable!("launcher mode is handled by main"),
     }
@@ -979,23 +897,12 @@ fn main() -> ExitCode {
     if !cli.ignored.is_empty() {
         tracing::info!(ignored = ?cli.ignored, "ignoring unknown launcher arguments");
     }
-
-    let sid = match pipes::current_session_id() {
-        Ok(sid) => sid,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot determine Windows session id");
-            return ExitCode::FAILURE;
-        }
-    };
+    let Some(sid) = session_id() else { return ExitCode::FAILURE };
     if !claim_single_instance(sid) {
         tracing::info!(sid, "daisy-daemon is already running in this session; exiting");
         return ExitCode::SUCCESS;
     }
-
-    let Some(rt) = new_runtime() else { return ExitCode::FAILURE };
-    let code = rt.block_on(run(cli, sid));
-    rt.shutdown_timeout(Duration::from_secs(1));
-    code
+    block_on(run(cli, sid)).unwrap_or(ExitCode::FAILURE)
 }
 
 /// What a command is, for the log: never its arguments (an email may be among them).

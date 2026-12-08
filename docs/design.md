@@ -60,7 +60,7 @@ We keep the exact same out-of-process GPUI overlay architecture already proven o
   - Testing unverified protocol changes on a main account before proving them safe on a throwaway account.
 
 ## What Carries Over
-- **From `main`:** `pipes.rs`, `framing.rs`, `proto.rs`, `handler.rs`, `auth.rs`, `dmx.rs`, `avatars.rs`, `lifecycle.rs`, `upcswap`, and `tools/sniffer`.
+- **From `main`:** `pipes.rs`, `framing.rs`, `proto.rs`, `handler.rs`, `auth.rs`, `dmx.rs`, `avatars.rs`, and `lifecycle.rs` (`upcswap` and `tools/sniffer` have since been removed).
 - **From `zeron/invite-friend-interactions-test` (`cd675fa`):** The `daisy-daemon` / `daisy-ipc` / `daisy-app` split, the GPUI transparent topmost overlay, `OverlayShowReq` / `OverlayStateChangedPush` handling, and fail-safe cursor handoff. Only the "future main launcher window" scope from that plan is dropped.
 
 ## Milestones

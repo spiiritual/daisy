@@ -1,27 +1,15 @@
-//! Install, update, repair and resume a game from its CDN manifest.
+//! Install, update, repair and resume a game from its CDN manifest (see `docs/protocol.md`):
+//! 1. **plan**: a file whose slices all hash right stays; any other is rebuilt in `uplay_download\<name>.part` from the
+//!    first source with the slice's SHA1 (an interrupted run's `.part`, the current file, any slice of the previously
+//!    installed manifest, else the CDN);
+//! 2. **download** the missing slices ([`CdnClient::fetch_slice`] checks each), writing them into every `.part` that
+//!    needs them; a URL the CDN refuses is asked for again;
+//! 3. **finalize**: rename each `.part` over its file, delete obsolete files, write `uplay_install.manifest` / `.state`
+//!    the way the launcher does, and the launcher's registry entries.
 //!
-//! 1. **Plan** (blocking, one pass over the disk). For each file of the selected chunks:
-//!    - the file is already right (size matches, every slice hashes right) → nothing to do;
-//!    - otherwise it is rebuilt in `uplay_download\<name>.part`, slice by slice, from the first source that has the
-//!      slice's bytes (checked by SHA1 before use): the `.part` left by an interrupted run, the same range of the
-//!      current file, any slice with that SHA1 in a file of the previously installed manifest (delta update), else the
-//!      CDN.
-//! 2. **Download** the missing slices: URLs from `download_service` in batches ([`URL_BATCH`]), up to
-//!    `concurrency` blobs in flight, each checked by [`CdnClient::fetch_slice`] (blob size + `downloadSha1`, decompress,
-//!    slice SHA1) and written into every `.part` that needs it. A URL the CDN refuses (expired) is asked for again.
-//! 3. **Finalize**: each `.part` is flushed and renamed over its file, files the old manifest had but the new one
-//!    hasn't are deleted, `uplay_install.manifest` (the CDN container as is) and `uplay_install.state` are written the way
-//!    the launcher writes them, `uplay_download` goes, and the launcher's registry entries are written.
-//!
-//! Interrupted at any point, a run leaves the old files (or valid `.part`s) and a state whose `downloading_sha1` names
-//! the target manifest; the next run picks up from there.
-//!
-//! Every name from the manifest goes through [`manifest::safe_relative_path`], and no path component below the install
-//! directory may be a symlink or junction ([`guarded_path`]).
-//!
-//! Not done (yet): the manifest's `installRuns` (DirectX and other redistributables), `installRegistry` values,
-//! firewall rules and shortcuts; the licences are not accepted on the user's behalf. The real launcher does those the
-//! next time it sees the game.
+//! An interrupted run leaves a state whose `downloading_sha1` names the target, and the next run resumes. Every name
+//! goes through [`manifest::safe_relative_path`], and nothing is written through a symlink or junction
+//! ([`guarded_path`]). `installRuns`, `installRegistry` and firewall rules are left to the Ubisoft launcher.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -34,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use prost::Message;
 use tokio::task::JoinSet;
 
-use crate::cdn::{CdnClient, CdnError, SliceSpec};
+use crate::cdn::{sha1, CdnClient, CdnError, SliceSpec};
 use crate::download_service::{DownloadServiceError, UrlSource, URL_BATCH};
 use crate::events::{ErrorKind, Event, EventSink, Phase};
 use crate::launcher_registry::{InstallRecord, LauncherRegistry, UninstallEntry};
@@ -69,8 +57,7 @@ pub enum InstallError {
     OtherProduct { dir: PathBuf, found: u32, wanted: u32 },
     /// A rebuilt file still misses slices when it should be complete (never renamed into place).
     Incomplete { file: String, missing: usize },
-    /// Uninstall: listed files that could not be deleted (in use?). The manifest, state and registry entries are
-    /// kept so `uninstall` can be run again.
+    /// Uninstall: listed files that could not be deleted (in use?); everything that marks the install is kept.
     FilesLeft { failed: u64, first: String },
 }
 
@@ -79,16 +66,16 @@ impl InstallError {
         match self {
             InstallError::UnsafePath(_) => ErrorKind::UnsafePath,
             InstallError::Manifest(_) => ErrorKind::Manifest,
-            InstallError::Unsupported(_) => ErrorKind::Unsupported,
+            InstallError::Unsupported(_) | InstallError::Cdn { error: CdnError::Unsupported(_), .. } => {
+                ErrorKind::Unsupported
+            }
             InstallError::NotInstalled(_) => ErrorKind::NotInstalled,
             InstallError::Urls(DownloadServiceError::NotOwned { .. }) => ErrorKind::NotOwned,
-            InstallError::Urls(_) => ErrorKind::Network,
-            InstallError::Cdn { error: CdnError::Integrity(_) | CdnError::Decompress(_), .. } => ErrorKind::Integrity,
-            InstallError::Cdn { error: CdnError::Unsupported(_), .. } => ErrorKind::Unsupported,
-            InstallError::Cdn { .. } => ErrorKind::Network,
+            InstallError::Cdn { error: CdnError::Integrity(_) | CdnError::Decompress(_), .. }
+            | InstallError::Incomplete { .. } => ErrorKind::Integrity,
+            InstallError::Urls(_) | InstallError::Cdn { .. } => ErrorKind::Network,
             InstallError::Io { .. } | InstallError::FilesLeft { .. } => ErrorKind::Disk,
             InstallError::OtherProduct { .. } => ErrorKind::WrongProduct,
-            InstallError::Incomplete { .. } => ErrorKind::Integrity,
         }
     }
 }
@@ -121,29 +108,37 @@ pub(crate) fn io_err(path: &Path, error: io::Error) -> InstallError {
     InstallError::Io { path: path.to_path_buf(), error }
 }
 
-fn unsafe_name(e: ManifestError) -> InstallError {
-    InstallError::UnsafePath(e.to_string())
+/// A worker task that panicked or was cancelled.
+fn join_err(e: impl fmt::Display) -> InstallError {
+    InstallError::Io { path: PathBuf::new(), error: io::Error::other(e.to_string()) }
+}
+
+fn safe_rel(name: &str) -> Result<PathBuf, InstallError> {
+    manifest::safe_relative_path(name).map_err(|e: ManifestError| InstallError::UnsafePath(e.to_string()))
+}
+
+pub(crate) fn emit_warnings(events: &dyn EventSink, product_id: u32, warnings: &[String]) {
+    for w in warnings {
+        events.emit(Event::Warning { product_id, message: w.clone() });
+    }
 }
 
 // ───────────────────────────── path guard ─────────────────────────────
 
 /// A symlink, junction or other reparse point.
 pub fn is_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Fail if any existing component of `root\rel` below `root` is a symlink or junction (so nothing written or deleted
-/// through it can land outside `root`). `rel` must be relative (as [`manifest::safe_relative_path`] makes them).
+/// through it can land outside `root`). `rel` must be relative.
 pub fn check_no_links(root: &Path, rel: &Path) -> Result<(), InstallError> {
     let mut p = root.to_path_buf();
     for c in rel.components() {
@@ -162,17 +157,9 @@ pub fn check_no_links(root: &Path, rel: &Path) -> Result<(), InstallError> {
 
 /// `root` joined with manifest file `name`: [`manifest::safe_relative_path`] plus [`check_no_links`].
 pub fn guarded_path(root: &Path, name: &str) -> Result<PathBuf, InstallError> {
-    let rel = manifest::safe_relative_path(name).map_err(unsafe_name)?;
+    let rel = safe_rel(name)?;
     check_no_links(root, &rel)?;
     Ok(root.join(rel))
-}
-
-/// `uplay_download\<name>.part`, relative to the install directory.
-fn part_rel(name: &str) -> Result<PathBuf, InstallError> {
-    let rel = manifest::safe_relative_path(name).map_err(unsafe_name)?;
-    let mut s = rel.into_os_string();
-    s.push(".part");
-    Ok(Path::new(DOWNLOAD_DIR).join(s))
 }
 
 /// Remove a file, clearing the read-only attribute if that is what stops it.
@@ -221,11 +208,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     })
 }
 
-// ───────────────────────────── hashing and copying ranges ─────────────────────────────
-
-fn sha1(data: &[u8]) -> [u8; 20] {
-    sha1_smol::Sha1::from(data).digest().bytes()
+/// Remove `root\uplay_download`, never through a link.
+pub(crate) fn remove_download_dir(root: &Path) -> Result<(), String> {
+    let dir = root.join(DOWNLOAD_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if is_link(&m) => Err(format!("{} is a link; left alone", dir.display())),
+        Ok(m) if m.is_dir() => fs::remove_dir_all(&dir).map_err(|e| format!("could not remove {}: {e}", dir.display())),
+        _ => Ok(()),
+    }
 }
+
+// ───────────────────────────── hashing and copying ranges ─────────────────────────────
 
 /// SHA1 of `len` bytes at `offset`; `None` if the file is shorter.
 fn hash_range(f: &mut fs::File, offset: u64, len: u64, buf: &mut Vec<u8>) -> io::Result<Option<[u8; 20]>> {
@@ -246,7 +239,7 @@ fn hash_range(f: &mut fs::File, offset: u64, len: u64, buf: &mut Vec<u8>) -> io:
     Ok(Some(h.digest().bytes()))
 }
 
-/// `len` bytes at `offset` of `path` if they hash to `sha1`.
+/// `len` bytes at `offset` of `path` if they hash to `want`.
 fn read_verified(path: &Path, offset: u64, len: u64, want: &[u8; 20]) -> Option<Vec<u8>> {
     let mut f = fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(offset)).ok()?;
@@ -345,13 +338,6 @@ pub fn filetime_now() -> u64 {
     (unix.as_secs() + 11_644_473_600) * 10_000_000 + u64::from(unix.subsec_nanos() / 100)
 }
 
-fn text_files(list: &Option<manifest::TextFileList>) -> Option<state::TextFileList> {
-    list.as_ref().map(|l| state::TextFileList {
-        root_path: l.root_path.clone(),
-        files: l.files.iter().map(|f| state::TextFileEntry { file_name: f.file_name.clone(), locale: f.locale.clone() }).collect(),
-    })
-}
-
 /// `uplay_install.state` after installing `mf`, keeping what the old state had that daisy doesn't manage (licences,
 /// installers, shortcuts, registry entries, the original install date).
 pub fn installed_state(old: Option<&DownloadInstallState>, mf: &ManifestFile, opts: &InstallOptions) -> DownloadInstallState {
@@ -382,11 +368,9 @@ pub fn installed_state(old: Option<&DownloadInstallState>, mf: &ManifestFile, op
         s.installed_languages.push(opts.language.clone());
     }
     s.downloading_languages.clear();
-    if opts.game_name.is_some() {
-        s.game_name = opts.game_name.clone();
-    }
-    s.readme_files = text_files(&m.readme_files).or(s.readme_files);
-    s.manual_files = text_files(&m.manual_files).or(s.manual_files);
+    s.game_name = opts.game_name.clone().or(s.game_name);
+    s.readme_files = m.readme_files.clone().or(s.readme_files);
+    s.manual_files = m.manual_files.clone().or(s.manual_files);
     s.game_version = m.game_version.clone().or(s.game_version);
     s.uplay_id = Some(opts.product_id);
     s.patch_required = Some(false);
@@ -407,12 +391,19 @@ struct Rebuild {
     pending: usize,
 }
 
-/// One CDN blob, written to every (file, offset) that has that slice.
+/// One CDN blob, written to every (rebuild, offset) that has that slice.
 #[derive(Debug, Clone)]
 struct Download {
     cdn_path: String,
     spec: SliceSpec,
     writes: Vec<(usize, u64)>,
+}
+
+impl Download {
+    /// Bytes fetched from the CDN for this blob.
+    fn blob_size(&self) -> u64 {
+        self.spec.download_size.unwrap_or(self.spec.size)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -428,13 +419,10 @@ struct Plan {
     slices_copied: u64,
 }
 
-struct LocalSlice {
-    path: PathBuf,
-    offset: u64,
-    len: u64,
-}
+/// A slice of a previously installed file: path, offset, length (unchecked until [`read_verified`]).
+type LocalSlice = (PathBuf, u64, u64);
 
-/// Slices of the previously installed files that are on disk, by SHA1 (not yet checked: [`read_verified`] does that).
+/// Slices of the previously installed files that are on disk, by SHA1.
 fn local_index(root: &Path, old: Option<&ManifestFile>) -> HashMap<[u8; 20], Vec<LocalSlice>> {
     let mut index: HashMap<[u8; 20], Vec<LocalSlice>> = HashMap::new();
     let Some(old) = old else { return index };
@@ -446,7 +434,7 @@ fn local_index(root: &Path, old: Option<&ManifestFile>) -> HashMap<[u8; 20], Vec
         }
         let Ok(layout) = manifest::slice_layout(f, slice_size) else { continue };
         for r in layout {
-            index.entry(r.sha1).or_default().push(LocalSlice { path: path.clone(), offset: r.offset, len: r.len });
+            index.entry(r.sha1).or_default().push((path.clone(), r.offset, r.len));
         }
     }
     index
@@ -456,7 +444,7 @@ fn make_plan(
     root: &Path,
     mf: &ManifestFile,
     old: Option<&ManifestFile>,
-    opts_language: &str,
+    language: &str,
     only: Option<&FileFilter>,
 ) -> Result<Plan, InstallError> {
     let m = &mf.manifest;
@@ -471,11 +459,8 @@ fn make_plan(
     let mut by_blob: HashMap<String, usize> = HashMap::new();
     let mut buf = Vec::new();
 
-    let selected = m.chunks.iter().filter(|c| chunk_selected(c, opts_language)).flat_map(|c| c.files.iter());
-    for file in selected {
-        if only.is_some_and(|f| !f(&file.name)) {
-            continue;
-        }
+    let selected = m.chunks.iter().filter(|c| chunk_selected(c, language)).flat_map(|c| c.files.iter());
+    for file in selected.filter(|f| only.is_none_or(|keep| keep(&f.name))) {
         let dest = guarded_path(root, &file.name)?;
         if file.is_dir {
             plan.dirs.push(dest);
@@ -502,8 +487,10 @@ fn make_plan(
             }
         }
 
-        let rel = manifest::safe_relative_path(&file.name).map_err(unsafe_name)?;
-        let part_rel = part_rel(&file.name)?;
+        let rel = safe_rel(&file.name)?;
+        let mut part_name = rel.clone().into_os_string();
+        part_name.push(".part");
+        let part_rel = Path::new(DOWNLOAD_DIR).join(part_name);
         check_no_links(root, &part_rel)?;
         let part = root.join(&part_rel);
         if let Some(parent) = part.parent() {
@@ -524,7 +511,9 @@ fn make_plan(
             let local = if in_place[i] {
                 read_verified(&dest, r.offset, r.len, &r.sha1)
             } else {
-                index.get(&r.sha1).and_then(|cands| cands.iter().filter(|c| c.len == r.len).find_map(|c| read_verified(&c.path, c.offset, c.len, &r.sha1)))
+                index.get(&r.sha1).and_then(|cands| {
+                    cands.iter().filter(|c| c.2 == r.len).find_map(|(p, off, len)| read_verified(p, *off, *len, &r.sha1))
+                })
             };
             if let Some(data) = local {
                 pf.seek(SeekFrom::Start(r.offset)).and_then(|_| pf.write_all(&data)).map_err(|e| io_err(&part, e))?;
@@ -544,8 +533,9 @@ fn make_plan(
             let cdn_path = manifest::slice_path(m.version, &download_sha1.unwrap_or(r.sha1))
                 .ok_or_else(|| InstallError::Manifest(format!("{}: slice {i} has no usable hash", file.name)))?;
             let d = *by_blob.entry(cdn_path.clone()).or_insert_with(|| {
-                plan.download_total = plan.download_total.saturating_add(spec.download_size.unwrap_or(spec.size));
-                plan.downloads.push(Download { cdn_path, spec, writes: Vec::new() });
+                let d = Download { cdn_path, spec, writes: Vec::new() };
+                plan.download_total = plan.download_total.saturating_add(d.blob_size());
+                plan.downloads.push(d);
                 plan.downloads.len() - 1
             });
             plan.downloads[d].writes.push((idx, r.offset));
@@ -588,11 +578,11 @@ async fn run_downloads(
     let mut retries = vec![0u8; plan.downloads.len()];
     let mut set: JoinSet<(usize, Result<u64, TaskError>)> = JoinSet::new();
     let concurrency = concurrency.max(1);
-    let bytes_done_before = plan.bytes_total.saturating_sub(plan.downloads.iter().map(|d| d.spec.size * d.writes.len() as u64).sum());
+    let to_write: u64 = plan.downloads.iter().map(|d| d.spec.size * d.writes.len() as u64).sum();
     let mut c = Counters {
         started: Instant::now(),
         downloaded: 0,
-        written: bytes_done_before,
+        written: plan.bytes_total.saturating_sub(to_write),
         files_done: plan.files_unchanged + plan.rebuilds.iter().filter(|r| r.pending == 0).count() as u64,
         last_emit: None,
     };
@@ -622,21 +612,18 @@ async fn run_downloads(
             let batch: Vec<usize> = queue.drain(..queue.len().min(URL_BATCH)).collect();
             let paths: Vec<String> = batch.iter().map(|&i| plan.downloads[i].cdn_path.clone()).collect();
             let mirrors = match urls.urls(&paths).await {
-                Ok(m) => m,
-                Err(e) => {
-                    set.abort_all();
-                    return Err(InstallError::Urls(e));
-                }
-            };
-            // `zip` would silently drop the paths without an answer, leaving their slices unwritten.
-            if mirrors.len() != batch.len() {
-                set.abort_all();
-                return Err(InstallError::Urls(DownloadServiceError::Protocol(format!(
+                // `zip` would silently drop the paths without an answer, leaving their slices unwritten.
+                Ok(m) if m.len() != batch.len() => Err(DownloadServiceError::Protocol(format!(
                     "asked for {} URLs, got {}",
                     batch.len(),
-                    mirrors.len()
-                ))));
-            }
+                    m.len()
+                ))),
+                r => r,
+            };
+            let mirrors = mirrors.map_err(|e| {
+                set.abort_all();
+                InstallError::Urls(e)
+            })?;
             ready.extend(batch.into_iter().zip(mirrors));
         }
         while set.len() < concurrency {
@@ -665,14 +652,14 @@ async fn run_downloads(
             }
             continue;
         };
-        let (i, result) = joined.map_err(|e| InstallError::Io { path: PathBuf::new(), error: io::Error::other(e.to_string()) })?;
+        let (i, result) = joined.map_err(join_err)?;
         match result {
             Ok(written) => {
                 let d = &plan.downloads[i];
-                c.downloaded += d.spec.download_size.unwrap_or(d.spec.size);
+                c.downloaded += d.blob_size();
                 c.written += written;
                 report.slices_downloaded += 1;
-                report.bytes_downloaded += d.spec.download_size.unwrap_or(d.spec.size);
+                report.bytes_downloaded += d.blob_size();
                 for &(r, _) in &d.writes {
                     let rb = &mut plan.rebuilds[r];
                     rb.pending -= 1;
@@ -737,26 +724,15 @@ fn remove_obsolete(root: &Path, old: &ManifestFile, new: &ManifestFile) -> (u64,
     let (mut removed, mut warnings) = (0, Vec::new());
     for f in old.manifest.files().filter(|f| !f.is_dir && !keep.contains(&name_key(&f.name))) {
         match guarded_path(root, &f.name) {
-            Ok(p) => match fs::symlink_metadata(&p) {
-                Ok(m) if m.is_file() => match remove_file(&p) {
-                    Ok(()) => removed += 1,
-                    Err(e) => warnings.push(format!("could not delete obsolete {}: {e}", f.name)),
-                },
-                _ => {}
+            Ok(p) if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file()) => match remove_file(&p) {
+                Ok(()) => removed += 1,
+                Err(e) => warnings.push(format!("could not delete obsolete {}: {e}", f.name)),
             },
+            Ok(_) => {}
             Err(e) => warnings.push(format!("left obsolete {}: {e}", f.name)),
         }
     }
     (removed, warnings)
-}
-
-fn remove_download_dir(root: &Path) -> Result<(), String> {
-    let dir = root.join(DOWNLOAD_DIR);
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if is_link(&m) => Err(format!("{} is a link; left alone", dir.display())),
-        Ok(m) if m.is_dir() => fs::remove_dir_all(&dir).map_err(|e| format!("could not remove {}: {e}", dir.display())),
-        _ => Ok(()),
-    }
 }
 
 // ───────────────────────────── install ─────────────────────────────
@@ -790,14 +766,14 @@ pub async fn install(
     let root = opts.install_dir.clone();
     let mf = &target.manifest;
     let partial = opts.only.is_some();
-    mf.check_paths().map_err(unsafe_name)?;
+    let phase = |phase| events.emit(Event::Phase { product_id: pid, phase });
+    mf.check_paths().map_err(|e| InstallError::UnsafePath(e.to_string()))?;
     fs::create_dir_all(&root).map_err(|e| io_err(&root, e))?;
     let (old_manifest, old_state) = read_old(&root)?;
     // Another game's install: its old manifest would drive `remove_obsolete` through its files. Refuse outright.
     if let Some(found) = old_state.as_ref().and_then(|s| s.uplay_id).filter(|&id| id != pid) {
         return Err(InstallError::OtherProduct { dir: root, found, wanted: pid });
     }
-    let mut report = InstallReport { manifest_id: mf.id.clone(), partial, ..Default::default() };
 
     // Mark the download in progress (what the launcher does), so an interrupted run is recognisable.
     if !partial {
@@ -808,17 +784,22 @@ pub async fn install(
         write_atomic(&root.join(INSTALL_STATE), &s.encode_to_vec())?;
     }
 
-    events.emit(Event::Phase { product_id: pid, phase: Phase::Planning });
+    phase(Phase::Planning);
     let mut plan = {
         let (root, mf2, old, lang, only) = (root.clone(), mf.clone(), old_manifest.clone(), opts.language.clone(), opts.only.clone());
         tokio::task::spawn_blocking(move || make_plan(&root, &mf2, old.as_ref(), &lang, only.as_ref()))
             .await
-            .map_err(|e| InstallError::Io { path: PathBuf::new(), error: io::Error::other(e.to_string()) })??
+            .map_err(join_err)??
     };
-    report.files_total = plan.files_total;
-    report.files_unchanged = plan.files_unchanged;
-    report.slices_resumed = plan.slices_resumed;
-    report.slices_copied = plan.slices_copied;
+    let mut report = InstallReport {
+        manifest_id: mf.id.clone(),
+        partial,
+        files_total: plan.files_total,
+        files_unchanged: plan.files_unchanged,
+        slices_resumed: plan.slices_resumed,
+        slices_copied: plan.slices_copied,
+        ..Default::default()
+    };
     events.emit(Event::InstallStarted {
         product_id: pid,
         manifest: mf.id.clone(),
@@ -830,11 +811,11 @@ pub async fn install(
     });
 
     if !plan.downloads.is_empty() {
-        events.emit(Event::Phase { product_id: pid, phase: Phase::Downloading });
+        phase(Phase::Downloading);
         run_downloads(pid, &mut plan, urls, cdn, opts.concurrency, opts.progress_every, events, &mut report).await?;
     }
 
-    events.emit(Event::Phase { product_id: pid, phase: Phase::Finalizing });
+    phase(Phase::Finalizing);
     finalize_files(&root, &plan)?;
     if !partial {
         if let Some(old) = &old_manifest {
@@ -851,7 +832,7 @@ pub async fn install(
     }
 
     if !partial {
-        events.emit(Event::Phase { product_id: pid, phase: Phase::PostInstall });
+        phase(Phase::PostInstall);
         let record = InstallRecord { install_dir: root.clone(), language: opts.language.clone() };
         if let Err(e) = registry.write_install(pid, &record) {
             report.warnings.push(format!("could not register the install with the launcher (Installs\\{pid}): {e}"));
@@ -878,9 +859,7 @@ pub async fn install(
             ));
         }
     }
-    for w in &report.warnings {
-        events.emit(Event::Warning { product_id: pid, message: w.clone() });
-    }
-    events.emit(Event::Phase { product_id: pid, phase: Phase::Done });
+    emit_warnings(events, pid, &report.warnings);
+    phase(Phase::Done);
     Ok(report)
 }

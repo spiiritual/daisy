@@ -1,19 +1,7 @@
-//! Starting `daisy-app` (the overlay UI) while a game is served, and making sure it never outlives the daemon.
-//!
-//! - **Which exe:** `DAISY_APP_EXE` (a path), else `daisy-app.exe` next to `daisy-daemon.exe` ([`locate_app`]).
-//!   `DAISY_OVERLAY=off` turns the whole thing off ([`overlay_enabled`]).
-//! - **When:** once a game connection is open ([`AppState::game_idle_since`] is `None` after
-//!   [`AppState::game_served`]) and no UI is connected to the control pipe — a `daisy-app` the user started
-//!   themselves (it reconnects every second) gets [`SuperviseOptions::settle`] to show up first. If our child dies while
-//!   the game is still running it is restarted after a pause that doubles each time ([`SuperviseOptions::backoff`]:
-//!   1 s, 2 s, 4 s), at most [`SuperviseOptions::max_restarts`] times; a child that lived
-//!   [`SuperviseOptions::healthy_after`] (30 s) starts the count over, and so does each new game session. A launch
-//!   error (no exe, access denied) is not retried until the next game session.
-//! - **Never an orphan:** the child is created suspended, put in a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-//!   and only then resumed (if that fails it is terminated), so Windows kills it when the daemon's last handle to the
-//!   job closes, even if the daemon crashes at any moment. On a clean stop the child, which
-//!   was started with [`DAEMON_PID_ARG`], quits by itself when the control pipe closes; whatever is left after
-//!   [`SuperviseOptions::grace`] is killed.
+//! Starting `daisy-app` (the overlay UI) while a game is connected and no UI is, and making sure it never outlives
+//! the daemon: the child is created suspended, put in a kill-on-close Job Object and only then resumed, so Windows
+//! kills it even if the daemon crashes. Crashes are retried with a doubling back-off per game session
+//! ([`SuperviseOptions`]); a launch error waits for the next game session.
 
 use std::ffi::OsString;
 use std::io;
@@ -68,13 +56,9 @@ pub struct ProcessLauncher {
 }
 
 impl ProcessLauncher {
-    pub fn new(exe: impl Into<PathBuf>, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
-        Self { exe: exe.into(), args: args.into_iter().map(Into::into).collect() }
-    }
-
     /// `daisy-app.exe --daemon-pid <ours>`.
     pub fn daisy_app(exe: impl Into<PathBuf>) -> Self {
-        Self::new(exe, [OsString::from(DAEMON_PID_ARG), OsString::from(std::process::id().to_string())])
+        Self { exe: exe.into(), args: vec![DAEMON_PID_ARG.into(), std::process::id().to_string().into()] }
     }
 }
 
@@ -144,8 +128,8 @@ impl Drop for Job {
     }
 }
 
-/// Resume the threads of `pid`, a process created with `CREATE_SUSPENDED` (so: its main thread). `std::process::Child`
-/// doesn't keep the main thread's handle, so it is found in a thread snapshot.
+/// Resume the threads of `pid`, created with `CREATE_SUSPENDED` (`Child` doesn't keep the main thread's handle, so it
+/// is found in a thread snapshot).
 fn resume_suspended(pid: u32) -> io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -188,9 +172,8 @@ fn resume_suspended(pid: u32) -> io::Result<()> {
 }
 
 impl JobChild {
-    /// Start `exe args…` suspended, put it in a fresh kill-on-close job and only then let it run, so there is no moment
-    /// in which it (or a process it starts) could outlive a daemon that dies. Fails closed: if the job can't be created
-    /// or assigned, or the process resumed, nothing is left running and the error is returned.
+    /// Start `exe args…` suspended, put it in a fresh kill-on-close job and only then let it run. Fails closed: on any
+    /// error nothing is left running.
     pub fn spawn(exe: &Path, args: &[OsString]) -> io::Result<Self> {
         use std::os::windows::process::CommandExt;
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -250,8 +233,7 @@ pub struct SuperviseOptions {
     pub settle: Duration,
     /// On stop: how long the child gets to quit on its own before it is killed.
     pub grace: Duration,
-    /// Relaunches after the child died on its own, per game session (the count starts over with each new game
-    /// connection, and after a child that lived [`SuperviseOptions::healthy_after`]).
+    /// Relaunches after the child died on its own, per game session (reset by a child that lived `healthy_after`).
     pub max_restarts: u32,
     /// Wait before the first relaunch; doubled for each further one (1 s, 2 s, 4 s…).
     pub backoff: Duration,
@@ -277,8 +259,8 @@ fn game_running(state: &AppState) -> bool {
     state.game_served() && state.game_idle_since().is_none()
 }
 
-/// Keep the overlay UI running while a game is (see the module docs) until `stop` turns `true` (or its sender goes);
-/// then let it quit and kill what is left.
+/// Keep the overlay UI running while a game is, until `stop` turns `true` (or its sender goes); then let it quit (it
+/// was started with [`DAEMON_PID_ARG`], so it does when the control pipe closes) and kill what is left.
 pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>, mut stop: watch::Receiver<bool>, opts: SuperviseOptions) {
     use tokio::time::Instant;
     let start = Instant::now();
@@ -361,7 +343,7 @@ pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>,
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
     use std::sync::Mutex;
 
     use super::*;
@@ -380,41 +362,48 @@ mod tests {
         Arc::new(AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), 3352))
     }
 
+    /// A child's flags: (exited on its own, killed).
+    type Flags = Arc<(AtomicBool, AtomicBool)>;
+
     #[derive(Default)]
     struct Fake {
         launches: AtomicU32,
-        /// The last child's flags: (exited on its own, killed).
-        last: Mutex<Option<Arc<(AtomicBool, AtomicBool)>>>,
-        /// Children exit by themselves when the stop comes (like daisy-app when the pipe closes).
-        polite: bool,
+        last: Mutex<Option<Flags>>,
     }
 
-    struct FakeChild(Arc<(AtomicBool, AtomicBool)>);
+    struct FakeChild(Flags);
 
     impl OverlayChild for FakeChild {
         fn pid(&self) -> u32 {
             42
         }
         fn has_exited(&mut self) -> bool {
-            self.0 .0.load(Ordering::SeqCst) || self.0 .1.load(Ordering::SeqCst)
+            self.0 .0.load(SeqCst) || self.0 .1.load(SeqCst)
         }
         fn kill(&mut self) {
-            self.0 .1.store(true, Ordering::SeqCst);
+            self.0 .1.store(true, SeqCst);
         }
     }
 
     impl OverlayLauncher for Fake {
         fn launch(&self) -> io::Result<Box<dyn OverlayChild>> {
-            self.launches.fetch_add(1, Ordering::SeqCst);
-            let flags = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
+            self.launches.fetch_add(1, SeqCst);
+            let flags = Flags::default();
             *self.last.lock().unwrap() = Some(flags.clone());
             Ok(Box::new(FakeChild(flags)))
         }
     }
 
     impl Fake {
-        fn last(&self) -> Arc<(AtomicBool, AtomicBool)> {
+        fn launches(&self) -> u32 {
+            self.launches.load(SeqCst)
+        }
+        fn last(&self) -> Flags {
             self.last.lock().unwrap().clone().expect("launched")
+        }
+        /// The last child exits by itself.
+        fn crash(&self) {
+            self.last().0.store(true, SeqCst);
         }
     }
 
@@ -429,16 +418,29 @@ mod tests {
         }
     }
 
-    fn launches(fake: &Fake) -> u32 {
-        fake.launches.load(Ordering::SeqCst)
-    }
-
     async fn sleep_ms(ms: u64) {
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 
-    async fn settle() {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+    /// `supervise` running in the background.
+    struct Supervisor {
+        stop: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn start(st: &Arc<AppState>, launcher: Arc<dyn OverlayLauncher>, o: SuperviseOptions) -> Supervisor {
+        let (stop, rx) = watch::channel(false);
+        Supervisor { stop, task: tokio::spawn(supervise(st.clone(), launcher, rx, o)) }
+    }
+
+    impl Supervisor {
+        async fn join(self) {
+            tokio::time::timeout(Duration::from_secs(2), self.task).await.unwrap().unwrap();
+        }
+        async fn stop(self) {
+            self.stop.send(true).unwrap();
+            self.join().await;
+        }
     }
 
     #[test]
@@ -470,117 +472,98 @@ mod tests {
     #[tokio::test]
     async fn starts_only_while_a_game_runs_and_stops_with_the_daemon() {
         let st = state();
-        let fake = Arc::new(Fake { polite: false, ..Default::default() });
-        let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, opts()));
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 0, "no game yet");
+        let fake = Arc::new(Fake::default());
+        let sup = start(&st, fake.clone(), opts());
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 0, "no game yet");
 
         let game = st.game_connection();
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 1);
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 1, "one is enough");
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 1);
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 1, "one is enough");
 
         // It crashes while the game runs: restarted once (max_restarts 1), then given up on.
-        fake.last().0.store(true, Ordering::SeqCst);
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 2);
-        fake.last().0.store(true, Ordering::SeqCst);
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 2, "gave up");
+        fake.crash();
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 2);
+        fake.crash();
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 2, "gave up");
         drop(game);
-
-        stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        sup.stop().await;
     }
 
     #[tokio::test]
     async fn restarts_back_off_and_a_new_game_resets_the_budget() {
         let st = state();
         let fake = Arc::new(Fake::default());
-        let (stop, rx) = watch::channel(false);
-        let o = SuperviseOptions { max_restarts: 2, backoff: Duration::from_millis(150), ..opts() };
-        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, o));
+        let sup = start(&st, fake.clone(), SuperviseOptions { max_restarts: 2, backoff: Duration::from_millis(150), ..opts() });
         let game = st.game_connection();
         sleep_ms(60).await;
-        assert_eq!(launches(&fake), 1);
+        assert_eq!(fake.launches(), 1);
 
         // First crash: back after 150 ms, not before.
-        fake.last().0.store(true, Ordering::SeqCst);
+        fake.crash();
         sleep_ms(50).await;
-        assert_eq!(launches(&fake), 1, "still backing off");
+        assert_eq!(fake.launches(), 1, "still backing off");
         sleep_ms(250).await;
-        assert_eq!(launches(&fake), 2);
+        assert_eq!(fake.launches(), 2);
         // Second crash: 300 ms this time.
-        fake.last().0.store(true, Ordering::SeqCst);
+        fake.crash();
         sleep_ms(180).await;
-        assert_eq!(launches(&fake), 2, "the pause doubled");
+        assert_eq!(fake.launches(), 2, "the pause doubled");
         sleep_ms(400).await;
-        assert_eq!(launches(&fake), 3);
+        assert_eq!(fake.launches(), 3);
         // Third crash: out of restarts for this game.
-        fake.last().0.store(true, Ordering::SeqCst);
+        fake.crash();
         sleep_ms(800).await;
-        assert_eq!(launches(&fake), 3, "gave up for this game");
+        assert_eq!(fake.launches(), 3, "gave up for this game");
 
         // The game closes and another starts: a fresh budget, started at once.
         drop(game);
         sleep_ms(30).await;
         let _game = st.game_connection();
         sleep_ms(60).await;
-        assert_eq!(launches(&fake), 4, "a new game session starts it again");
-
-        stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert_eq!(fake.launches(), 4, "a new game session starts it again");
+        sup.stop().await;
     }
 
     #[tokio::test]
     async fn a_child_that_lived_long_enough_does_not_use_up_the_budget() {
         let st = state();
         let fake = Arc::new(Fake::default());
-        let (stop, rx) = watch::channel(false);
         // Every child counts as healthy: no exit is held against the next one.
-        let o = SuperviseOptions { max_restarts: 1, healthy_after: Duration::ZERO, ..opts() };
-        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, o));
+        let sup = start(&st, fake.clone(), SuperviseOptions { max_restarts: 1, healthy_after: Duration::ZERO, ..opts() });
         let _game = st.game_connection();
         sleep_ms(60).await;
         for n in 2..=4 {
-            fake.last().0.store(true, Ordering::SeqCst);
+            fake.crash();
             sleep_ms(80).await;
-            assert_eq!(launches(&fake), n);
+            assert_eq!(fake.launches(), n);
         }
-        stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        sup.stop().await;
     }
 
     #[tokio::test]
-    async fn a_child_that_does_not_quit_is_killed_at_stop() {
-        let st = state();
-        let fake = Arc::new(Fake::default());
-        let (stop, rx) = watch::channel(false);
-        let _game = st.game_connection();
-        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, opts()));
-        settle().await;
-        let flags = fake.last();
-        drop(stop); // the sender going away counts as a stop
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-        assert!(flags.1.load(Ordering::SeqCst), "killed after the grace period");
-    }
-
-    #[tokio::test]
-    async fn a_child_that_quits_by_itself_is_not_killed() {
-        let st = state();
-        let fake = Arc::new(Fake { polite: true, ..Default::default() });
-        let (stop, rx) = watch::channel(false);
-        let _game = st.game_connection();
-        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, opts()));
-        settle().await;
-        let flags = fake.last();
-        stop.send(true).unwrap();
-        // What daisy-app does when the control pipe closes.
-        flags.0.store(fake.polite, Ordering::SeqCst);
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
-        assert!(!flags.1.load(Ordering::SeqCst), "not killed");
+    async fn a_child_that_does_not_quit_is_killed_at_stop_and_a_polite_one_is_not() {
+        for polite in [false, true] {
+            let st = state();
+            let fake = Arc::new(Fake::default());
+            let _game = st.game_connection();
+            let sup = start(&st, fake.clone(), opts());
+            sleep_ms(60).await;
+            let flags = fake.last();
+            if polite {
+                sup.stop.send(true).unwrap();
+                // What daisy-app does when the control pipe closes.
+                flags.0.store(true, SeqCst);
+            } else {
+                drop(sup.stop); // the sender going away counts as a stop
+            }
+            tokio::time::timeout(Duration::from_secs(2), sup.task).await.unwrap().unwrap();
+            assert_eq!(flags.1.load(SeqCst), !polite, "killed after the grace period only if it didn't quit");
+        }
     }
 
     #[tokio::test]
@@ -593,41 +576,34 @@ mod tests {
             if st.control_clients() == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            sleep_ms(5).await;
         }
         let _game = st.game_connection();
-        let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(supervise(st.clone(), fake.clone(), rx, opts()));
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 0, "the user's own daisy-app is connected");
+        let sup = start(&st, fake.clone(), opts());
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 0, "the user's own daisy-app is connected");
         drop(client);
-        settle().await;
-        assert_eq!(fake.launches.load(Ordering::SeqCst), 1, "started once the UI went away");
-        stop.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        sleep_ms(60).await;
+        assert_eq!(fake.launches(), 1, "started once the UI went away");
+        sup.stop().await;
     }
 
-    #[test]
-    fn a_launch_error_is_not_retried() {
+    #[tokio::test]
+    async fn a_launch_error_is_not_retried() {
         struct Broken(AtomicU32);
         impl OverlayLauncher for Broken {
             fn launch(&self) -> io::Result<Box<dyn OverlayChild>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.0.fetch_add(1, SeqCst);
                 Err(io::Error::from(io::ErrorKind::NotFound))
             }
         }
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            let st = state();
-            let broken = Arc::new(Broken(AtomicU32::new(0)));
-            let _game = st.game_connection();
-            let (stop, rx) = watch::channel(false);
-            let task = tokio::spawn(supervise(st, broken.clone(), rx, opts()));
-            settle().await;
-            stop.send(true).unwrap();
-            task.await.unwrap();
-            assert_eq!(broken.0.load(Ordering::SeqCst), 1);
-        });
+        let st = state();
+        let broken = Arc::new(Broken(AtomicU32::new(0)));
+        let _game = st.game_connection();
+        let sup = start(&st, broken.clone(), opts());
+        sleep_ms(60).await;
+        sup.stop().await;
+        assert_eq!(broken.0.load(SeqCst), 1);
     }
 
     fn wait_gone(pid: u32, within: Duration) -> bool {
@@ -645,15 +621,18 @@ mod tests {
         }
     }
 
-    fn sleeper() -> (PathBuf, Vec<OsString>) {
-        let cmd = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        (cmd, ["/c", "ping", "-n", "30", "127.0.0.1"].into_iter().map(OsString::from).collect())
+    /// `cmd.exe /c <args>`.
+    fn cmd(args: &[&str]) -> io::Result<JobChild> {
+        let exe = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let args: Vec<OsString> = ["/c"].iter().chain(args).map(OsString::from).collect();
+        JobChild::spawn(&exe, &args)
     }
+
+    const SLEEPER: &[&str] = &["ping", "-n", "30", "127.0.0.1"];
 
     #[test]
     fn a_real_child_dies_when_dropped() {
-        let (exe, args) = sleeper();
-        let mut c = JobChild::spawn(&exe, &args).unwrap();
+        let mut c = cmd(SLEEPER).unwrap();
         let pid = c.pid();
         assert!(!c.has_exited());
         assert!(!wait_gone(pid, Duration::from_millis(100)), "still running");
@@ -664,8 +643,7 @@ mod tests {
     #[test]
     fn a_real_child_is_resumed_after_joining_its_job() {
         // Created suspended: it can only exit by itself if it was resumed.
-        let cmd = std::env::var_os("ComSpec").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
-        let mut c = JobChild::spawn(&cmd, &["/c".into(), "exit".into(), "0".into()]).unwrap();
+        let mut c = cmd(&["exit", "0"]).unwrap();
         assert!(c.job.is_some());
         assert!(wait_gone(c.pid(), Duration::from_secs(10)), "ran to completion");
         assert!(c.has_exited());
@@ -679,8 +657,7 @@ mod tests {
 
     #[test]
     fn closing_the_job_kills_the_child_like_a_daemon_crash_would() {
-        let (exe, args) = sleeper();
-        let mut c = JobChild::spawn(&exe, &args).unwrap();
+        let mut c = cmd(SLEEPER).unwrap();
         let pid = c.pid();
         assert!(c.job.is_some(), "job object set up");
         c.close_job();

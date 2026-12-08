@@ -1,9 +1,6 @@
-//! Protobuf messages on the three pipes daisy-daemon serves, as decoded from capture `siege-1`
-//! (see `docs/protocol.md`). Field names are ours; field numbers and wire types are the capture's.
-//!
-//! Fields the real launcher always writes (including zeros) are `required`, so prost encodes them
-//! unconditionally and our bytes match the capture. Types holding tickets or emails skip prost's
-//! derived `Debug` and redact instead.
+//! Protobuf messages on the game pipes, as decoded from capture `siege-1` (see `docs/protocol.md`). Field names are
+//! ours; numbers and wire types are the capture's. Fields the real launcher always writes (even zeros) are `required`
+//! so our bytes match; types holding tickets or emails redact their `Debug`.
 
 use std::fmt;
 
@@ -68,8 +65,7 @@ pub struct GameStartInfo {
 pub struct SteamBlock {
     #[prost(string, optional, tag = "1")]
     pub steam_id: Option<String>,
-    /// `22.2`, kept as its raw serialized bytes: base64 of exactly these bytes is the Steam ticket the launcher
-    /// signs in with (`Authorization: steam t=…`). Layout: [`SteamAuthBlob`], via [`SteamBlock::auth_blob_fields`].
+    /// Raw serialized bytes: their base64 is the Steam ticket the launcher signs in with ([`SteamAuthBlob`]).
     #[prost(bytes = "vec", optional, tag = "2")]
     pub auth_blob: Option<Vec<u8>>,
     #[prost(string, optional, tag = "3")]
@@ -126,12 +122,6 @@ pub struct SteamAuthBlob {
     pub data: Option<Vec<u8>>,
 }
 
-impl fmt::Debug for SteamAuthBlob {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SteamAuthBlob(<redacted>)")
-    }
-}
-
 #[derive(Clone, PartialEq, Message)]
 #[prost(skip_debug)]
 pub struct SteamTicketB64 {
@@ -141,20 +131,22 @@ pub struct SteamTicketB64 {
     pub ticket: Option<String>,
 }
 
-impl fmt::Debug for SteamTicketB64 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SteamTicketB64(<redacted>)")
-    }
+/// `Debug` that shows nothing of the value.
+macro_rules! redacted_debug {
+    ($($t:ident),*) => {$(
+        impl fmt::Debug for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(concat!(stringify!($t), "(<redacted>)"))
+            }
+        }
+    )*};
 }
+redacted_debug!(SteamAuthBlob, SteamTicketB64);
 
-/// Out: either a progress push (`1.5.1.1`) or the final result (`2.1`).
-///
-/// The real names, from the `mg.protocol.game_starter` descriptor embedded in `UbisoftGameLauncher.exe`:
-/// this is `Downstream {1: Push, 2: Rsp}`; the "progress" frames are `Push.updateHotKeysPush(5)` →
-/// `UpdateHotKeysPush.hotkeys(1)` → `Hotkeys.hotkeys(1)`, each step a `Hotkey {hotkeyType, keyCode, alt, shift,
-/// control}` (`{3, 123=F12}` and `{1, 113=F2, shift}`); the result is `Rsp.startGrantedRsp(1)` = `StartGrantedRsp
-/// {1: overlayEnabled, 2: windowedMode, 8: overlayInjectionMethod (3 = SDK), 9: hotkeys}`. The grant is what makes
-/// the game starter create the game process (after its `-gamelauncher_wait_handle` wait, if it was given one).
+/// Out: `mg.protocol.game_starter`'s `Downstream {1: Push, 2: Rsp}`. The "progress" frames are
+/// `Push.updateHotKeysPush(5).hotkeys(1).hotkeys(1)`, each a `Hotkey {hotkeyType, keyCode, alt, shift, control}`; the
+/// result is `StartGrantedRsp {1: overlayEnabled, 2: windowedMode, 8: overlayInjectionMethod (3 = SDK), 9: hotkeys}`,
+/// which makes the game starter create the game process.
 #[derive(Clone, PartialEq, Message)]
 pub struct GameStartOut {
     #[prost(message, optional, tag = "1")]
@@ -367,11 +359,7 @@ pub struct ProductReq {
 }
 
 /// `20 {1 {1: req_id}}`
-#[derive(Clone, PartialEq, Message)]
-pub struct StoreReq {
-    #[prost(message, optional, tag = "1")]
-    pub header: Option<ReqHeader>,
-}
+pub type StoreReq = ProductReq;
 
 /// `8 {3 {1: req_id, 2: kind}}` (captured kind: 6)
 #[derive(Clone, PartialEq, Message)]
@@ -530,9 +518,8 @@ impl InitInts {
     }
 }
 
-/// `InitRsp.17`'s path: `<launcher dir>/savegames/<account id>/<product id>/`, with forward slashes and a trailing
-/// slash like the real launcher (`C:/Program Files (x86)/Ubisoft/Ubisoft Game Launcher/savegames/<uuid>/1843/`).
-/// `None` if `account_id` is empty or isn't a plain id (letters, digits, `-`), so it can never escape the directory.
+/// `InitRsp.17`'s path: `<launcher dir>/savegames/<account id>/<product id>/` with forward slashes and a trailing slash,
+/// like the real launcher. `None` unless `account_id` is a plain id (letters, digits, `-`), so it can't escape.
 pub fn savegame_dir(launcher_dir: &std::path::Path, account_id: &str, product_id: u32) -> Option<String> {
     if account_id.is_empty() || !account_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
@@ -727,13 +714,7 @@ pub struct OverlayRspMsg {
 }
 
 /// `6 {1 {1: req_id, 2: result}}`, result `1` = ok (`32080a060880803c1001`).
-#[derive(Clone, PartialEq, Message)]
-pub struct OverlayShowRsp {
-    #[prost(uint32, required, tag = "1")]
-    pub req_id: u32,
-    #[prost(uint32, required, tag = "2")]
-    pub result: u32,
-}
+pub type OverlayShowRsp = OverlayRspBody;
 
 /// `6 {7 {1: state}}`: [`OVERLAY_STATE_SHOWING`] (`32043a020802`) or [`OVERLAY_STATE_HIDDEN`] (`32043a020803`),
 /// sent to every open `uplay_ipc` connection.
@@ -880,8 +861,8 @@ fn next_field<'a>(buf: &'a [u8], pos: &mut usize) -> Option<Field<'a>> {
     }
 }
 
-/// For logging requests we don't understand: the top-level field number, and the request id if one
-/// sits at `<sub>.<n>.1` (usually `<sub>.1.1`; the overlay request uses `<sub>.3.1`).
+/// For logging requests we don't understand: the top-level field number, and the request id if one sits at
+/// `<sub>.<n>.1` (usually `<sub>.1.1`; the overlay request uses `<sub>.3.1`).
 pub fn inspect_unknown_req(raw: &[u8]) -> Option<(u32, Option<u32>)> {
     let mut pos = 0;
     match next_field(raw, &mut pos)? {

@@ -1,14 +1,6 @@
-//! Ubisoft games already installed on this machine.
-//!
-//! The launcher records each install under `HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs\<product id>`, with
-//! an `InstallDir` value (forward slashes, trailing slash: `C:/Program Files (x86)/Ubisoft/Ubisoft Game
-//! Launcher/games/UNO/`). Reading the registry sits behind [`InstallRegistry`] so the parsing and executable
-//! resolution are tested without the host's registry.
-//!
-//! Which executable to start comes from the product's configuration (demux `ownership_service`), not from the install:
-//! `uplay_install.manifest` is the download manifest (compressed chunk/file lists, no launch entry). Until the
-//! configuration is fetched, [`resolve_executable`] picks the game's exe from the usual layouts, and `run --exe`
-//! overrides it.
+//! Ubisoft games already installed on this machine: the launcher's `Installs\<product id>` `InstallDir` values, read
+//! behind [`InstallRegistry`] so tests don't need the host's registry. The executable is guessed from the usual
+//! layouts ([`resolve_executable`]); the product configuration or `run --exe` can name it instead.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -156,36 +148,9 @@ pub const LAUNCHER_KEY: &str = r"SOFTWARE\WOW6432Node\Ubisoft\Launcher";
 /// The Ubisoft launcher's install directory (`InstallDir` under [`LAUNCHER_KEY`]), if it is installed.
 #[cfg(windows)]
 pub fn ubisoft_launcher_dir() -> Option<PathBuf> {
-    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    let key: Vec<u16> = LAUNCHER_KEY.encode_utf16().chain([0]).collect();
-    let value: Vec<u16> = "InstallDir".encode_utf16().chain([0]).collect();
-    let mut buf: Vec<u16> = vec![0; 520];
-    loop {
-        let mut bytes = (buf.len() * 2) as u32;
-        // SAFETY: `buf` holds `bytes` bytes; RRF_RT_REG_SZ makes the result NUL-terminated.
-        let rc = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                buf.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if rc == ERROR_MORE_DATA {
-            buf.resize((bytes as usize).div_ceil(2) + 1, 0);
-            continue;
-        }
-        if rc != ERROR_SUCCESS {
-            return None;
-        }
-        let s = &buf[..(bytes as usize / 2).min(buf.len())];
-        let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-        return normalize_install_dir(&String::from_utf16_lossy(&s[..end]));
-    }
+    use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    let dir = crate::launcher_registry::win::get_str(HKEY_LOCAL_MACHINE, LAUNCHER_KEY, "InstallDir", 0).ok()??;
+    normalize_install_dir(&dir)
 }
 
 /// [`INSTALLS_KEY`] under `HKEY_LOCAL_MACHINE`, read-only.
@@ -196,22 +161,9 @@ pub struct WindowsInstallRegistry;
 #[cfg(windows)]
 impl InstallRegistry for WindowsInstallRegistry {
     fn installs(&self) -> io::Result<Vec<InstallEntry>> {
-        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-        use windows_sys::Win32::System::Registry::{
-            RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ,
-        };
-
-        fn wide(s: &str) -> Vec<u16> {
-            s.encode_utf16().chain([0]).collect()
-        }
-
-        struct Key(HKEY);
-        impl Drop for Key {
-            fn drop(&mut self) {
-                // SAFETY: the handle came from RegOpenKeyExW and is closed once.
-                unsafe { RegCloseKey(self.0) };
-            }
-        }
+        use crate::launcher_registry::win::{get_str, wide, Key};
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
 
         let path = wide(INSTALLS_KEY);
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -224,7 +176,6 @@ impl InstallRegistry for WindowsInstallRegistry {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
         let key = Key(hkey);
-
         let mut out = Vec::new();
         for index in 0u32.. {
             let mut name = [0u16; 256];
@@ -249,36 +200,7 @@ impl InstallRegistry for WindowsInstallRegistry {
                 return Err(io::Error::from_raw_os_error(rc as i32));
             }
             let sub = String::from_utf16_lossy(&name[..len as usize]);
-            let sub_w = wide(&sub);
-            let value = wide("InstallDir");
-            let mut install_dir = None;
-            let mut buf: Vec<u16> = vec![0; 520];
-            loop {
-                let mut bytes = (buf.len() * 2) as u32;
-                // SAFETY: `buf` holds `bytes` bytes; RRF_RT_REG_SZ makes the result NUL-terminated.
-                let rc = unsafe {
-                    RegGetValueW(
-                        key.0,
-                        sub_w.as_ptr(),
-                        value.as_ptr(),
-                        RRF_RT_REG_SZ,
-                        std::ptr::null_mut(),
-                        buf.as_mut_ptr().cast(),
-                        &mut bytes,
-                    )
-                };
-                if rc == ERROR_MORE_DATA {
-                    buf.resize((bytes as usize).div_ceil(2) + 1, 0);
-                    continue;
-                }
-                if rc == ERROR_SUCCESS {
-                    let chars = (bytes as usize / 2).min(buf.len());
-                    let s = &buf[..chars];
-                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-                    install_dir = Some(String::from_utf16_lossy(&s[..end]));
-                }
-                break;
-            }
+            let install_dir = get_str(key.0, &sub, "InstallDir", 0).ok().flatten();
             out.push(InstallEntry { key: sub, install_dir });
         }
         Ok(out)

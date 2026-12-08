@@ -1,38 +1,19 @@
 //! Games ↔ overlay social flows on `uplay_ipc`: friend pickers, game invites (both ways) and the multiplayer session a
 //! game publishes so friends can join it.
 //!
-//! Wire types: the subset of `mg.protocol.uplaydll` (`proto_uplaydll/UplayDll.proto`, decoded from the
-//! `FileDescriptorProto` embedded in `uplay_r264.dll`; exact, not inferred) these flows use. **None of these exchanges
-//! has been captured from a real game yet**: tags and field types are the schema's, behaviour (when a game sends what,
-//! what it does with the answer) is our reading of it. See `docs/protocol.md` → "Friend pickers and game invites".
-//!
-//! - `Req.7 FriendsReq`: `.5 ShowFriendSelectionUIReq {1: requestId, 2?: {1: [allowedAccountIds]}}` →
-//!   `Rsp.4 FriendsRsp.7 ShowFriendSelectionUIRsp {1: requestId, 2?: success {1: accountId} | 3?: cancelled {} |
-//!   4?: emptyList {}}`; `.8 InviteFriendToGameReq {1: requestId, 2: accountId}` → `FriendsRsp.8 {1: requestId,
-//!   2: OperationResult}`; `.9 ShowInviteFriendsToGameUIReq {1: [allowedAccountIds]}` (no answer: we send the invites);
-//!   `.14 FriendsGameInviteAcceptReq {1?: inviteId, 2?: isAccepted}` (the game answering an invite we pushed).
-//! - Pushes: `FriendsRsp.13 FriendsGameInvitePush {1?: inviteId, 2?: fromAccountId}`, `FriendsRsp.3
-//!   FriendsGameInviteAcceptedPush {1: GameSession {1: id, 2: data, 3?: joinability}, 2: accountId}`.
-//! - `Req.9 OverlayReq.7 OverlayShowFriendSelectionReq {1: requestId, 2: [userIds]}` → `Rsp.6 OverlayRsp.6
-//!   OverlayShowFriendSelectionRsp {1: requestId, 2: OperationResult, 3: [selectedIds]}`.
-//! - `Req.24 MultiplayerReq`: `.1 MultiplayerSessionSetReq {1: requestId, 2?: MultiplayerSession}`, `.2
-//!   MultiplayerInviteReq {1: requestId, 2: userId}`, `.4 MultiplayerInviteAnswerReq {1: requestId, 2: senderId,
-//!   3: isAccepted}` → `Rsp.16 MultiplayerRsp.1/.2/.3 {1: requestId, 2: OperationResult}`; pushes `.4
-//!   MultiplayerInviteReceivedPush {1: senderId, 2: session}`, `.5 MultiplayerInviteAcceptedPush {1: senderId,
-//!   2: session}`. `MultiplayerSession {1: id, 2: joinability, 3: size, 4: maxSize, 5?: internalData}`.
-//! - `Req.5 SetGameSessionReq {1: GameSession}` / `Req.6 ClearGameSessionReq {}`: the session friends join.
-//!
-//! A connection whose `InitReq` set `subSystemMultiplayer` (`InitReq.9`) gets the `MultiplayerRsp` pushes, any other
-//! the `FriendsRsp` ones.
+//! Wire types: the subset of `mg.protocol.uplaydll` (from the descriptor in `uplay_r264.dll`) these flows use.
+//! **None of these exchanges has been captured from a real game yet**: tags are the schema's, behaviour is our reading
+//! of it (`docs/protocol.md` → "Friend pickers and game invites"). A connection whose `InitReq` set
+//! `subSystemMultiplayer` (`InitReq.9`) gets the `MultiplayerRsp` pushes, any other the `FriendsRsp` ones.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use daisy_ipc::{ActionKind, DaemonEvent, FriendPicker, GameInviteInfo, PickerPurpose, UiCommand};
 use prost::Message;
 
-use crate::friends::{self, ActionError, FriendAction};
+use crate::friends::{self, lock, ActionError, FriendAction};
 use crate::handler::AppState;
 use crate::proto::{IpcRsp, OverlayRspMsg};
 
@@ -41,11 +22,9 @@ use crate::proto::{IpcRsp, OverlayRspMsg};
 /// `OperationResult`.
 pub mod op {
     pub const OK: u32 = 1;
-    pub const INVALID_ARGUMENT: u32 = 2;
     pub const CONNECTION_ERROR: u32 = 3;
     pub const NOT_FOUND: u32 = 4;
     pub const UNAVAILABLE: u32 = 8;
-    pub const DECLINED: u32 = 9;
     pub const INTERNAL_ERROR: u32 = 10;
 }
 
@@ -289,7 +268,7 @@ impl IpcRsp {
 
     /// `ShowFriendSelectionUIRsp`: the first pick, else cancelled.
     pub fn friend_selection(request_id: Option<u32>, picked: Option<String>, empty_list: bool) -> Self {
-        let mut r = ShowFriendSelectionUiRsp { request_id: Some(request_id.unwrap_or(0)), success: None, cancelled: None, empty_list: None };
+        let mut r = ShowFriendSelectionUiRsp { request_id: Some(request_id.unwrap_or(0)), ..Default::default() };
         match picked {
             Some(id) => r.success = Some(SelectionSuccess { account_id: Some(id) }),
             None if empty_list => r.empty_list = Some(Empty {}),
@@ -363,12 +342,13 @@ pub fn game_session_of(g: &friends::Game) -> Option<friends::GameSession> {
     friends::GameSession::decode(g.game_session.as_deref()?).ok()
 }
 
-/// `OperationResult` for an action error.
-pub fn op_result(e: &ActionError) -> u32 {
-    match e {
-        ActionError::NotConnected => op::UNAVAILABLE,
-        ActionError::ConnectionLost | ActionError::TimedOut => op::CONNECTION_ERROR,
-        ActionError::Rejected => op::INTERNAL_ERROR,
+/// `OperationResult` for an action's outcome.
+fn op_result(r: Result<(), ActionError>) -> u32 {
+    match r {
+        Ok(()) => op::OK,
+        Err(ActionError::NotConnected) => op::UNAVAILABLE,
+        Err(ActionError::ConnectionLost | ActionError::TimedOut) => op::CONNECTION_ERROR,
+        Err(ActionError::Rejected) => op::INTERNAL_ERROR,
     }
 }
 
@@ -420,10 +400,6 @@ struct Inner {
 #[derive(Default)]
 pub struct SocialState {
     inner: Mutex<Inner>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl SocialState {
@@ -528,7 +504,7 @@ fn eligible(state: &AppState, allowed: &[String]) -> usize {
     state.friends().friends().iter().filter(|f| allowed.is_empty() || allowed.contains(&f.profile_id)).count()
 }
 
-/// A game asked for a picker: register it, tell the overlay (opening the in-game one too) and make sure the game isn't
+/// A game asked for a picker: register it, tell the overlay and make sure the game isn't
 /// left waiting forever if no overlay ever answers.
 fn open_picker(state: &Arc<AppState>, conn: u64, allowed: Vec<String>, max_picks: u32, purpose: PickerPurpose, reply: PickerReply) {
     let info = FriendPicker {
@@ -542,7 +518,6 @@ fn open_picker(state: &Arc<AppState>, conn: u64, allowed: Vec<String>, max_picks
     let picker = state.social().add_picker(info, conn, reply);
     let id = picker.picker_id;
     tracing::info!(picker_id = id, ?purpose, max_picks = picker.max_picks, allowed = picker.allowed.len(), ui_clients = state.control_clients(), "friend picker requested");
-    state.overlays().request_open(picker.game_pid);
     state.emit(DaemonEvent::FriendPickerRequested { picker });
     let st = state.clone();
     tokio::spawn(async move {
@@ -568,11 +543,7 @@ impl AppState {
         } else if let Some(r) = req.invite_friend_to_game {
             let st = self.clone();
             tokio::spawn(async move {
-                let to = r.account_id.unwrap_or_default();
-                let code = match st.invite_to_game(&to).await {
-                    Ok(()) => op::OK,
-                    Err(e) => op_result(&e),
-                };
+                let code = op_result(st.invite_to_game(r.account_id.as_deref().unwrap_or_default()).await);
                 tracing::info!(request_id = ?r.request_id, result = code, "InviteFriendToGameRsp");
                 let rsp = IpcFriendsRsp { invite_friend_to_game: result(r.request_id, code), ..Default::default() };
                 st.push_to(conn, IpcRsp::friends(rsp));
@@ -617,10 +588,7 @@ impl AppState {
         } else if let Some(r) = req.invite {
             let st = self.clone();
             tokio::spawn(async move {
-                let code = match st.invite_to_game(r.user_id.as_deref().unwrap_or_default()).await {
-                    Ok(()) => op::OK,
-                    Err(e) => op_result(&e),
-                };
+                let code = op_result(st.invite_to_game(r.user_id.as_deref().unwrap_or_default()).await);
                 st.push_to(conn, IpcRsp::multiplayer(MultiplayerRsp { invite: result(r.request_id, code), ..Default::default() }));
             });
         } else if let Some(r) = req.invite_answer {
@@ -651,7 +619,7 @@ impl AppState {
     /// for it.
     pub fn receive_game_invite(&self, from: String, from_name: String, game: friends::Game) {
         let product_id = game.uplay_id.unwrap_or(0);
-        let product_name = game.product_name.as_deref().map(|n| String::from_utf8_lossy(n).trim().to_owned()).filter(|n| !n.is_empty());
+        let product_name = friends::text(&game.product_name);
         let info = GameInviteInfo { invite_id: 0, from_profile_id: from.clone(), from_name, product_id, product_name };
         let session = game_session_of(&game);
         let (info, replaced) = self.social().add_invite(info, game);
@@ -660,19 +628,11 @@ impl AppState {
             self.emit(DaemonEvent::GameInviteClosed { invite_id: old });
         }
         if product_id == self.product_id() {
-            let id = info.invite_id;
-            self.push_ready(|multiplayer| {
-                if multiplayer {
-                    IpcRsp::multiplayer(MultiplayerRsp {
-                        invite_received: Some(MultiplayerInvitePush { sender_id: Some(from.clone()), session: Some(to_mp_session(session.as_ref())) }),
-                        ..Default::default()
-                    })
-                } else {
-                    IpcRsp::friends(IpcFriendsRsp {
-                        game_invite: Some(FriendsGameInvitePush { invite_id: Some(id), from_account_id: Some(from.clone()) }),
-                        ..Default::default()
-                    })
-                }
+            let mp = MultiplayerInvitePush { sender_id: Some(from.clone()), session: Some(to_mp_session(session.as_ref())) };
+            let push = FriendsGameInvitePush { invite_id: Some(info.invite_id), from_account_id: Some(from) };
+            self.push_ready(|multiplayer| match multiplayer {
+                true => IpcRsp::multiplayer(MultiplayerRsp { invite_received: Some(mp.clone()), ..Default::default() }),
+                false => IpcRsp::friends(IpcFriendsRsp { game_invite: Some(push.clone()), ..Default::default() }),
             });
         }
         self.emit(DaemonEvent::GameInviteReceived { invite: info });
@@ -706,21 +666,11 @@ impl AppState {
             };
         }
         let session = game_session_of(&inv.game);
-        let sent = self.push_ready(|multiplayer| {
-            if multiplayer {
-                IpcRsp::multiplayer(MultiplayerRsp {
-                    invite_accepted: Some(MultiplayerInvitePush { sender_id: Some(from.clone()), session: Some(to_mp_session(session.as_ref())) }),
-                    ..Default::default()
-                })
-            } else {
-                IpcRsp::friends(IpcFriendsRsp {
-                    game_invite_accepted: Some(FriendsGameInviteAcceptedPush {
-                        game_session: Some(to_dll_session(session.as_ref())),
-                        account_id: Some(from.clone()),
-                    }),
-                    ..Default::default()
-                })
-            }
+        let mp = MultiplayerInvitePush { sender_id: Some(from.clone()), session: Some(to_mp_session(session.as_ref())) };
+        let accepted = FriendsGameInviteAcceptedPush { game_session: Some(to_dll_session(session.as_ref())), account_id: Some(from) };
+        let sent = self.push_ready(|multiplayer| match multiplayer {
+            true => IpcRsp::multiplayer(MultiplayerRsp { invite_accepted: Some(mp.clone()), ..Default::default() }),
+            false => IpcRsp::friends(IpcFriendsRsp { game_invite_accepted: Some(accepted.clone()), ..Default::default() }),
         });
         tracing::info!(invite_id = id, connections = sent, has_session = session.is_some(), "game invite accepted; handed to the game");
         if sent == 0 {
@@ -748,33 +698,32 @@ impl AppState {
         self.emit(DaemonEvent::FriendPickerClosed { picker_id: id });
         let n = selected.len();
         tracing::info!(picker_id = id, picked = n, "friend picker answered");
+        if n == 0 && p.reply == PickerReply::InviteToGame {
+            return Ok("Cancelled".into());
+        }
         match p.reply {
             PickerReply::FriendSelection { request_id } => {
-                self.push_to(p.conn, IpcRsp::friend_selection(request_id, selected.into_iter().next(), false));
-                Ok(if n == 0 { "Cancelled".into() } else { "Sent to the game".into() })
+                self.push_to(p.conn, IpcRsp::friend_selection(request_id, selected.into_iter().next(), false))
             }
             PickerReply::OverlaySelection { request_id } => {
-                self.push_to(p.conn, IpcRsp::overlay_friend_selection(request_id, selected));
-                Ok(if n == 0 { "Cancelled".into() } else { "Sent to the game".into() })
+                self.push_to(p.conn, IpcRsp::overlay_friend_selection(request_id, selected))
             }
             PickerReply::InviteToGame => {
-                if n == 0 {
-                    return Ok("Cancelled".into());
-                }
                 let mut failed = Vec::new();
                 for who in &selected {
                     if let Err(e) = self.invite_to_game(who).await {
                         failed.push((self.friends().name_of(who).unwrap_or_else(|| who.clone()), e));
                     }
                 }
-                match failed.as_slice() {
+                return match failed.as_slice() {
                     [] if n == 1 => Ok(format!("Invited {}", self.friends().name_of(&selected[0]).unwrap_or_else(|| "1 friend".into()))),
                     [] => Ok(format!("Invited {n} friends")),
                     [(who, e)] if n == 1 => Err(format!("Couldn't invite {who}: {e}")),
                     f => Err(format!("{} of {n} invites failed: {}", f.len(), f[0].1)),
-                }
+                };
             }
         }
+        Ok(if n == 0 { "Cancelled".into() } else { "Sent to the game".into() })
     }
 
     /// Tell the game its picker was cancelled and close it in the overlay.
@@ -791,7 +740,6 @@ impl AppState {
         }
     }
 
-    /// A game connection closed: its pickers are gone (nothing to answer).
     /// `uplay_ipc` connection `conn` closed: close the pickers it waited on and forget the session it published.
     pub(crate) fn drop_social_of(&self, conn: u64) {
         for p in self.social().take_pickers_of(conn) {

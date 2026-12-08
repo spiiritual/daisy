@@ -17,8 +17,6 @@ use daisy_app::capture::{encode_png, RgbImage};
 const SIDE: u32 = 146;
 
 type Rgb = [u8; 3];
-/// Profile id, gradient start, gradient end, silhouette.
-type Person = (&'static str, Rgb, Rgb, Rgb);
 
 /// A 146×146 avatar: a diagonal two-tone gradient with a head-and-shoulders silhouette, 4× supersampled.
 fn portrait(bg_a: Rgb, bg_b: Rgb, fg: Rgb) -> RgbImage {
@@ -51,7 +49,8 @@ fn main() {
         std::process::exit(2);
     };
     let cache = DiskCache::new(dir.join("avatars"));
-    let people: [Person; 7] = [
+    // Profile id, gradient start, gradient end, silhouette.
+    let people = [
         ("me", [0x6d, 0x5d, 0xf0], [0x2b, 0x1f, 0x6b], [0xf4, 0xd9, 0xa8]),
         ("k", [0x2f, 0x8f, 0x6a], [0x0f, 0x3b, 0x2c], [0xe8, 0xf1, 0xea]),
         ("m", [0xc0, 0x4b, 0x8a], [0x4a, 0x14, 0x3a], [0xf7, 0xd6, 0xe6]),
@@ -61,13 +60,10 @@ fn main() {
         ("c", [0x4f, 0x5b, 0x6e], [0x1a, 0x1f, 0x29], [0xc9, 0xd3, 0xe2]),
     ];
     for (id, a, b, fg) in people {
-        let png = encode_png(&portrait(a, b, fg));
-        match cache.store(id, &png) {
-            Ok(p) => println!("{}", p.display()),
-            Err(e) => {
-                eprintln!("{id}: {e}");
-                std::process::exit(1);
-            }
-        }
+        let path = cache.store(id, &encode_png(&portrait(a, b, fg))).unwrap_or_else(|e| {
+            eprintln!("{id}: {e}");
+            std::process::exit(1)
+        });
+        println!("{}", path.display());
     }
 }

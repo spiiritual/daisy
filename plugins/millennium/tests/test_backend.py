@@ -30,6 +30,14 @@ def new_lua():
     return lua
 
 
+def ps_decode(cmd):
+    """The script in an `-EncodedCommand` command line (else the line itself)."""
+    import base64
+    if "-EncodedCommand " not in cmd:
+        return cmd
+    return base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le")
+
+
 def lua_to_py(v):
     if lupa.lua_type(v) != "table":
         return v
@@ -89,21 +97,17 @@ class CliHelpers(unittest.TestCase):
         self.assertIsNone(self.cli.json_payload("error: no accounts\n"))
         self.assertIsNone(self.cli.json_payload(""))
 
-    def test_spawn_command_quoting(self):
-        exe = r"C:\Program Files (x86)\it's\daisy-daemon.exe"
-        cmd = self.cli.detached_spawn_command(exe, self.lua.table_from(["run", "3352"]), r"C:\Program Files (x86)\it's")
-        self.assertTrue(cmd.startswith("powershell.exe "))
-        self.assertIn(r"-FilePath 'C:\Program Files (x86)\it''s\daisy-daemon.exe'", cmd)
-        self.assertIn("-ArgumentList 'run','3352'", cmd)
-        self.assertEqual(cmd.count('"'), 2, "only the -Command quotes")
-
-    def test_pid_and_tasklist(self):
-        self.assertEqual(self.cli.parse_pid("\r\n29916\r\n"), 29916)
-        self.assertIsNone(self.cli.parse_pid("Start-Process : error"))
-        out = '"daisy-daemon.exe","4242","Console","1","12,345 K"\r\n'
-        self.assertTrue(self.cli.tasklist_has(out, 4242, "DAISY-DAEMON.EXE"))
-        self.assertFalse(self.cli.tasklist_has(out, 4242, "notepad.exe"), "recycled PID")
-        self.assertFalse(self.cli.tasklist_has("INFO: No tasks are running which match the specified criteria.", 4242))
+    def test_spawn_command(self):
+        exe = "C:\\Program Files (x86)\\it's \u2019\\daisy-daemon.exe"
+        cmd = self.cli.spawn_command(exe, self.lua.table_from(["run", "3352", "--exe", "D:\\a'b"]))
+        self.assertTrue(cmd.startswith("powershell.exe ") and '"' not in cmd, "nothing for cmd.exe to misparse")
+        self.assertEqual(ps_decode(cmd),
+            "$p = Start-Process -FilePath 'C:\\Program Files (x86)\\it''s \u2019\u2019\\daisy-daemon.exe' "
+            "-ArgumentList 'run','3352','--exe','D:\\a''b' -WorkingDirectory 'C:\\Program Files (x86)\\it''s \u2019\u2019' "
+            "-WindowStyle Hidden -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()")
+        login = ps_decode(self.cli.spawn_command("C:\\Daisy's\\daisy-daemon.exe", self.lua.table_from(["login"]), True))
+        self.assertIn("-FilePath 'C:\\Daisy''s\\daisy-daemon.exe' -ArgumentList 'login'", login)
+        self.assertNotIn("Hidden", login, "the sign-in window must be visible")
 
     def test_encoded_powershell(self):
         import base64
@@ -167,13 +171,11 @@ class CliHelpers(unittest.TestCase):
             self.assertFalse(self.cli.avatar_data_url_ok(bad), bad)
 
     def test_job_spawn_command(self):
-        import base64
         cmd = self.cli.job_spawn_command(r"C:\Program Files\it's\daisy-daemon.exe",
                                          self.lua.table_from(["install", "720", "--dir", r"D:\Games\Assassin's Creed Unity", "--json"]),
                                          r"C:\Steam\plugins\daisy\backend\data\job-720.jsonl", r"C:\Steam\plugins\daisy\backend\data\job-720.err")
         self.assertNotIn('"', cmd, "nothing for cmd.exe to misparse")
-        script = base64.b64decode(cmd.split(" -EncodedCommand ")[1]).decode("utf-16-le")
-        self.assertEqual(script,
+        self.assertEqual(ps_decode(cmd),
             "$p = Start-Process -FilePath $env:ComSpec -ArgumentList '/d /s /v:off /c \"\"C:\\Program Files\\it''s\\daisy-daemon.exe\" "
             "\"install\" \"720\" \"--dir\" \"D:\\Games\\Assassin''s Creed Unity\" \"--json\" "
             "> \"C:\\Steam\\plugins\\daisy\\backend\\data\\job-720.jsonl\" 2> \"C:\\Steam\\plugins\\daisy\\backend\\data\\job-720.err\"\"' "
@@ -228,7 +230,7 @@ class CliHelpers(unittest.TestCase):
             subprocess.run(f"taskkill /PID {p.pid} /T /F", capture_output=True)
             p.wait(timeout=20)
 
-    def test_profile_ids_and_login_spawn(self):
+    def test_profile_ids_and_process_names(self):
         ok = self.cli.profile_id_ok
         for good in ["1946d051-30a5-4323-821f-72c3e3b3e528", "p1", "ABC-123", "x" * 64]:
             self.assertTrue(ok(good), good)
@@ -238,15 +240,6 @@ class CliHelpers(unittest.TestCase):
         self.assertEqual(self.cli.process_name("C:\\x y\\daisy-daemon.exe"), "daisy-daemon")
         self.assertEqual(self.cli.process_name("C:\\x\\UPC.EXE"), "UPC")
         self.assertEqual(self.cli.process_name("C:\\x\\daisy-daemon.cmd"), "cmd")
-        script = self.run_ps_decode(self.cli.login_spawn_command("C:\\Program Files\\Daisy's\\daisy-daemon.exe"))
-        self.assertIn("Start-Process -FilePath 'C:\\Program Files\\Daisy''s\\daisy-daemon.exe' -ArgumentList 'login'", script)
-        self.assertNotIn("Hidden", script, "the sign-in window must be visible")
-        self.assertIn("-PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()", script)
-
-    @staticmethod
-    def run_ps_decode(cmd):
-        import base64
-        return base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le")
 
     def test_read_job_window(self):
         lua = self.lua
@@ -545,7 +538,7 @@ class MainLua(LoadsMainLua):
 
 
 # A stand-in for daisy-daemon: a .cmd that runs fake_daemon.py, started through the real cmd.exe (so the spawn,
-# tasklist and taskkill are real, and killing the job's tree kills Python too). `library`/`accounts` answer from files
+# process check and taskkill are real, and killing the job's tree kills Python too). `library`/`accounts` answer from files
 # next to it; `install`/`uninstall` print the lines of `<cmd>.jsonl` (a line `SLEEP n` waits n seconds) and copy
 # `<cmd>.err` to stderr. Every call's arguments are appended to calls.txt.
 FAKE_CMD = '@"{python}" "%~dp0fake_daemon.py" %*\r\n'
@@ -631,7 +624,7 @@ class Jobs(LoadsMainLua):
         (self.fake_dir / f"{cmd}.jsonl").write_text("\n".join(lines) + "\n", encoding="ascii")
 
     def exec_fn(self, cmd):
-        self.calls.append(cmd)
+        self.calls.append(ps_decode(cmd))
         return real_exec(cmd)
 
     def start(self):
@@ -671,7 +664,7 @@ class Jobs(LoadsMainLua):
         print(f"\n  StartInstall: {r} in {elapsed * 1000:.0f} ms")
         self.assertTrue(r["ok"], r)
         self.assertLess(elapsed, 10, "StartInstall must not wait for the download")
-        self.assertTrue(any("-EncodedCommand" in c for c in self.calls), self.calls)
+        self.assertTrue(any("Start-Process" in c for c in self.calls), self.calls)
 
         s = self.wait(lambda s: s["percent"] == 50)
         self.assertEqual((s["state"], s["kind"], s["phase"], s["running"]), ("running", "install", "downloading", True))
@@ -719,6 +712,8 @@ class Jobs(LoadsMainLua):
         r = json.loads(g.Launch(self.t(product_id=720)))
         self.assertTrue(r["ok"], r)
         self.assertTrue(any("'run','720','--exe','" + exe.replace("'", "''") + "'" in c for c in self.calls), self.calls)
+        p = self.state()["products"]["720"]
+        self.assertEqual((p["pid"], p["start"].isdigit()), (r["pid"], True), "PID + start time, like every spawn")
 
     def test_uninstall_locked_then_retry(self):
         g = self.start()
@@ -1030,49 +1025,75 @@ def setup_status_output(active, ready=True, extra_log=True):
     return log + json.dumps({"ok": True, "status": st}) + "\r\n"
 
 
-class RuntimeLua(LoadsMainLua):
-    """GetRuntimeStatus / SetRuntimeEnabled / GetRuntimeJobStatus in main.lua, with every command faked."""
+class FakeSpawns(LoadsMainLua):
+    """main.lua with every command faked: Start-Process hands out PIDs FIRST_PID+1.. (a `cmd` that runs until
+    killed or `self.alive` is cleared), Get-Process and taskkill act on them, `answer(cmd)` answers the rest."""
+
+    FIRST_PID = 0
 
     def setUp(self):
-        import base64
-        self.calls, self.alive, self.spawned, self.spawns = [], set(), 0, []
-        self.active, self.ready, self.status_out = False, True, None
+        self.calls, self.alive, self.spawns = [], set(), []
         self.clock = [1_800_000_000]
 
-        def exec_fn(cmd):
-            self.calls.append(cmd)
-            if " setup --status --json" in cmd and "-EncodedCommand" not in cmd:
-                return self.status_out if self.status_out is not None else setup_status_output(self.active, self.ready)
-            script = base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le") if "-EncodedCommand " in cmd else cmd
-            if "Start-Process" in script:
-                self.spawned += 1
-                self.spawns.append(script)
-                pid = 7000 + self.spawned
-                self.alive.add(pid)
-                return f"{pid} 133000000000000000\r\n"
-            if "Get-Process -Id" in script:
-                pid = int(script.split("Get-Process -Id ")[1].split()[0])
-                return "cmd 133000000000000000\r\n" if pid in self.alive else ""
-            if script.startswith("taskkill"):
-                self.alive.discard(int(script.split()[2]))
-            return ""
+    @property
+    def spawned(self):
+        return len(self.spawns)
 
-        self.exec_fn = exec_fn
+    def answer(self, cmd):
+        return ""
+
+    def exec_fn(self, cmd):
+        self.calls.append(cmd)
+        script = ps_decode(cmd)
+        if "Start-Process" in script:
+            self.spawns.append(script)
+            pid = self.FIRST_PID + self.spawned
+            self.alive.add(pid)
+            return f"{pid} 133000000000000000\r\n"
+        if "Get-Process -Id" in script:
+            return "cmd 133000000000000000\r\n" if int(script.split("Get-Process -Id ")[1].split()[0]) in self.alive else ""
+        if script.startswith("taskkill"):
+            self.alive.discard(int(script.split()[2]))
+            return ""
+        return self.answer(cmd)
+
+    def load(self, *a, **kw):
+        lua, g, mocks, bdir = super().load(*a, **kw)
+        lua.globals().os.time = lambda *a: self.clock[0]
+        self.lua, self.g, self.bdir = lua, g, bdir
+        return lua, g, mocks, bdir
+
+    def j(self, s):
+        return json.loads(s)
+
+    def lua_table(self, **kw):
+        return self.lua.table_from(kw)
+
+
+class RuntimeLua(FakeSpawns):
+    """GetRuntimeStatus / SetRuntimeEnabled / GetRuntimeJobStatus in main.lua."""
+
+    FIRST_PID = 7000
+
+    def setUp(self):
+        super().setUp()
+        self.active, self.ready, self.status_out = False, True, None
+
+    def answer(self, cmd):
+        if " setup --status --json" in cmd:
+            return self.status_out if self.status_out is not None else setup_status_output(self.active, self.ready)
+        return ""
 
     def start(self, daemon_dir=None):
         lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": r"C:\nope\daisy-daemon.exe"}, plugin_version="0.1.0")
-        lua.globals().os.time = lambda *a: self.clock[0]
         (bdir / "runtime_setup.ps1").write_text("# stand-in")
         exe = Path(daemon_dir) / "daisy-daemon.exe" if daemon_dir else self.plugin_dir / "bin" / "daisy-daemon.exe"
         exe.parent.mkdir(parents=True, exist_ok=True)
         exe.write_bytes(b"")
         if daemon_dir:
             (bdir / "daisy.json").write_text(json.dumps({"daemon_path": str(exe)}))
-        self.g, self.bdir, self.exe = g, bdir, exe
+        self.exe = exe
         return g
-
-    def j(self, s):
-        return json.loads(s)
 
     def job_file(self, **job):
         (self.bdir / "data").mkdir(exist_ok=True)
@@ -1206,14 +1227,6 @@ class RuntimeLua(LoadsMainLua):
             self.assertIn("can't take", r["error"])
             self.assertEqual(self.spawned, spawned)
 
-    def lua_table(self, **kw):
-        return self.lua.table_from(kw)
-
-    def load(self, *a, **kw):
-        lua, g, mocks, bdir = super().load(*a, **kw)
-        self.lua = lua
-        return lua, g, mocks, bdir
-
 
 FAKE_DAEMON_CS = r"""
 using System; using System.IO;
@@ -1296,7 +1309,9 @@ class RuntimeSetupScript(unittest.TestCase):
         self.assertRaises(Exception, cli.runtime_setup_spawn_command, str(RUNTIME_SETUP), str(self.exe), "enable; calc", str(job), "o", "e")
         env = {**os.environ, "DAISY_RUNTIME_SETUP_TEST": "1", "FAKE_DAEMON_ARGS": str(args_file), "FAKE_DAEMON_EXIT": "0"}
         out = subprocess.run(f'{os.environ.get("COMSPEC", "cmd.exe")} /c {cmd}', capture_output=True, text=True, timeout=60, env=env).stdout
-        self.assertIsNotNone(cli.parse_pid_start(out), out)
+        pid, _ = cli.parse_pid_start(out)
+        self.assertIsNotNone(pid, out)
+        self.addCleanup(wait_for_exit, pid)  # the detached cmd.exe holds its log files until it exits
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             try:
@@ -1330,6 +1345,16 @@ class RuntimeSetupScript(unittest.TestCase):
         self.assertEqual(r["o"]["state"], "error")
         self.assertTrue(r["o"]["error"])
         self.assertEqual((r["e"], r["s"]), ("setup --json", "setup --restore --json"))
+
+
+def wait_for_exit(pid, timeout_ms=30000):
+    """Wait for process `pid` (not a child of ours) to exit."""
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if h:
+        k32.WaitForSingleObject(h, timeout_ms)
+        k32.CloseHandle(h)
 
 
 def ps_json_script(script, body):
@@ -1706,42 +1731,20 @@ class Packaging(unittest.TestCase):
             self.assertEqual(json.loads((root / "plugin.json").read_text())["version"], version)
 
 
-class UpdaterLua(LoadsMainLua):
-    """CheckForUpdates / GetUpdateStatus / RestartSteam in main.lua (commands faked), and the bin\\ daemon."""
+class UpdaterLua(FakeSpawns):
+    """CheckForUpdates / GetUpdateStatus / RestartSteam in main.lua, and the bin\\ daemon."""
 
-    def setUp(self):
-        import base64
-        self.calls, self.alive, self.spawned = [], set(), 0
-        self.clock = [1_800_000_000]
+    FIRST_PID = 4000
 
-        def exec_fn(cmd):
-            self.calls.append(cmd)
-            script = base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le") if "-EncodedCommand " in cmd else cmd
-            if "Start-Process" in script:
-                self.spawned += 1
-                pid = 4000 + self.spawned
-                self.alive.add(pid)
-                self.last_spawn = script
-                return f"{pid} 133000000000000000\r\n"
-            if "Get-Process -Id" in script:
-                pid = int(script.split("Get-Process -Id ")[1].split()[0])
-                return "cmd 133000000000000000\r\n" if pid in self.alive else ""
-            if script.startswith("taskkill"):
-                self.alive.discard(int(script.split()[2]))
-            return ""
-
-        self.exec_fn = exec_fn
+    @property
+    def last_spawn(self):
+        return self.spawns[-1]
 
     def start(self, version="0.1.0"):
         lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": r"C:\nope\daisy-daemon.exe"}, plugin_version=version)
-        lua.globals().os.time = lambda *a: self.clock[0]
         for name in ("updater.ps1", "restart_steam.cmd"):  # shipped next to main.lua
             (bdir / name).write_text("rem stand-in")
-        self.lua, self.g, self.bdir, self.mocks = lua, g, bdir, mocks
         return g
-
-    def j(self, s):
-        return json.loads(s)
 
     def status_file(self, **st):
         (self.bdir / "data").mkdir(exist_ok=True)

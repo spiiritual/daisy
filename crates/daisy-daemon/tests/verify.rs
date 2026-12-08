@@ -24,12 +24,11 @@ fn content(seed: u8, len: usize) -> Vec<u8> {
 
 /// A manifest `File` for `data`, sliced the fixed way (no sliceList), like UNO.
 fn fixed_entry(name: &str, data: &[u8]) -> File {
-    File {
-        name: name.into(),
-        size: data.len() as u64,
-        slices: data.chunks(SLICE as usize).map(sha1).collect(),
-        ..Default::default()
-    }
+    File { name: name.into(), ..fixed_entry_sized(data, SLICE) }
+}
+
+fn fixed_entry_sized(data: &[u8], slice: u32) -> File {
+    File { size: data.len() as u64, slices: data.chunks(slice as usize).map(sha1).collect(), ..Default::default() }
 }
 
 /// A manifest `File` with an explicit sliceList and offsets (content-defined slicing) cut at `cuts`.
@@ -74,6 +73,16 @@ impl Install {
     fn write_state(&self, st: &DownloadInstallState) {
         fs::write(self.dir.join(INSTALL_STATE), st.encode_to_vec()).unwrap();
     }
+
+    /// Replace the manifest, with a state naming it.
+    fn replace_manifest(&self, m: &Manifest) {
+        let id = self.write_manifest(m);
+        self.write_state(&DownloadInstallState { manifest_sha1: Some(id), ..Default::default() });
+    }
+
+    fn manifest_id(&self) -> String {
+        ManifestFile::read(&self.path(INSTALL_MANIFEST)).unwrap().id
+    }
 }
 
 /// A small install: files across two chunks, a nested directory, a multi-slice file with a short tail, an empty file,
@@ -117,9 +126,8 @@ fn install() -> Install {
         ..Default::default()
     };
     let inst = Install { _tmp: tmp, dir, manifest };
-    let id = inst.write_manifest(&inst.manifest);
     inst.write_state(&DownloadInstallState {
-        manifest_sha1: Some(id),
+        manifest_sha1: Some(inst.write_manifest(&inst.manifest)),
         uplay_id: Some(4242),
         chunks: vec![
             state::Chunk { chunk_id: 10, is_required: true, is_downloaded: true, ..Default::default() },
@@ -226,8 +234,7 @@ fn unsafe_names_are_never_opened() {
     let mut m = inst.manifest.clone();
     m.chunks[1].files.push(fixed_entry(r"..\secret.txt", b"hello"));
     m.chunks[1].files.push(fixed_entry(&format!("{}", outside.display()), b"hello"));
-    let id = inst.write_manifest(&m);
-    inst.write_state(&DownloadInstallState { manifest_sha1: Some(id), ..Default::default() });
+    inst.replace_manifest(&m);
 
     let r = run(&inst);
     assert_eq!(r.problems.len(), 2, "{r:#?}");
@@ -240,8 +247,7 @@ fn bad_layout_is_reported_not_hashed() {
     let inst = install();
     let mut m = inst.manifest.clone();
     m.chunks[0].files[0].slices.pop(); // Game.exe: 6 slices can't cover 100 bytes of 16-byte slices
-    let id = inst.write_manifest(&m);
-    inst.write_state(&DownloadInstallState { manifest_sha1: Some(id), ..Default::default() });
+    inst.replace_manifest(&m);
     let r = run(&inst);
     assert_eq!(r.problems.len(), 1);
     assert!(matches!(&r.problems[0].issue, Issue::BadLayout { error } if error.contains("cover 96 of 100")), "{r:#?}");
@@ -263,8 +269,7 @@ fn large_slices_hash_across_reads() {
         *f = File { name: f.name.clone(), ..fixed_entry_sized(&content, BIG) };
     }
     m.chunks[1].files.push(File { name: "big.bin".into(), ..fixed_entry_sized(&data, BIG) });
-    let id = inst.write_manifest(&m);
-    inst.write_state(&DownloadInstallState { manifest_sha1: Some(id), ..Default::default() });
+    inst.replace_manifest(&m);
 
     let r = run(&inst);
     assert!(r.is_clean(), "{r:#?}");
@@ -277,10 +282,6 @@ fn large_slices_hash_across_reads() {
     assert_eq!(issues(&r), vec![("big.bin", &Issue::CorruptSlices { slices: vec![1], total: 3 })]);
 }
 
-fn fixed_entry_sized(data: &[u8], slice: u32) -> File {
-    File { size: data.len() as u64, slices: data.chunks(slice as usize).map(sha1).collect(), ..Default::default() }
-}
-
 /// A manifest claiming absurd sizes is reported, without overflowing the totals.
 #[test]
 fn hostile_sizes_do_not_overflow() {
@@ -290,8 +291,7 @@ fn hostile_sizes_do_not_overflow() {
         fs::write(inst.path(name), b"x").unwrap();
         m.chunks[1].files.push(File { name: name.into(), size: u64::MAX, slices: vec![vec![0; 20]], ..Default::default() });
     }
-    let id = inst.write_manifest(&m);
-    inst.write_state(&DownloadInstallState { manifest_sha1: Some(id), ..Default::default() });
+    inst.replace_manifest(&m);
     let r = run(&inst);
     assert_eq!(r.bytes_expected, u64::MAX);
     assert_eq!(r.problems.len(), 2);
@@ -302,9 +302,8 @@ fn hostile_sizes_do_not_overflow() {
 fn chunks_not_downloaded_are_skipped() {
     let inst = install();
     fs::remove_file(inst.path("cdc.bin")).unwrap();
-    let id = ManifestFile::read(&inst.path(INSTALL_MANIFEST)).unwrap().id;
     inst.write_state(&DownloadInstallState {
-        manifest_sha1: Some(id),
+        manifest_sha1: Some(inst.manifest_id()),
         chunks: vec![state::Chunk { chunk_id: 11, is_required: false, is_downloaded: false, ..Default::default() }],
         ..Default::default()
     });
@@ -329,8 +328,8 @@ fn state_is_optional_and_compared() {
     assert!(format_report(&r).contains("names a different manifest"));
 
     // A lower-case id in the state still matches.
-    let id = ManifestFile::read(&inst.path(INSTALL_MANIFEST)).unwrap().id;
-    inst.write_state(&DownloadInstallState { manifest_sha1: Some(id.to_lowercase()), ..Default::default() });
+    let lower = inst.manifest_id().to_lowercase();
+    inst.write_state(&DownloadInstallState { manifest_sha1: Some(lower), ..Default::default() });
     assert_eq!(run(&inst).state_matches_manifest, Some(true));
 
     fs::write(inst.path(INSTALL_STATE), [0x0A, 0x7F]).unwrap();
@@ -340,16 +339,14 @@ fn state_is_optional_and_compared() {
 #[test]
 fn missing_or_broken_manifest_is_an_error() {
     let inst = install();
+    let verify = |dir: &Path| verify_install(dir, &VerifyOptions::default());
     fs::write(inst.path(INSTALL_MANIFEST), b"nope").unwrap();
-    assert!(matches!(verify_install(&inst.dir, &VerifyOptions::default()), Err(VerifyError::Manifest { .. })));
+    assert!(matches!(verify(&inst.dir), Err(VerifyError::Manifest { .. })));
     fs::remove_file(inst.path(INSTALL_MANIFEST)).unwrap();
-    let e = verify_install(&inst.dir, &VerifyOptions::default()).unwrap_err();
+    let e = verify(&inst.dir).unwrap_err();
     assert!(matches!(e, VerifyError::NoManifest(_)));
     assert!(e.to_string().starts_with("no uplay_install.manifest in "), "{e}");
-    assert!(matches!(
-        verify_install(&inst.dir.join("nowhere"), &VerifyOptions::default()),
-        Err(VerifyError::NotADirectory(_))
-    ));
+    assert!(matches!(verify(&inst.dir.join("nowhere")), Err(VerifyError::NotADirectory(_))));
 }
 
 #[test]

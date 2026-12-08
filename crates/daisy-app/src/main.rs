@@ -1,43 +1,32 @@
 //! `daisy-app`: Daisy's GPUI in-game overlay.
 //!
-//! One transparent, borderless, topmost GPUI window. The overlay hotkey (`Shift+F2` by default, rebindable in
-//! Settings) or the game's "Open Overlay" button (relayed by `daisy-daemon` as `DaemonEvent::OverlayShowRequested`)
-//! lays it over the game window, shows and focuses it, and tells the daemon `SetOverlayOpen { open: true }`; `Esc`,
-//! the hotkey, the bar's ✕ or a click on the backdrop close it again, tell the daemon, and hand focus back to the
-//! game. While closed, the window is click-through and only draws the FPS pill, pinned-challenges HUD and toasts.
+//! One transparent, borderless, topmost window. The overlay hotkey (`Shift+F2` by default, rebindable in Settings) or
+//! the game's "Open Overlay" button (relayed by `daisy-daemon`) lays it over the game and focuses it; `Esc`, the
+//! hotkey, the bar's ✕ or a click on the backdrop close it and hand focus back to the game. While closed, the window
+//! is click-through and only draws the FPS pill, pinned-challenges HUD and toasts.
 //!
 //! Flags:
-//! - `--open`: show the overlay right away (handy for standalone desktop testing).
-//! - `--preview`: standalone demo: no daemon connection, placeholder data, a painted game backdrop, opens at once.
-//!   Presets (like the prototype's URL params): `--panels friends,chat,...`, `--picker`, `--popover`, `--closed`,
-//!   `--toasts`.
-//! - `--screenshot <path.png>`: after `--screenshot-delay-ms <ms>` (default 1500) save a PNG of the overlay window
-//!   as it appears on screen, then exit. Live mode too (with `--open`), e.g. against
-//!   `cargo run -p daisy-app --example fake_friends_daemon`.
-//! - `--daemon-pid <pid>`: passed by `daisy-daemon` when it starts us for a game. We quit when that process exits or
-//!   its control pipe closes (after having connected), so no overlay outlives its daemon. (The daemon also keeps us in
-//!   a kill-on-close Job Object, for when it crashes.)
+//! - `--open`: show the overlay right away (standalone desktop testing).
+//! - `--preview`: standalone demo (no daemon, placeholder data, painted backdrop), with presets like the prototype's
+//!   URL params: `--panels friends,chat,...`, `--picker`, `--popover`, `--closed`, `--toasts`.
+//! - `--screenshot <path.png>` (after `--screenshot-delay-ms <ms>`, default 1500): save a PNG of the overlay window as
+//!   it appears on screen, then exit. Live mode too (with `--open`).
+//! - `--daemon-pid <pid>`: passed by `daisy-daemon`; we quit when it exits or its control pipe closes.
 //!
-//! Settings (toasts, corner, HUD, FPS, hotkey, open panels and where they were dragged) are kept in
-//! `%LOCALAPPDATA%\daisy\overlay-settings.json` (not in preview); see [`daisy_app::settings_store`].
-//!
-//! Profile pictures are downloaded in the background into `%LOCALAPPDATA%\daisy\avatars\` (see
-//! [`daisy_app::avatars`]). The preview never touches the network: it only shows avatars already in that folder (use
-//! `DAISY_DATA_DIR` to point it at a demo cache).
-//!
-//! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `DAISY_DATA_DIR` the settings and avatar cache
-//! directory; `RUST_LOG` the log filter (default `daisy_app=info`).
+//! Settings are kept in `%LOCALAPPDATA%\daisy\overlay-settings.json` (not in preview) and profile pictures cached in
+//! `%LOCALAPPDATA%\daisy\avatars\` (the preview only shows cached ones, never touching the network).
+//! Env: `DAISY_CONTROL_PIPE` (control pipe path), `DAISY_DATA_DIR` (settings and avatar cache directory), `RUST_LOG`
+//! (default `daisy_app=info`).
 
 mod ui;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use daisy_app::avatars;
+use daisy_app::avatars::{self, Avatars, DiskCache, Fetcher};
 use daisy_app::capture;
 use daisy_app::control::{self, ControlMsg};
-use daisy_app::hotkey::{Hotkey, HotkeySpec};
-use daisy_app::model::TriggerSource;
+use daisy_app::hotkey::HotkeySpec;
 use daisy_app::settings_store::SettingsStore;
 use daisy_app::state::Panel;
 use daisy_app::win32::{self, Hwnd};
@@ -48,32 +37,20 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
-use ui::{LaunchOptions, Overlay};
+use ui::{register_hotkey, LaunchOptions, Overlay, Preset};
 
 #[derive(Debug, Default)]
 struct Args {
     open: bool,
     preview: bool,
-    panels: Option<Vec<Panel>>,
-    picker: bool,
-    popover: bool,
-    closed: bool,
-    toasts: bool,
+    preset: Preset,
     screenshot: Option<PathBuf>,
     screenshot_delay: Option<Duration>,
     daemon_pid: Option<u32>,
 }
 
 fn parse_panel(s: &str) -> Option<Panel> {
-    Some(match s.trim().to_ascii_lowercase().as_str() {
-        "friends" => Panel::Friends,
-        "chat" => Panel::Chat,
-        "challenges" => Panel::Challenges,
-        "rewards" => Panel::Rewards,
-        "achievements" => Panel::Achievements,
-        "settings" => Panel::Settings,
-        _ => return None,
-    })
+    Panel::TABS.into_iter().find(|p| p.label().eq_ignore_ascii_case(s.trim()))
 }
 
 fn parse_args() -> Args {
@@ -83,11 +60,11 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--open" => a.open = true,
             "--preview" => a.preview = true,
-            "--picker" => a.picker = true,
-            "--popover" => a.popover = true,
-            "--closed" => a.closed = true,
-            "--toasts" => a.toasts = true,
-            "--panels" => a.panels = it.next().map(|v| v.split(',').filter_map(parse_panel).collect()),
+            "--picker" => a.preset.picker = true,
+            "--popover" => a.preset.popover = true,
+            "--closed" => a.preset.closed = true,
+            "--toasts" => a.preset.toasts = true,
+            "--panels" => a.preset.panels = it.next().map(|v| v.split(',').filter_map(parse_panel).collect()),
             "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
             "--screenshot-delay-ms" => a.screenshot_delay = it.next().and_then(|v| v.parse().ok()).map(Duration::from_millis),
             "--daemon-pid" => a.daemon_pid = it.next().and_then(|v| v.parse().ok()),
@@ -104,17 +81,15 @@ fn start_avatars(preview: bool, ready: UnboundedSender<(String, PathBuf)>) -> Op
         tracing::warn!("no LOCALAPPDATA / DAISY_DATA_DIR: avatars disabled");
         return None;
     };
-    let cache = avatars::DiskCache::new(&dir);
-    let service = if preview {
-        avatars::Avatars::new(cache, avatars::OfflineFetcher, avatars::AVATAR_CDN_URL, avatars::Policy::default())
-    } else {
-        match avatars::HttpFetcher::new() {
-            Ok(http) => avatars::Avatars::new(cache, http, avatars::AVATAR_CDN_URL, avatars::Policy::default()),
-            Err(e) => {
-                tracing::warn!("avatar downloads disabled ({e}); showing cached ones only");
-                avatars::Avatars::new(cache, avatars::OfflineFetcher, avatars::AVATAR_CDN_URL, avatars::Policy::default())
-            }
-        }
+    fn service(dir: &std::path::Path, fetcher: impl Fetcher) -> Avatars {
+        Avatars::new(DiskCache::new(dir), fetcher, avatars::AVATAR_CDN_URL, avatars::Policy::default())
+    }
+    let http = (!preview).then(avatars::HttpFetcher::new).and_then(|http| {
+        http.inspect_err(|e| tracing::warn!("avatar downloads disabled ({e}); showing cached ones only")).ok()
+    });
+    let service = match http {
+        Some(http) => service(&dir, http),
+        None => service(&dir, avatars::OfflineFetcher),
     };
     match avatars::spawn_worker(service, ready) {
         Ok(tx) => {
@@ -126,6 +101,23 @@ fn start_avatars(preview: bool, ready: UnboundedSender<(String, PathBuf)>) -> Op
             None
         }
     }
+}
+
+/// Run `f` on the overlay for each message from `rx`, until either side goes away.
+fn forward<T: 'static>(
+    mut rx: UnboundedReceiver<T>,
+    window: &Window,
+    cx: &mut Context<Overlay>,
+    f: impl Fn(&mut Overlay, T, &mut Window, &mut Context<Overlay>) + 'static,
+) {
+    cx.spawn_in(window, async move |this, cx| {
+        while let Some(msg) = rx.recv().await {
+            if this.update_in(cx, |this, window, cx| f(this, msg, window, cx)).is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 fn hwnd_of(window: &Window) -> Option<Hwnd> {
@@ -169,27 +161,19 @@ fn main() {
     // The global hotkey on its own message-loop thread: the saved one, else (or if it can't be had) Shift+F2.
     let (hotkey_tx, hotkey_rx) = unbounded_channel::<()>();
     let wanted = saved.as_ref().and_then(|s| s.hotkey_spec()).unwrap_or_else(HotkeySpec::shift_f2);
-    let register = |spec: &HotkeySpec| {
-        let tx = hotkey_tx.clone();
-        Hotkey::register(spec, move || {
-            let _ = tx.send(());
-        })
-    };
-    let (hotkey, hotkey_spec) = match register(&wanted) {
+    let registered = match register_hotkey(&wanted, &hotkey_tx) {
         Ok(h) => {
             tracing::info!(hotkey = %wanted.label(), "overlay hotkey registered");
-            (Some(h), Some(wanted))
+            Ok((h, wanted))
         }
         Err(e) if wanted != HotkeySpec::shift_f2() => {
             tracing::warn!("{e}; falling back to Shift+F2");
-            match register(&HotkeySpec::shift_f2()) {
-                Ok(h) => (Some(h), Some(HotkeySpec::shift_f2())),
-                Err(e) => {
-                    tracing::error!("{e} (is another daisy-app running?); the overlay can still open from the game");
-                    (None, None)
-                }
-            }
+            register_hotkey(&HotkeySpec::shift_f2(), &hotkey_tx).map(|h| (h, HotkeySpec::shift_f2()))
         }
+        Err(e) => Err(e),
+    };
+    let (hotkey, hotkey_spec) = match registered {
+        Ok((h, spec)) => (Some(h), Some(spec)),
         Err(e) => {
             tracing::error!("{e} (is another daisy-app running?); the overlay can still open from the game");
             (None, None)
@@ -222,15 +206,8 @@ fn main() {
     // Profile pictures on their own thread + tokio runtime; ready files come back on `avatar_ready_rx`.
     let (avatar_ready_tx, avatar_ready_rx) = unbounded_channel::<(String, PathBuf)>();
     let avatars = start_avatars(args.preview, avatar_ready_tx);
-
-    let opts = LaunchOptions {
-        preview: args.preview,
-        store,
-        saved,
-        hotkey: hotkey_spec,
-        quit_with_daemon: daemon_pid.is_some(),
-        avatars,
-    };
+    let quit_with_daemon = daemon_pid.is_some();
+    let opts = LaunchOptions { preview: args.preview, store, saved, hotkey: hotkey_spec, quit_with_daemon, avatars };
 
     gpui_platform::application().run(move |cx: &mut App| {
         ui::bind_keys(cx);
@@ -261,52 +238,17 @@ fn main() {
             let vp = (f32::from(vp.width), f32::from(vp.height));
             cx.new(move |cx: &mut Context<Overlay>| {
                 // Control pipe events → model → open/close.
-                cx.spawn_in(window, async move |this, cx| {
-                    let mut rx: UnboundedReceiver<ControlMsg> = control_rx;
-                    while let Some(msg) = rx.recv().await {
-                        let alive = this.update_in(cx, |this, window, cx| {
-                            let intent = this.model_mut().apply_control(msg);
-                            this.sync_live();
-                            this.handle_intent(intent, window, cx);
-                            cx.notify();
-                        });
-                        if alive.is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-
+                forward(control_rx, window, cx, |this, msg, window, cx| {
+                    let intent = this.model_mut().apply_control(msg);
+                    this.sync_live();
+                    this.handle_intent(intent, window, cx);
+                    cx.notify();
+                });
                 // Avatar worker → the picture shows wherever that profile appears.
-                cx.spawn_in(window, async move |this, cx| {
-                    let mut rx: UnboundedReceiver<(String, PathBuf)> = avatar_ready_rx;
-                    while let Some((id, path)) = rx.recv().await {
-                        if this.update_in(cx, |this, _window, cx| this.avatar_ready(id, path, cx)).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-
+                forward(avatar_ready_rx, window, cx, |this, (id, path), _, cx| this.avatar_ready(id, path, cx));
                 // The daemon that started us exited → quit.
-                cx.spawn_in(window, async move |this, cx| {
-                    let mut rx: UnboundedReceiver<()> = quit_rx;
-                    if rx.recv().await.is_some() {
-                        let _ = this.update_in(cx, |this, _window, cx| this.quit(cx));
-                    }
-                })
-                .detach();
-
-                // Hotkey → toggle.
-                cx.spawn_in(window, async move |this, cx| {
-                    let mut rx: UnboundedReceiver<()> = hotkey_rx;
-                    while rx.recv().await.is_some() {
-                        if this.update_in(cx, |this, window, cx| this.toggle(window, cx)).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+                forward(quit_rx, window, cx, |this, (), _, cx| this.quit(cx));
+                forward(hotkey_rx, window, cx, |this, (), window, cx| this.toggle(window, cx));
 
                 // Alt+F4 / WM_CLOSE on the overlay just closes it; the window lives as long as the app.
                 let weak = cx.entity().downgrade();
@@ -334,34 +276,16 @@ fn main() {
             if !args.preview && args.screenshot.is_none() {
                 return;
             }
-            // Preview: open with the requested preset, like the prototype's screenshot URL params. (Live mode with
-            // `--screenshot` just waits for the daemon's data: pair it with `--open`.)
-            let _ = handle.update(cx, |view, window, cx| {
-                if !args.preview {
-                    return;
-                }
-                view.open(TriggerSource::Hotkey, None, window, cx);
-                if let Some(panels) = &args.panels {
-                    view.preview_set_panels(panels, cx);
-                }
-                if args.picker {
-                    view.show_picker(window, cx);
-                    view.preview_pick(&["v", "l"], cx);
-                }
-                if args.popover {
-                    view.preview_popover(cx);
-                }
-                if args.closed {
-                    view.close(cx);
-                }
-                if args.toasts {
-                    view.preview_toasts(cx);
-                }
-            });
+            // Preview: open with the requested preset. (Live mode with `--screenshot` just waits for the daemon's
+            // data: pair it with `--open`.)
+            if args.preview {
+                let _ = handle.update(cx, |view, window, cx| view.preview(&args.preset, window, cx));
+            }
             let Some(path) = args.screenshot.clone() else { return };
             cx.background_executor().timer(args.screenshot_delay.unwrap_or(Duration::from_millis(1500))).await;
-            let hwnd = handle.update(cx, |view, _, _| view.hwnd()).ok();
-            let result = hwnd
+            let result = handle
+                .update(cx, |view, _, _| view.hwnd())
+                .ok()
                 .and_then(win32::client_rect_on_screen)
                 .ok_or_else(|| std::io::Error::other("overlay window has no rect"))
                 .and_then(capture::capture_screen)

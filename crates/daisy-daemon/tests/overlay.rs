@@ -50,9 +50,9 @@ fn state() -> Arc<AppState> {
 }
 
 const WAIT: Duration = Duration::from_secs(5);
+const QUIET: Duration = Duration::from_millis(150);
 
-// ───────────── a fake game on uplay_ipc ─────────────
-
+/// A fake game on `uplay_ipc`.
 struct Game {
     io: DuplexStream,
 }
@@ -68,8 +68,21 @@ impl Game {
         write_frame(&mut self.io, b).await.unwrap();
     }
 
+    async fn send(&mut self, req: &IpcReq) {
+        self.send_raw(&req.encode_to_vec()).await;
+    }
+
     async fn recv_raw(&mut self) -> Vec<u8> {
         timeout(WAIT, read_frame(&mut self.io)).await.expect("frame timed out").unwrap().expect("pipe closed")
+    }
+
+    async fn recv(&mut self) -> IpcRsp {
+        IpcRsp::decode(self.recv_raw().await.as_slice()).unwrap()
+    }
+
+    /// The next frame is exactly `hex`.
+    async fn expect(&mut self, hex: &str) {
+        assert_eq!(self.recv_raw().await, unhex(hex));
     }
 
     /// Nothing arrives within `d`.
@@ -80,9 +93,8 @@ impl Game {
     }
 
     async fn init(&mut self, pid: u32) {
-        self.send_raw(&IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 1, ..Default::default() }), ..Default::default() }.encode_to_vec()).await;
-        let rsp = IpcRsp::decode(self.recv_raw().await.as_slice()).unwrap();
-        assert!(rsp.init.is_some(), "InitRsp");
+        self.send(&IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 1, ..Default::default() }), ..Default::default() }).await;
+        assert!(self.recv().await.init.is_some(), "InitRsp");
     }
 }
 
@@ -96,8 +108,7 @@ async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     panic!("timed out waiting for {what}");
 }
 
-// ───────────── a fake daisy-app on the control pipe ─────────────
-
+/// A fake daisy-app on the control pipe.
 struct Ui {
     lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
     w: WriteHalf<DuplexStream>,
@@ -105,12 +116,17 @@ struct Ui {
 }
 
 impl Ui {
-    /// Connects and checks the first line is a snapshot, which it returns.
-    async fn connect(st: &Arc<AppState>) -> (Self, DaemonEvent) {
-        let (client, server) = tokio::io::duplex(1 << 16);
+    /// Connects over a `buf`-byte pipe without reading anything yet.
+    fn open(st: &Arc<AppState>, buf: usize) -> Self {
+        let (client, server) = tokio::io::duplex(buf);
         let task = tokio::spawn(handle_control(server, st.clone()));
         let (r, w) = tokio::io::split(client);
-        let mut ui = Self { lines: BufReader::new(r).lines(), w, task };
+        Self { lines: BufReader::new(r).lines(), w, task }
+    }
+
+    /// Connects and checks the first line is a snapshot, which it returns.
+    async fn connect(st: &Arc<AppState>) -> (Self, DaemonEvent) {
+        let mut ui = Self::open(st, 1 << 16);
         let first = ui.event().await;
         assert!(matches!(first, DaemonEvent::Snapshot { .. }), "first line is a snapshot: {first:?}");
         (ui, first)
@@ -179,11 +195,12 @@ async fn overlay_show_req_before_init_has_no_pid_and_works_without_a_ui() {
     let mut game = Game::connect(&st);
     // No UI connected: the game still gets its reply.
     game.send_raw(&unhex(SHOW_REQ)).await;
-    assert_eq!(game.recv_raw().await, unhex(SHOW_RSP));
+    game.expect(SHOW_RSP).await;
 
     let (mut ui, _) = Ui::connect(&st).await;
-    game.send_raw(&IpcReq { overlay_show: Some(OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983041, section: 4 }), ..Default::default() }), ..Default::default() }.encode_to_vec()).await;
-    assert_eq!(IpcRsp::decode(game.recv_raw().await.as_slice()).unwrap(), IpcRsp::overlay_show(983041));
+    let show = OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983041, section: 4 }), ..Default::default() };
+    game.send(&IpcReq { overlay_show: Some(show), ..Default::default() }).await;
+    assert_eq!(game.recv().await, IpcRsp::overlay_show(983041));
     assert_eq!(ui.event().await, DaemonEvent::OverlayShowRequested { section: 4, game_pid: None });
 }
 
@@ -197,7 +214,7 @@ async fn set_overlay_open_pushes_state_to_every_ready_game_connection() {
     let (mut ui, _) = Ui::connect(&st).await;
     ui.send(&UiCommand::SetOverlayOpen { open: true }).await;
     for g in &mut games {
-        assert_eq!(g.recv_raw().await, unhex(STATE_SHOWING));
+        g.expect(STATE_SHOWING).await;
     }
     assert_eq!(ui.event().await, DaemonEvent::OverlayStateChanged { open: true });
     assert!(st.overlay_open());
@@ -211,7 +228,7 @@ async fn set_overlay_open_pushes_state_to_every_ready_game_connection() {
 
     ui.send(&UiCommand::SetOverlayOpen { open: false }).await;
     for g in &mut games {
-        assert_eq!(g.recv_raw().await, unhex(STATE_HIDDEN));
+        g.expect(STATE_HIDDEN).await;
     }
     assert_eq!(ui.event().await, DaemonEvent::OverlayStateChanged { open: false });
     assert!(!st.overlay_open());
@@ -221,7 +238,7 @@ async fn set_overlay_open_pushes_state_to_every_ready_game_connection() {
     wait_until("2 uplay_ipc connections", || st.ipc_active() == 2).await;
     assert_eq!(st.set_overlay_open(true), 2);
     for g in &mut games {
-        assert_eq!(g.recv_raw().await, unhex(STATE_SHOWING));
+        g.expect(STATE_SHOWING).await;
     }
 }
 
@@ -233,11 +250,11 @@ async fn unchanged_set_overlay_open_pushes_nothing() {
     let (mut ui, _) = Ui::connect(&st).await;
 
     // Already closed: nothing to say.
-    ui.send(&UiCommand::SetOverlayOpen { open: false }).await;
-    ui.send(&UiCommand::SetOverlayOpen { open: true }).await;
-    ui.send(&UiCommand::SetOverlayOpen { open: true }).await;
-    assert_eq!(game.recv_raw().await, unhex(STATE_SHOWING));
-    game.assert_quiet(Duration::from_millis(150)).await;
+    for open in [false, true, true] {
+        ui.send(&UiCommand::SetOverlayOpen { open }).await;
+    }
+    game.expect(STATE_SHOWING).await;
+    game.assert_quiet(QUIET).await;
     // Exactly one event for the one real change, then the snapshot we ask for.
     assert_eq!(ui.event().await, DaemonEvent::OverlayStateChanged { open: true });
     assert!(matches!(ui.snapshot().await, DaemonEvent::Snapshot { overlay_open: true, .. }));
@@ -250,21 +267,21 @@ async fn no_push_before_init_rsp_then_catch_up() {
     let mut early = Game::connect(&st);
     wait_until("the connection", || st.ipc_active() == 1).await;
     assert_eq!(st.set_overlay_open(true), 0, "no connection is ready yet");
-    early.assert_quiet(Duration::from_millis(150)).await;
+    early.assert_quiet(QUIET).await;
 
     // Once its InitRsp is out, a connection is told the overlay is already open, right after the InitRsp.
     early.init(7).await;
-    assert_eq!(early.recv_raw().await, unhex(STATE_SHOWING));
+    early.expect(STATE_SHOWING).await;
     // A connection that never sent InitReq still gets nothing.
     let mut silent = Game::connect(&st);
     wait_until("2 connections", || st.ipc_active() == 2).await;
     assert_eq!(st.set_overlay_open(false), 1);
-    assert_eq!(early.recv_raw().await, unhex(STATE_HIDDEN));
-    silent.assert_quiet(Duration::from_millis(150)).await;
+    early.expect(STATE_HIDDEN).await;
+    silent.assert_quiet(QUIET).await;
 
     // Closed overlay: a newly initialised connection gets no catch-up push.
     silent.init(8).await;
-    silent.assert_quiet(Duration::from_millis(150)).await;
+    silent.assert_quiet(QUIET).await;
 }
 
 #[tokio::test]
@@ -275,11 +292,11 @@ async fn pushes_and_replies_do_not_interleave() {
     // Pushes racing a reply: every frame must still decode as one whole message.
     for i in 0..20u32 {
         st.set_overlay_open(i % 2 == 0);
-        game.send_raw(&IpcReq { product: Some(ProductReq { header: Some(ReqHeader { req_id: i }) }), ..Default::default() }.encode_to_vec()).await;
+        game.send(&IpcReq { product: Some(ProductReq { header: Some(ReqHeader { req_id: i }) }), ..Default::default() }).await;
     }
     let (mut pushes, mut products) = (0, 0);
     while pushes + products < 40 {
-        let rsp = IpcRsp::decode(game.recv_raw().await.as_slice()).unwrap();
+        let rsp = game.recv().await;
         if rsp.overlay_v2.is_some() {
             pushes += 1;
         } else if rsp.product.is_some() {
@@ -292,22 +309,21 @@ async fn pushes_and_replies_do_not_interleave() {
 #[tokio::test]
 async fn ui_disconnect_with_overlay_open_hides_it() {
     let st = state();
-    let mut a = Game::connect(&st);
-    let mut b = Game::connect(&st);
+    let (mut a, mut b) = (Game::connect(&st), Game::connect(&st));
     a.init(1).await;
     b.init(2).await;
 
     let (mut ui, _) = Ui::connect(&st).await;
     let mut events = st.subscribe_events();
     ui.send(&UiCommand::SetOverlayOpen { open: true }).await;
-    assert_eq!(a.recv_raw().await, unhex(STATE_SHOWING));
-    assert_eq!(b.recv_raw().await, unhex(STATE_SHOWING));
+    a.expect(STATE_SHOWING).await;
+    b.expect(STATE_SHOWING).await;
     assert_eq!(events.recv().await.unwrap(), DaemonEvent::OverlayStateChanged { open: true });
 
     // The UI crashes mid-overlay: the daemon closes the overlay for it, and says so.
     ui.disconnect().await;
-    assert_eq!(a.recv_raw().await, unhex(STATE_HIDDEN));
-    assert_eq!(b.recv_raw().await, unhex(STATE_HIDDEN));
+    a.expect(STATE_HIDDEN).await;
+    b.expect(STATE_HIDDEN).await;
     assert_eq!(events.try_recv().unwrap(), DaemonEvent::OverlayStateChanged { open: false });
     assert!(!st.overlay_open());
     assert_eq!(st.control_clients(), 0);
@@ -327,7 +343,7 @@ async fn fail_safe_waits_for_the_last_ui_client_and_only_fires_when_open() {
     // Overlay closed: a UI leaving sends nothing.
     let (ui, _) = Ui::connect(&st).await;
     ui.disconnect().await;
-    game.assert_quiet(Duration::from_millis(150)).await;
+    game.assert_quiet(QUIET).await;
     assert!(events.try_recv().is_err(), "no OverlayStateChanged");
 
     // Two UI clients: the overlay stays open until the last one is gone.
@@ -335,41 +351,33 @@ async fn fail_safe_waits_for_the_last_ui_client_and_only_fires_when_open() {
     let (second, _) = Ui::connect(&st).await;
     assert_eq!(st.control_clients(), 2);
     first.send(&UiCommand::SetOverlayOpen { open: true }).await;
-    assert_eq!(game.recv_raw().await, unhex(STATE_SHOWING));
+    game.expect(STATE_SHOWING).await;
     second.disconnect().await;
-    game.assert_quiet(Duration::from_millis(150)).await;
+    game.assert_quiet(QUIET).await;
     assert!(st.overlay_open());
     first.disconnect().await;
-    assert_eq!(game.recv_raw().await, unhex(STATE_HIDDEN));
+    game.expect(STATE_HIDDEN).await;
     assert!(!st.overlay_open());
     assert_eq!(events.try_recv().unwrap(), DaemonEvent::OverlayStateChanged { open: true });
     assert_eq!(events.try_recv().unwrap(), DaemonEvent::OverlayStateChanged { open: false });
-}
-
-async fn next_event(lines: &mut Lines<BufReader<ReadHalf<DuplexStream>>>) -> DaemonEvent {
-    let l = timeout(WAIT, lines.next_line()).await.expect("line timed out").unwrap().expect("control pipe closed");
-    daisy_ipc::from_line(&l).unwrap()
 }
 
 #[tokio::test]
 async fn lagging_ui_gets_a_snapshot_and_no_stale_events() {
     let st = state();
     // A tiny pipe buffer, so the daemon blocks writing to a client that doesn't read and its events back up.
-    let (client, server) = tokio::io::duplex(256);
-    let task = tokio::spawn(handle_control(server, st.clone()));
-    let (r, mut w) = tokio::io::split(client);
-    let mut lines = BufReader::new(r).lines();
+    let mut ui = Ui::open(&st, 256);
     wait_until("the control client", || st.control_clients() == 1).await;
 
     // Far more events than the per-client buffer holds; ends closed.
     for i in 0..400 {
         st.set_overlay_open(i % 2 == 0);
     }
-    assert!(matches!(next_event(&mut lines).await, DaemonEvent::Snapshot { .. }), "the connect snapshot");
+    assert!(matches!(ui.event().await, DaemonEvent::Snapshot { .. }), "the connect snapshot");
     // Whatever made it out before the lag, then the catch-up snapshot with the final state…
     let mut seen = 0;
     loop {
-        match next_event(&mut lines).await {
+        match ui.event().await {
             DaemonEvent::OverlayStateChanged { .. } => seen += 1,
             DaemonEvent::Snapshot { overlay_open, .. } => {
                 assert!(!overlay_open);
@@ -380,19 +388,17 @@ async fn lagging_ui_gets_a_snapshot_and_no_stale_events() {
         assert!(seen < 400, "never lagged");
     }
     // …and nothing queued before it: the next line answers our request.
-    w.write_all(daisy_ipc::to_line(&UiCommand::RequestSnapshot).unwrap().as_bytes()).await.unwrap();
-    assert!(matches!(next_event(&mut lines).await, DaemonEvent::Snapshot { overlay_open: false, .. }));
-    drop(w);
-    drop(lines);
-    timeout(WAIT, task).await.unwrap().unwrap().unwrap();
+    assert!(matches!(ui.snapshot().await, DaemonEvent::Snapshot { overlay_open: false, .. }));
+    ui.disconnect().await;
 }
 
 #[tokio::test]
-async fn invalid_utf8_and_oversized_control_lines_are_ignored() {
+async fn malformed_control_lines_are_ignored() {
     let st = state();
     let (mut ui, _) = Ui::connect(&st).await;
     let max = daisy_daemon::handler::MAX_CONTROL_LINE;
-    // Invalid UTF-8, then a line far over the cap (written in pieces), then a valid command.
+    // Not JSON, empty, an unknown type; invalid UTF-8; a line far over the cap (written in pieces).
+    ui.w.write_all(b"not json\n\n{\"type\":\"Unknown\"}\n").await.unwrap();
     ui.w.write_all(b"\xff\xfe{\"type\"\n").await.unwrap();
     let chunk = vec![b'a'; 16 * 1024];
     for _ in 0..(3 * max / chunk.len()) {
@@ -402,6 +408,8 @@ async fn invalid_utf8_and_oversized_control_lines_are_ignored() {
     // Exactly at the cap is still a line (unparseable, so ignored, but not "over-long").
     ui.w.write_all(&vec![b' '; max]).await.unwrap();
     ui.w.write_all(b"\n").await.unwrap();
+    // Still alive and answering.
+    assert!(matches!(ui.snapshot().await, DaemonEvent::Snapshot { .. }));
     ui.send(&UiCommand::SetOverlayOpen { open: true }).await;
     assert_eq!(ui.event().await, DaemonEvent::OverlayStateChanged { open: true });
     assert_eq!(st.control_clients(), 1, "still connected");
@@ -443,26 +451,17 @@ async fn sign_in_is_announced_without_secrets() {
     };
     write_frame(&mut gs, &start.encode_to_vec()).await.unwrap();
 
+    let no_secrets = |line: &str| assert!(!line.contains("secret@example.com") && !line.contains("SECRET_TICKET"), "{line}");
     let line = ui.line().await;
-    assert!(!line.contains("secret@example.com") && !line.contains("SECRET_TICKET"), "{line}");
+    no_secrets(&line);
     let want = SessionSummary { profile_id: "prof-1".into(), display_name: "Disp".into(), username: "user".into() };
     assert_eq!(daisy_ipc::from_line::<DaemonEvent>(&line).unwrap(), DaemonEvent::SessionUpdated { session: want.clone() });
 
     ui.send(&UiCommand::RequestSnapshot).await;
     let line = ui.line().await;
-    assert!(!line.contains("secret@example.com") && !line.contains("SECRET_TICKET"), "{line}");
+    no_secrets(&line);
     match daisy_ipc::from_line::<DaemonEvent>(&line).unwrap() {
         DaemonEvent::Snapshot { session, .. } => assert_eq!(session, Some(want)),
         e => panic!("expected a snapshot, got {e:?}"),
     }
-}
-
-#[tokio::test]
-async fn bad_control_lines_are_ignored() {
-    let st = state();
-    let (mut ui, _) = Ui::connect(&st).await;
-    ui.w.write_all(b"not json\n\n{\"type\":\"Unknown\"}\n").await.unwrap();
-    // Still alive and answering.
-    assert!(matches!(ui.snapshot().await, DaemonEvent::Snapshot { .. }));
-    assert_eq!(st.control_clients(), 1);
 }

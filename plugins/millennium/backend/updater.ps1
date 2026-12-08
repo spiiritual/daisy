@@ -1,26 +1,15 @@
 <#
 .SYNOPSIS
-  Daisy's background self-updater. backend\main.lua's CheckForUpdates starts it (detached, hidden); it is not meant to
-  be run by hand.
-
+  Daisy's background self-updater, started detached by backend\main.lua's CheckForUpdates.
 .DESCRIPTION
-  1. Reads the latest release of the hardcoded GitHub repo (spiiritual/daisy) from the GitHub API (HTTPS, 10 s).
-  2. Compares its tag (vX.Y.Z) with plugin.json's version; stops unless it is strictly newer (drafts / pre-releases
-     never count).
-  3. Downloads the release's daisy-v<version>.zip and daisy-v<version>.zip.sha256 assets: only from
-     https://github.com/spiiritual/daisy/releases/download/... (no %), following redirects only to github.com,
-     objects.githubusercontent.com or release-assets.githubusercontent.com over HTTPS, with size limits and
-     deadlines (a stalled or trickling download times out).
-  4. Verifies the zip's SHA256 against the .sha256 file; any mismatch stops here, before the plugin folder is touched.
-  5. Extracts it to a temporary staging folder, refusing the whole zip on any unsafe entry (.., absolute paths, drive
-     letters, ~ short names, device names such as CON or NUL, backend\data\, backend\daisy.json), and checks that its
-     plugin.json is Daisy at that version.
-  6. Moves the files into the plugin folder one by one, plugin.json last. An existing file is first renamed to
-     <name>.old (which a running daisy-daemon.exe / daisy-app.exe allows, unlike overwriting it); if anything fails,
-     every file is put back as it was. backend\data\ (state, accounts' avatars, this script's status) is never
-     written, except for the status file. .old files are removed now if possible, else on the next run.
-  7. Writes backend\data\update-status.json: { state = checking | current | updated | error, current, latest /
-     version, from, error, checked_at }.
+  Reads the latest release of the hardcoded repo (spiiritual/daisy) and stops unless its vX.Y.Z tag is strictly newer
+  than plugin.json (drafts / pre-releases never count). Downloads daisy-v<version>.zip and its .sha256 (only from
+  https://github.com/spiiritual/daisy/releases/download/..., no %, redirects only to GitHub's HTTPS asset hosts, with
+  size limits and deadlines), verifies the SHA256, extracts to a staging folder (refusing the whole zip on any unsafe
+  entry) and checks its plugin.json. Then moves the files in, plugin.json last: an existing file is first renamed to
+  <name>.old (a running .exe allows that) and on any failure everything is put back. backend\data\ and
+  backend\daisy.json are never written, except backend\data\update-status.json: { state = checking | current |
+  updated | error, current, latest / version, from, error, checked_at }.
 #>
 [CmdletBinding()]
 param(
@@ -200,6 +189,12 @@ function Read-DaisySha256([string]$ShaFile, [string]$ZipName) {
 
 # -- Unpacking and installing -------------------------------------------------------------------------------------
 
+# Whether a path relative to the plugin folder (with \) is the user's and never replaced.
+function Test-DaisyProtectedPath([string]$Rel) {
+    $lower = $Rel.ToLowerInvariant()
+    return $lower -eq 'backend\data' -or $lower.StartsWith('backend\data\') -or $lower -eq 'backend\daisy.json'
+}
+
 # Whether a zip entry name (with /) may be extracted: relative, no ./.. segment, no drive letter or Windows-reserved
 # character, no ~ (an 8.3 short name such as DAISY~1.JSO could alias a protected file), no device name (CON, NUL,
 # COM1, LPT1.txt, ...), no segment ending in a dot or space, and nothing that is the user's (backend/data/,
@@ -211,9 +206,7 @@ function Test-DaisyZipEntryName([string]$Name) {
         $stem = ($part -split '\.')[0].TrimEnd(' ')
         if ($stem -match '^(con|prn|aux|nul|com[0-9]|lpt[0-9]|conin\$|conout\$)$') { return $false }
     }
-    $lower = $Name.TrimEnd('/').ToLowerInvariant()
-    if ($lower -eq 'backend/data' -or $lower.StartsWith('backend/data/') -or $lower -eq 'backend/daisy.json') { return $false }
-    return $true
+    return -not (Test-DaisyProtectedPath ($Name.TrimEnd('/') -replace '/', '\'))
 }
 
 # Extract $Zip into $Dest (which must be empty / new), refusing the whole zip if any entry is unsafe.
@@ -244,12 +237,6 @@ function Expand-DaisyZip([string]$Zip, [string]$Dest) {
     } finally {
         $archive.Dispose()
     }
-}
-
-# Whether a path relative to the plugin folder (with \) is the user's and never replaced.
-function Test-DaisyProtectedPath([string]$Rel) {
-    $lower = $Rel.ToLowerInvariant()
-    return $lower -eq 'backend\data' -or $lower.StartsWith('backend\data\') -or $lower -eq 'backend\daisy.json'
 }
 
 # Move every file of $Staging into $Dir (plugin.json last). All or nothing: on any failure the files already moved

@@ -1,26 +1,8 @@
 //! Ubisoft download manifests (`*.manifest`, `uplay_install.manifest`) and install state (`uplay_install.state`).
-//!
-//! # Container
-//! ```text
-//! u32 LE  version          = 1
-//! u32 LE  signature_len    (344 for UNO: base64 of a 256-byte RSA-2048 signature)
-//! u32 LE  payload_len
-//! signature_len bytes      base64 signature (what it signs is not known yet; it is kept, not checked)
-//! payload_len bytes        zlib stream -> protobuf `mg.protocol.download.Manifest`
-//! ```
-//! The manifest id the launcher records (`uplay_install.state` field 1, `OwnedGame.latest_manifest`) is the upper-case
-//! hex SHA1 of the **compressed** payload bytes.
-//!
-//! # Files and slices
-//! Each `File` lists `slices` (field 4): the SHA1 of each uncompressed slice of the file as it is on disk. `sliceList`
-//! (field 7) gives each slice's uncompressed `size`, and for content-defined slicing (`slicerConfig` set) its
-//! `fileOffset`; without offsets slices are back to back, and without a `sliceList` every slice but the last is
-//! `sliceSizeDeprecated` bytes long. [`slice_layout`] turns that into byte ranges.
-//!
-//! File names come from the network: every one goes through [`safe_relative_path`] before it touches the disk.
-//!
-//! Schemas: read from upc.exe build 13423 (`proto_download/download.proto`,
-//! `proto_download_install_state/download_install_state.proto`); field names keep their proto spelling in snake case.
+//! Container: `u32 version | u32 signature_len | u32 payload_len | base64 signature | zlib(protobuf Manifest)`; the
+//! manifest id is the upper-case hex SHA1 of the compressed payload. Schemas from upc.exe build 13423; field names keep
+//! their proto spelling. File names come from the network: every one goes through [`safe_relative_path`]. See
+//! `docs/protocol.md`.
 
 use std::fmt;
 use std::io::Read;
@@ -74,140 +56,6 @@ pub enum ChunkType {
 pub enum SlicerType {
     Fsc = 1,
     FastCdc = 2,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct LicenseLocale {
-    #[prost(string, required, tag = "1")]
-    pub language: String,
-    #[prost(bytes = "vec", required, tag = "2")]
-    pub sha1: Vec<u8>,
-    #[prost(string, optional, tag = "3")]
-    pub text: Option<String>,
-    #[prost(string, optional, tag = "4")]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct License {
-    #[prost(string, required, tag = "1")]
-    pub identifier: String,
-    #[prost(uint32, required, tag = "2")]
-    pub version: u32,
-    #[prost(message, repeated, tag = "3")]
-    pub locales: Vec<LicenseLocale>,
-    /// `LicenseFormat`: 1 text, 2 html.
-    #[prost(int32, optional, tag = "4")]
-    pub format: Option<i32>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct InstallRun {
-    #[prost(string, required, tag = "1")]
-    pub exe: String,
-    #[prost(string, required, tag = "2")]
-    pub working_dir: String,
-    #[prost(string, required, tag = "3")]
-    pub arguments: String,
-    #[prost(string, required, tag = "4")]
-    pub description: String,
-    #[prost(string, optional, tag = "5")]
-    pub identifier: Option<String>,
-    #[prost(uint32, optional, tag = "6")]
-    pub version: Option<u32>,
-    #[prost(int32, optional, tag = "7")]
-    pub platform: Option<i32>,
-    #[prost(int32, optional, tag = "8")]
-    pub platform_type: Option<i32>,
-    #[prost(bool, optional, tag = "9")]
-    pub ignore_all_exit_codes: Option<bool>,
-    #[prost(bool, optional, tag = "10")]
-    pub restart_required: Option<bool>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct RegistryStringEntry {
-    #[prost(string, required, tag = "1")]
-    pub value: String,
-    #[prost(string, optional, tag = "2")]
-    pub language: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct RegistryNumberEntry {
-    #[prost(uint32, required, tag = "1")]
-    pub value: u32,
-    #[prost(string, optional, tag = "2")]
-    pub language: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct InstallRegistry {
-    #[prost(string, required, tag = "1")]
-    pub key: String,
-    /// `ValueType`: 0 string, 1 number.
-    #[prost(int32, required, tag = "2")]
-    pub r#type: i32,
-    #[prost(message, repeated, tag = "3")]
-    pub registry_string_entry: Vec<RegistryStringEntry>,
-    #[prost(message, repeated, tag = "4")]
-    pub registry_number_entry: Vec<RegistryNumberEntry>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct InstallGameExplorer {
-    #[prost(string, required, tag = "1")]
-    pub gdf_path: String,
-    #[prost(uint32, optional, tag = "2")]
-    pub version: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct InstallFirewallRule {
-    #[prost(string, required, tag = "1")]
-    pub name: String,
-    #[prost(string, required, tag = "2")]
-    pub exe: String,
-    /// `FirewallProfile`: 1 domain, 2 private, 3 public, 4 all.
-    #[prost(int32, required, tag = "3")]
-    pub profile: i32,
-    /// `FirewallProtocol`: 1 TCP, 2 UDP.
-    #[prost(int32, required, tag = "4")]
-    pub protocol: i32,
-    #[prost(string, optional, tag = "5")]
-    pub ports: Option<String>,
-    #[prost(uint32, optional, tag = "6")]
-    pub version: Option<u32>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct InstallCompatibility {
-    #[prost(string, required, tag = "1")]
-    pub exe: String,
-    #[prost(string, required, tag = "2")]
-    pub options: String,
-    #[prost(int32, optional, tag = "3")]
-    pub platform: Option<i32>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct UninstallRun {
-    #[prost(string, required, tag = "1")]
-    pub exe: String,
-    #[prost(string, required, tag = "2")]
-    pub working_dir: String,
-    #[prost(string, required, tag = "3")]
-    pub arguments: String,
-    #[prost(int32, optional, tag = "5")]
-    pub platform: Option<i32>,
-    #[prost(int32, optional, tag = "6")]
-    pub platform_type: Option<i32>,
-}
-
-#[derive(Clone, PartialEq, Message)]
-pub struct UninstallRegistry {
-    #[prost(string, required, tag = "1")]
-    pub key: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -302,31 +150,32 @@ pub struct SlicerConfig {
     pub config_version: Option<u32>,
 }
 
-/// `mg.protocol.download.Manifest`.
+/// `mg.protocol.download.Manifest`. Sub-messages daisy never reads (licences, installers, registry, firewall and
+/// compatibility entries, uninstall steps) are kept as their raw bytes.
 #[derive(Clone, PartialEq, Message)]
 pub struct Manifest {
-    #[prost(message, repeated, tag = "1")]
-    pub licenses: Vec<License>,
-    #[prost(message, repeated, tag = "2")]
-    pub install_runs: Vec<InstallRun>,
-    #[prost(message, repeated, tag = "3")]
-    pub uninstall_runs: Vec<UninstallRun>,
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    pub licenses: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub install_runs: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    pub uninstall_runs: Vec<Vec<u8>>,
     #[prost(message, repeated, tag = "4")]
     pub chunks: Vec<Chunk>,
-    #[prost(message, repeated, tag = "5")]
-    pub install_registry: Vec<InstallRegistry>,
-    #[prost(message, repeated, tag = "6")]
-    pub uninstall_registry: Vec<UninstallRegistry>,
+    #[prost(bytes = "vec", repeated, tag = "5")]
+    pub install_registry: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "6")]
+    pub uninstall_registry: Vec<Vec<u8>>,
     #[prost(uint32, optional, tag = "7")]
     pub chunks_version: Option<u32>,
     #[prost(uint32, optional, tag = "8")]
     pub slice_size_deprecated: Option<u32>,
-    #[prost(message, repeated, tag = "9")]
-    pub install_game_explorer: Vec<InstallGameExplorer>,
-    #[prost(message, repeated, tag = "10")]
-    pub install_firewall_rules: Vec<InstallFirewallRule>,
-    #[prost(message, repeated, tag = "11")]
-    pub install_compatibility: Vec<InstallCompatibility>,
+    #[prost(bytes = "vec", repeated, tag = "9")]
+    pub install_game_explorer: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "10")]
+    pub install_firewall_rules: Vec<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "11")]
+    pub install_compatibility: Vec<Vec<u8>>,
     #[prost(string, optional, tag = "12")]
     pub legacy_installer: Option<String>,
     #[prost(string, repeated, tag = "13")]
@@ -524,13 +373,7 @@ pub fn sha1_hex(data: &[u8]) -> String {
 
 /// Upper-case hex.
 pub fn hex_upper(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 15) as usize] as char);
-    }
-    s
+    bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
 /// The manifest id: upper-case hex SHA1 of the compressed payload (as `uplay_install.state` records it).
@@ -601,19 +444,16 @@ const RESERVED: &[&str] = &[
     "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// A manifest file name as a path relative to the install directory, or why it may not be one.
-///
-/// Accepts `\` and `/` separators and one trailing separator (directory entries). Rejects: empty names, NUL and
-/// control characters, rooted paths (`\x`, `/x`, `\\server\share`, `\\?\…`), drive letters and anything else with a
-/// `:` (also NTFS alternate streams), `.` / `..` / empty components, characters Windows doesn't allow in names
-/// (`<>"|?*`), components ending in a dot or space (Windows strips them, so two names could alias), and device
-/// names (`CON`, `NUL.txt`, `COM1`, …).
+/// A manifest file name as a path relative to the install directory, or why it may not be one. Accepts `\` and `/`
+/// and one trailing separator (directory entries). Rejects empty names, NUL and control characters, rooted and UNC
+/// paths, anything with a `:` (drive letters, NTFS streams), `.` / `..` / empty components, `<>"|?*`, components
+/// ending in a dot or space (Windows strips them, so two names could alias) and device names (`CON`, `NUL.txt`, …).
 pub fn safe_relative_path(name: &str) -> Result<PathBuf, ManifestError> {
     let bad = |reason| Err(ManifestError::UnsafePath { name: name.into(), reason });
     if name.is_empty() {
         return bad("empty");
     }
-    if name.chars().any(|c| c == '\0') {
+    if name.contains('\0') {
         return bad("NUL byte");
     }
     if name.chars().any(char::is_control) {
@@ -739,12 +579,9 @@ pub fn manifest_path(manifest_id: &str, ext: &str) -> String {
     format!("manifests/{}.{ext}", manifest_id.to_ascii_uppercase())
 }
 
-/// Where a slice's CDN blob lives, relative to the product's CDN root, for manifest `version`.
-///
-/// Version 3 (confirmed live for UNO, December 2026, on six slices with different first bytes):
-/// `slices_v3/<c>/<HEX(downloadSha1)>`, where `c` is `0123456789abcdefghijklmnopqrstuv[downloadSha1[0] & 31]`.
-/// Versions 2 and 1 (`slices_v2/`, `slices/` in upc.exe) are not confirmed: the same layout under `slices_v2/`, and
-/// a flat `slices/<HEX>`.
+/// Where a slice's CDN blob lives, relative to the product's CDN root: `slices_v3/<c>/<HEX>` for manifest version 3
+/// (confirmed live), with `c` = `"0123456789abcdefghijklmnopqrstuv"[sha1[0] & 31]`; `slices_v2/<c>/<HEX>` and
+/// `slices/<HEX>` for versions 2 and 1 (unconfirmed).
 pub fn slice_path(manifest_version: Option<u32>, download_sha1: &[u8]) -> Option<String> {
     const DIRS: &[u8; 32] = b"0123456789abcdefghijklmnopqrstuv";
     if download_sha1.len() != 20 {
@@ -764,35 +601,8 @@ pub fn slice_path(manifest_version: Option<u32>, download_sha1: &[u8]) -> Option
 pub mod state {
     use prost::Message;
 
-    #[derive(Clone, PartialEq, Message)]
-    pub struct License {
-        #[prost(string, required, tag = "1")]
-        pub identifier: String,
-        #[prost(uint32, required, tag = "2")]
-        pub version: u32,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct Installer {
-        #[prost(string, required, tag = "1")]
-        pub identifier: String,
-        #[prost(uint32, optional, tag = "2")]
-        pub manifest_version: Option<u32>,
-        #[prost(uint32, optional, tag = "3")]
-        pub installed_version: Option<u32>,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct RegistryEntry {
-        #[prost(string, required, tag = "1")]
-        pub key: String,
-        #[prost(string, optional, tag = "2")]
-        pub language: Option<String>,
-        #[prost(string, optional, tag = "3")]
-        pub string_value: Option<String>,
-        #[prost(uint32, optional, tag = "4")]
-        pub number_value: Option<u32>,
-    }
+    /// Same schema as the manifest's.
+    pub use super::{TextFileEntry, TextFileList};
 
     #[derive(Clone, PartialEq, Message)]
     pub struct Chunk {
@@ -818,23 +628,8 @@ pub mod state {
         pub name: String,
     }
 
-    #[derive(Clone, PartialEq, Message)]
-    pub struct TextFileEntry {
-        #[prost(string, required, tag = "1")]
-        pub file_name: String,
-        #[prost(string, required, tag = "2")]
-        pub locale: String,
-    }
-
-    #[derive(Clone, PartialEq, Message)]
-    pub struct TextFileList {
-        #[prost(string, optional, tag = "1")]
-        pub root_path: Option<String>,
-        #[prost(message, repeated, tag = "2")]
-        pub files: Vec<TextFileEntry>,
-    }
-
-    /// `mg.protocol.download_install_state.DownloadInstallState` (`uplay_install.state`, a bare protobuf).
+    /// `mg.protocol.download_install_state.DownloadInstallState` (`uplay_install.state`, a bare protobuf). Licences,
+    /// installers and registry entries daisy doesn't manage are kept as raw bytes, so they survive a rewrite as is.
     #[derive(Clone, PartialEq, Message)]
     pub struct DownloadInstallState {
         /// Upper-case hex SHA1 of the installed manifest's compressed payload.
@@ -844,10 +639,10 @@ pub mod state {
         pub version: Option<u32>,
         #[prost(string, optional, tag = "3")]
         pub selected_language: Option<String>,
-        #[prost(message, repeated, tag = "4")]
-        pub licenses: Vec<License>,
-        #[prost(message, repeated, tag = "5")]
-        pub installers: Vec<Installer>,
+        #[prost(bytes = "vec", repeated, tag = "4")]
+        pub licenses: Vec<Vec<u8>>,
+        #[prost(bytes = "vec", repeated, tag = "5")]
+        pub installers: Vec<Vec<u8>>,
         #[prost(message, repeated, tag = "6")]
         pub chunks: Vec<Chunk>,
         #[prost(string, optional, tag = "10")]
@@ -856,8 +651,8 @@ pub mod state {
         pub shortcut_name: Option<String>,
         #[prost(message, repeated, tag = "13")]
         pub shortcuts: Vec<Shortcut>,
-        #[prost(message, repeated, tag = "15")]
-        pub registry_entries: Vec<RegistryEntry>,
+        #[prost(bytes = "vec", repeated, tag = "15")]
+        pub registry_entries: Vec<Vec<u8>>,
         #[prost(string, repeated, tag = "17")]
         pub languages: Vec<String>,
         #[prost(string, repeated, tag = "18")]
@@ -912,11 +707,10 @@ pub fn read_install_state(path: &Path) -> Result<DownloadInstallState, ManifestE
     parse_install_state(&std::fs::read(path)?)
 }
 
-// ───────────────────────────── writing (tests, and later the installer) ─────────────────────────────
+// ───────────────────────────── writing (tests) ─────────────────────────────
 
 /// Build a `.manifest` container around `manifest` (zlib level 9, like the launcher's `78 DA`) with `signature`
-/// base64-encoded. The launcher's signature can't be produced here; installs written by daisy carry whatever
-/// signature the CDN manifest had.
+/// base64-encoded.
 pub fn encode_container(manifest: &Manifest, signature: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());

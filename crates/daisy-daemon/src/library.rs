@@ -1,24 +1,8 @@
 //! The Ubisoft library: what the stored accounts own (demux `ownership_service`, [`crate::dmx::OwnedGames`]) reduced
-//! to playable base games, merged with what is installed here ([`crate::games`]).
-//!
-//! An owned-games list holds every entitlement (413 entries for the account it was checked against): games, but also
-//! DLC / ULC, packages, test servers and soundtracks. Of those 413, seven had a `start_game` section in their
-//! configuration, and they are the only ones the Ubisoft launcher can start. A product is listed when:
-//!
-//! - its configuration has `root.start_game`, and isn't `is_ulc` / `is_dlc`;
-//! - its product type (`OwnedGame.8`) is a game (`0`), when given;
-//! - the account owns it (`OwnedGame.20` = 1; a shut-down free-to-play game in the list has a `start_game` section
-//!   but no field 20);
-//! - its name isn't a test server, beta, soundtrack or similar ([`is_junk_name`]).
-//!
-//! **Steam copies.** A game bought on Steam has its own Ubisoft product (Siege: 1843, Watch_Dogs 2: 3619), with
-//! `third_party_platform: Steam` (`OwnedGame.7` = 3), `start_game.steam.steam_app_id` and `override_uplayid` pointing
-//! at the Ubisoft edition (635, 2688). When that edition is owned too, the Steam copy is folded into it (its Steam app
-//! id and accounts are kept); otherwise it is listed on its own with `platform: "steam"`.
-//!
-//! **Configuration YAML.** The product configuration is read by [`ProductConfig`], a lenient reader for the subset
-//! the configurations use (block mappings, `- ` lists, scalars, `l<n>` localization keys), not a full YAML parser.
-//! Invalid UTF-8 is read as Latin-1, so a configuration never fails to load.
+//! to playable base games ([`skip_reason`]), merged with what is installed here ([`crate::games`]). A Steam copy
+//! (`third_party_platform: Steam`, `override_uplayid` → its Ubisoft edition) is folded into that edition when it is
+//! owned too, else listed with `platform: "steam"`. [`ProductConfig`] is a lenient reader for the YAML subset the
+//! product configurations use (Latin-1 fallback, so a configuration never fails to load).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -250,7 +234,7 @@ pub fn skip_reason(game: &OwnedGame, cfg: &ProductConfig) -> Option<&'static str
 // ───────────────────────────── the library ─────────────────────────────
 
 /// One game in `library --json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct LibraryGame {
     pub product_id: u32,
     pub name: String,
@@ -300,18 +284,14 @@ pub struct LibraryGame {
     pub update_available: bool,
 }
 
-/// What an install directory's `uplay_install.state` says about updates: (complete manifest, update needed).
-/// `(None, false)` without a readable state file: nothing to compare, so no update is claimed.
+/// From an install's `uplay_install.state`: (complete manifest, update needed); `(None, false)` without a state.
 pub fn install_update_state(install_dir: &Path, latest: Option<&str>) -> (Option<String>, bool) {
     let Ok(s) = crate::manifest::read_install_state(&install_dir.join(crate::manifest::INSTALL_STATE)) else {
         return (None, false);
     };
     let installed = s.manifest_sha1.as_deref().map(str::trim).filter(|m| !m.is_empty()).map(str::to_ascii_uppercase);
     let interrupted = s.downloading_sha1.as_deref().is_some_and(|d| !d.trim().is_empty());
-    let update = match latest {
-        None => false,
-        Some(l) => interrupted || installed.as_deref().is_some_and(|m| !m.eq_ignore_ascii_case(l)),
-    };
+    let update = latest.is_some_and(|l| interrupted || installed.as_deref().is_some_and(|m| !m.eq_ignore_ascii_case(l)));
     (installed, update)
 }
 
@@ -342,14 +322,10 @@ fn candidate(owned: &OwnedGame, cfg: &ProductConfig, product_id: u32) -> Candida
             product_id,
             name: cfg.localized("root.name").unwrap_or_else(|| format!("Ubisoft product {product_id}")),
             owned: true,
-            installed: false,
-            install_dir: None,
-            exe: None,
             start_exe: cfg.relative_executable().map(|r| r.replace('/', "\\")),
             app_id: owned.app_id().map(|(id, _)| id),
             steam_app_id: cfg.steam_app_id().or_else(|| fallback_steam_app_id(product_id)),
             platform: if steam_copy { "steam" } else { "ubisoft" },
-            accounts: Vec::new(),
             publisher,
             brand: cfg.localized("root.brand"),
             icon_image: image_url(cfg, "root.icon_image"),
@@ -357,8 +333,7 @@ fn candidate(owned: &OwnedGame, cfg: &ProductConfig, product_id: u32) -> Candida
             logo_image: image_url(cfg, "root.logo_image"),
             background_image: image_url(cfg, "root.background_image"),
             latest_manifest: owned.latest_manifest_id(),
-            installed_manifest: None,
-            update_available: false,
+            ..Default::default()
         },
         steam_copy_of,
     }
@@ -385,10 +360,13 @@ pub fn account_games(owned: &OwnedGames) -> Vec<(OwnedGame, ProductConfig)> {
 
 /// The executable for an installed game: the configuration's, if that file exists, else what discovery found.
 fn installed_exe(install_dir: &Path, relative: Option<&str>, discovered: Option<&PathBuf>) -> Option<PathBuf> {
-    relative
-        .map(|r| install_dir.join(r))
-        .filter(|p| p.is_file())
-        .or_else(|| discovered.cloned())
+    relative.map(|r| install_dir.join(r)).filter(|p| p.is_file()).or_else(|| discovered.cloned())
+}
+
+fn push_unique(v: &mut Vec<String>, s: String) {
+    if !v.contains(&s) {
+        v.push(s);
+    }
 }
 
 /// The library: every playable game the `owned` accounts own, merged with `installed`, sorted by name.
@@ -405,9 +383,7 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
             if c.game.latest_manifest.is_none() {
                 c.game.latest_manifest = g.latest_manifest_id(); // another owner's list may have it
             }
-            if !c.game.accounts.contains(&account.profile_id) {
-                c.game.accounts.push(account.profile_id.clone());
-            }
+            push_unique(&mut c.game.accounts, account.profile_id.clone());
         }
     }
 
@@ -420,9 +396,7 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
         if let Some(edition) = by_id.get_mut(&edition_id) {
             edition.game.steam_app_id = edition.game.steam_app_id.or(copy.game.steam_app_id);
             for a in copy.game.accounts {
-                if !edition.game.accounts.contains(&a) {
-                    edition.game.accounts.push(a);
-                }
+                push_unique(&mut edition.game.accounts, a);
             }
             folded.insert(copy_id, edition_id);
         }
@@ -434,24 +408,9 @@ pub fn build(owned: &[(StoredAccount, OwnedGames)], installed: &[InstalledGame])
             game: LibraryGame {
                 product_id: id,
                 name: inst.name(),
-                owned: false,
-                installed: false,
-                install_dir: None,
-                exe: None,
-                start_exe: None,
-                app_id: None,
                 steam_app_id: fallback_steam_app_id(id),
                 platform: "ubisoft",
-                accounts: Vec::new(),
-                publisher: None,
-                brand: None,
-                icon_image: None,
-                thumb_image: None,
-                logo_image: None,
-                background_image: None,
-                latest_manifest: None,
-                installed_manifest: None,
-                update_available: false,
+                ..Default::default()
             },
             steam_copy_of: None,
         });
@@ -480,11 +439,7 @@ pub fn format_library(games: &[LibraryGame]) -> String {
     games
         .iter()
         .map(|g| {
-            let state = match (g.installed, g.owned) {
-                (true, _) => "installed",
-                (false, true) => "owned",
-                (false, false) => "",
-            };
+            let state = if g.installed { "installed" } else if g.owned { "owned" } else { "" };
             let steam = g.steam_app_id.map(|s| format!("  steam:{s}")).unwrap_or_default();
             let platform = if g.platform == "steam" { "  (Steam copy)" } else { "" };
             let update = if g.update_available { "  update available" } else { "" };

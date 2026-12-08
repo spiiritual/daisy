@@ -24,12 +24,12 @@ const MAX_SIDE: u32 = 2048;
 /// Side in pixels for an `AvatarReq.3` size enum: 1 = 64, 2 = 128 (the only one Siege was seen to
 /// ask for: 65,536 bytes), 3 = 256. Anything else is unknown.
 pub fn avatar_side(size: u32) -> Option<u32> {
-    match size {
-        1 => Some(64),
-        2 => Some(128),
-        3 => Some(256),
-        _ => None,
-    }
+    Some(match size {
+        1 => 64,
+        2 => 128,
+        3 => 256,
+        _ => return None,
+    })
 }
 
 /// Ubisoft profile ids are UUIDs; accept only ASCII alphanumerics and `-` so the id is safe in a URL path.

@@ -1,11 +1,6 @@
-//! Stored Ubisoft accounts for direct (non-Steam) launches.
-//!
-//! Two halves, so nothing secret ever touches a plain file:
-//!
-//! - a non-secret index, `%LOCALAPPDATA%\daisy\accounts.json`: profile id, user id, username, display name and
-//!   which account is the default — never an email, password or ticket;
-//! - each account's `rememberMeTicket` in a [`SecretStore`]: Windows Credential Manager in production
-//!   ([`CredentialManager`]), an in-memory map in tests ([`MemorySecretStore`]).
+//! Stored Ubisoft accounts for direct (non-Steam) launches: a non-secret index (`accounts.json`: ids, names, the
+//! default; never an email, password or ticket) plus each account's `rememberMeTicket` in a [`SecretStore`]
+//! (Windows Credential Manager in production).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,9 +36,13 @@ impl MemorySecretStore {
         Self::default()
     }
 
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The keys currently held (for tests).
     pub fn keys(&self) -> Vec<String> {
-        let mut k: Vec<String> = self.map.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect();
+        let mut k: Vec<String> = self.map().keys().cloned().collect();
         k.sort();
         k
     }
@@ -51,41 +50,34 @@ impl MemorySecretStore {
 
 impl SecretStore for MemorySecretStore {
     fn get(&self, key: &str) -> io::Result<Option<String>> {
-        Ok(self.map.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned())
+        Ok(self.map().get(key).cloned())
     }
     fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned(), secret.to_owned());
+        self.map().insert(key.to_owned(), secret.to_owned());
         Ok(())
     }
     fn delete(&self, key: &str) -> io::Result<()> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+        self.map().remove(key);
         Ok(())
     }
 }
 
-impl<T: SecretStore + ?Sized> SecretStore for &T {
-    fn get(&self, key: &str) -> io::Result<Option<String>> {
-        (**self).get(key)
-    }
-    fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        (**self).set(key, secret)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        (**self).delete(key)
-    }
+macro_rules! forward_secret_store {
+    ($($t:ty),*) => {$(
+        impl<T: SecretStore + ?Sized> SecretStore for $t {
+            fn get(&self, key: &str) -> io::Result<Option<String>> {
+                (**self).get(key)
+            }
+            fn set(&self, key: &str, secret: &str) -> io::Result<()> {
+                (**self).set(key, secret)
+            }
+            fn delete(&self, key: &str) -> io::Result<()> {
+                (**self).delete(key)
+            }
+        }
+    )*};
 }
-
-impl<T: SecretStore + ?Sized> SecretStore for std::sync::Arc<T> {
-    fn get(&self, key: &str) -> io::Result<Option<String>> {
-        (**self).get(key)
-    }
-    fn set(&self, key: &str, secret: &str) -> io::Result<()> {
-        (**self).set(key, secret)
-    }
-    fn delete(&self, key: &str) -> io::Result<()> {
-        (**self).delete(key)
-    }
-}
+forward_secret_store!(&T, std::sync::Arc<T>);
 
 /// Credential Manager caps one generic credential's blob at this many bytes (`CRED_MAX_CREDENTIAL_BLOB_SIZE`).
 pub const CRED_BLOB_MAX: usize = 2560;
@@ -203,6 +195,15 @@ mod credman {
         Ok(())
     }
 
+    /// How many parts the secret stored under `key` spans (1 if none is stored).
+    pub fn stored_parts(key: &str) -> io::Result<usize> {
+        Ok(read(key)?.and_then(|h| super::secret_parts(&h).ok()).unwrap_or(1))
+    }
+
+    pub fn delete_parts(key: &str, parts: std::ops::Range<usize>) -> io::Result<()> {
+        parts.into_iter().try_for_each(|i| delete(&part_name(key, i)))
+    }
+
     pub fn delete(target: &str) -> io::Result<()> {
         let name = wide(target);
         // SAFETY: valid NUL-terminated name.
@@ -237,21 +238,15 @@ impl SecretStore for CredentialManager {
         for (i, p) in parts.iter().enumerate().skip(1) {
             credman::write(&credman::part_name(key, i), "daisy", p)?;
         }
-        let old = credman::read(key)?.and_then(|h| secret_parts(&h).ok()).unwrap_or(1);
+        let old = credman::stored_parts(key)?;
         credman::write(key, "daisy", &parts[0])?;
-        for i in parts.len()..old {
-            credman::delete(&credman::part_name(key, i))?;
-        }
-        Ok(())
+        credman::delete_parts(key, parts.len()..old)
     }
 
     fn delete(&self, key: &str) -> io::Result<()> {
-        let n = credman::read(key)?.and_then(|h| secret_parts(&h).ok()).unwrap_or(1);
+        let n = credman::stored_parts(key)?;
         credman::delete(key)?;
-        for i in 1..n {
-            credman::delete(&credman::part_name(key, i))?;
-        }
-        Ok(())
+        credman::delete_parts(key, 1..n)
     }
 }
 
@@ -373,25 +368,20 @@ impl<S: SecretStore> AccountStore<S> {
         let mut index = self.load()?;
         // Secret first: an index entry without its secret is worse than a stray secret.
         self.secrets.set(&remember_me_key(&s.profile_id), ticket)?;
-        let entry = match index.accounts.iter_mut().find(|a| a.profile_id == s.profile_id) {
-            Some(a) => {
-                a.user_id = s.user_id.clone();
-                a.username = s.username.clone();
-                a.display_name = s.display_name.clone();
-                a.clone()
-            }
-            None => {
-                let a = StoredAccount {
-                    profile_id: s.profile_id.clone(),
-                    user_id: s.user_id.clone(),
-                    username: s.username.clone(),
-                    display_name: s.display_name.clone(),
-                    default: !index.accounts.iter().any(|a| a.default),
-                };
-                index.accounts.push(a.clone());
-                a
-            }
+        let mut entry = StoredAccount {
+            profile_id: s.profile_id.clone(),
+            user_id: s.user_id.clone(),
+            username: s.username.clone(),
+            display_name: s.display_name.clone(),
+            default: !index.accounts.iter().any(|a| a.default),
         };
+        match index.accounts.iter_mut().find(|a| a.profile_id == s.profile_id) {
+            Some(a) => {
+                entry.default = a.default;
+                *a = entry.clone();
+            }
+            None => index.accounts.push(entry.clone()),
+        }
         self.save(&index)?;
         Ok(entry)
     }

@@ -1,7 +1,5 @@
-//! The overlay's UI state and layout math, independent of GPUI so it can be unit tested.
-//!
-//! Mirrors the approved prototype: any number of free-floating panels, dragged 1:1 by their header and clamped
-//! below the top bar, click-to-front z-order, positions remembered across close/reopen, a pinned-challenges HUD,
+//! The overlay's UI state and layout math, independent of GPUI: free-floating panels (dragged by their header,
+//! clamped below the top bar, click-to-front, positions remembered across close/reopen), the pinned-challenges HUD,
 //! and a toast stack in a configurable corner that dodges the HUD / FPS pill / top bar.
 
 use std::collections::{HashMap, HashSet};
@@ -49,16 +47,6 @@ impl Panel {
     /// The top bar tabs, left to right.
     pub const TABS: [Panel; 6] =
         [Panel::Friends, Panel::Chat, Panel::Challenges, Panel::Rewards, Panel::Achievements, Panel::Settings];
-    /// Left-to-right order used by "Reset panel layout".
-    pub const ORDER: [Panel; 7] = [
-        Panel::Picker,
-        Panel::Friends,
-        Panel::Chat,
-        Panel::Challenges,
-        Panel::Rewards,
-        Panel::Achievements,
-        Panel::Settings,
-    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -73,29 +61,21 @@ impl Panel {
     }
 
     pub fn width(self) -> f32 {
-        match self {
-            Panel::Chat => 680.0,
-            _ => 384.0,
-        }
+        if self == Panel::Chat { 680.0 } else { 384.0 }
     }
 
     /// `max-height: min(640px, 100vh - 140px)` (Friends and Chat: 560px).
     pub fn max_height(self, vh: f32) -> f32 {
-        let cap: f32 = match self {
-            Panel::Friends | Panel::Chat => 560.0,
-            _ => 640.0,
-        };
+        let cap: f32 = if matches!(self, Panel::Friends | Panel::Chat) { 560.0 } else { 640.0 };
         cap.min(vh - 140.0).max(160.0)
     }
 
     /// A conservative height used until the panel has been laid out once.
     pub fn estimated_height(self, vh: f32) -> f32 {
         let natural: f32 = match self {
-            Panel::Picker => 560.0,
-            Panel::Friends | Panel::Chat => 560.0,
+            Panel::Picker | Panel::Friends | Panel::Chat | Panel::Achievements => 560.0,
             Panel::Challenges => 540.0,
             Panel::Rewards => 600.0,
-            Panel::Achievements => 560.0,
             Panel::Settings => 420.0,
         };
         natural.min(self.max_height(vh))
@@ -177,16 +157,19 @@ impl Layout {
         self.measured.insert(p, rounded) != Some(rounded)
     }
 
+    /// The remembered position of `p`, picking a free spot first if it has none.
+    fn ensure_pos(&mut self, p: Panel, vp: (f32, f32)) -> Vec2 {
+        if let Some(pos) = self.pos.get(&p) {
+            return *pos;
+        }
+        let spot = self.find_spot(p, vp);
+        self.pos.insert(p, spot);
+        spot
+    }
+
     /// The clamped on-screen position of an open panel.
     pub fn position(&mut self, p: Panel, vp: (f32, f32)) -> Vec2 {
-        let pos = match self.pos.get(&p) {
-            Some(pos) => *pos,
-            None => {
-                let spot = self.find_spot(p, vp);
-                self.pos.insert(p, spot);
-                spot
-            }
-        };
+        let pos = self.ensure_pos(p, vp);
         clamp(pos, self.size_of(p, vp), vp, TOP)
     }
 
@@ -197,7 +180,7 @@ impl Layout {
     }
 
     /// Where a newly opened panel goes: centred if alone, else beside the others on the first free spot.
-    pub fn find_spot(&self, p: Panel, vp: (f32, f32)) -> Vec2 {
+    fn find_spot(&self, p: Panel, vp: (f32, f32)) -> Vec2 {
         let (vw, _) = vp;
         let (w, h) = self.size_of(p, vp);
         let others: Vec<Rect> = self.open.iter().filter(|o| **o != p).filter_map(|o| self.rect_of(*o, vp)).collect();
@@ -238,10 +221,7 @@ impl Layout {
 
     pub fn open_panel(&mut self, p: Panel, vp: (f32, f32)) {
         if !self.is_open(p) {
-            if !self.pos.contains_key(&p) {
-                let spot = self.find_spot(p, vp);
-                self.pos.insert(p, spot);
-            }
+            self.ensure_pos(p, vp);
             self.open.push(p);
         }
         self.raise(p);
@@ -254,13 +234,9 @@ impl Layout {
 
     /// Tab click: open (to the front) or close. Returns whether it is now open.
     pub fn toggle(&mut self, p: Panel, vp: (f32, f32)) -> bool {
-        if self.is_open(p) {
-            self.close_panel(p);
-            false
-        } else {
-            self.open_panel(p, vp);
-            true
-        }
+        let open = !self.is_open(p);
+        if open { self.open_panel(p, vp) } else { self.close_panel(p) }
+        open
     }
 
     /// Replace the whole set of open panels (keeps remembered positions).
@@ -276,7 +252,7 @@ impl Layout {
     /// do not fit side by side, on the first free spots).
     pub fn reset(&mut self, vp: (f32, f32)) {
         self.pos.clear();
-        let vis: Vec<Panel> = Panel::ORDER.iter().copied().filter(|p| self.is_open(*p)).collect();
+        let vis: Vec<Panel> = std::iter::once(Panel::Picker).chain(Panel::TABS).filter(|p| self.is_open(*p)).collect();
         let total: f32 = vis.iter().map(|p| self.size_of(*p, vp).0).sum::<f32>() + GAP * vis.len().saturating_sub(1) as f32;
         if total <= vp.0 - 32.0 {
             let mut x = (vp.0 - total) / 2.0;
@@ -288,8 +264,7 @@ impl Layout {
             // Place one by one so each sees the ones before it.
             let open = std::mem::take(&mut self.open);
             for p in &vis {
-                let spot = self.find_spot(*p, vp);
-                self.pos.insert(*p, spot);
+                self.ensure_pos(*p, vp);
                 self.open.push(*p);
             }
             self.open = open;
@@ -662,8 +637,19 @@ impl UiState {
         id
     }
 
+    /// [`UiState::begin`] unless `busy` (the same action is already on its way).
+    fn begin_unless(&mut self, busy: bool, action: PendingAction) -> Option<u64> {
+        (!busy).then(|| self.begin(action))
+    }
+
     fn is_pending(&self, f: impl Fn(&PendingAction) -> bool) -> bool {
         self.pending.values().any(f)
+    }
+
+    /// Remember a sent friend request (newest first, at most 3).
+    fn remember_sent(&mut self, name: &str) {
+        self.data.sent_requests.insert(0, name.to_string());
+        self.data.sent_requests.truncate(3);
     }
 
     /// Whether friend request `id` is being accepted or declined.
@@ -674,11 +660,6 @@ impl UiState {
     /// Whether a game invite to friend `id` is on its way.
     pub fn invite_pending(&self, id: &str) -> bool {
         self.is_pending(|p| matches!(p, PendingAction::Invite(r) if r == id))
-    }
-
-    /// Whether an "Add friend" is waiting for the daemon.
-    pub fn add_friend_pending(&self) -> bool {
-        self.is_pending(|p| matches!(p, PendingAction::AddFriend(_)))
     }
 
     /// The daemon answered action `action_id`: update what it changed and say how it went.
@@ -692,10 +673,7 @@ impl UiState {
             (Some(PendingAction::Invite(id)), true) => {
                 self.invited.insert(id.clone());
             }
-            (Some(PendingAction::AddFriend(name)), true) => {
-                self.data.sent_requests.insert(0, name.clone());
-                self.data.sent_requests.truncate(3);
-            }
+            (Some(PendingAction::AddFriend(name)), true) => self.remember_sent(name),
             // Joined, or declined (a decline closes the invite even if Ubisoft didn't hear it): the card goes.
             (Some(PendingAction::RespondInvite { invite_id, accept }), ok)
                 if self.data.invite.as_ref().is_some_and(|i| i.invite_id == Some(*invite_id)) =>
@@ -716,10 +694,10 @@ impl UiState {
 
     /// The daemon went away: nothing pending will be answered. A toast saying so, if anything was pending.
     pub fn fail_pending(&mut self) -> Option<Toast> {
-        if self.pending.is_empty() {
+        let n = self.pending.len();
+        if n == 0 {
             return None;
         }
-        let n = self.pending.len();
         self.pending.clear();
         if let Some(inv) = self.data.invite.as_mut() {
             inv.joining = false;
@@ -758,34 +736,22 @@ impl UiState {
             let action_id = self.begin(PendingAction::AddFriend(name.to_string()));
             return Ok(Some(UiCommand::AddFriend { action_id, name: name.to_string() }));
         }
-        self.data.sent_requests.insert(0, name.to_string());
-        self.data.sent_requests.truncate(3);
+        self.remember_sent(name);
         Ok(None)
     }
 
     /// Accept friend request `id`: the command to send live (`None`: done locally, or already on its way).
     pub fn accept_request(&mut self, id: &str) -> Option<UiCommand> {
         if !self.demo {
-            if self.request_pending(id) {
-                return None;
-            }
-            let action_id = self.begin(PendingAction::Accept(id.to_string()));
+            let action_id = self.begin_unless(self.request_pending(id), PendingAction::Accept(id.to_string()))?;
             return Some(UiCommand::AcceptFriendRequest { action_id, profile_id: id.to_string() });
         }
         if let Some(i) = self.data.requests.iter().position(|r| r.id == id) {
             let r = self.data.requests.remove(i);
             let at = self.data.friends.iter().filter(|f| f.presence == Presence::Online).count();
-            self.data.friends.insert(
-                at.min(self.data.friends.len()),
-                Friend {
-                    id: r.id,
-                    name: r.name,
-                    tint: r.tint,
-                    presence: Presence::Online,
-                    status: "Online · new friend".into(),
-                    game: None,
-                },
-            );
+            let status = "Online · new friend".into();
+            let f = Friend { id: r.id, name: r.name, tint: r.tint, presence: Presence::Online, status, game: None };
+            self.data.friends.insert(at.min(self.data.friends.len()), f);
         }
         None
     }
@@ -793,10 +759,7 @@ impl UiState {
     /// Decline friend request `id` (see [`UiState::accept_request`]).
     pub fn decline_request(&mut self, id: &str) -> Option<UiCommand> {
         if !self.demo {
-            if self.request_pending(id) {
-                return None;
-            }
-            let action_id = self.begin(PendingAction::Decline(id.to_string()));
+            let action_id = self.begin_unless(self.request_pending(id), PendingAction::Decline(id.to_string()))?;
             return Some(UiCommand::DeclineFriendRequest { action_id, profile_id: id.to_string() });
         }
         self.data.requests.retain(|r| r.id != id);
@@ -806,10 +769,8 @@ impl UiState {
     /// Invite friend `id` to the game (see [`UiState::accept_request`]).
     pub fn invite_friend(&mut self, id: &str) -> Option<UiCommand> {
         if !self.demo {
-            if self.invited.contains(id) || self.invite_pending(id) {
-                return None;
-            }
-            let action_id = self.begin(PendingAction::Invite(id.to_string()));
+            let busy = self.invited.contains(id) || self.invite_pending(id);
+            let action_id = self.begin_unless(busy, PendingAction::Invite(id.to_string()))?;
             return Some(UiCommand::SendGameInvite { action_id, profile_id: id.to_string() });
         }
         self.invited.insert(id.to_string());
@@ -845,18 +806,12 @@ impl UiState {
 
     /// Message button on a friend: open (or start) the direct thread and the Chat panel.
     pub fn open_thread_for(&mut self, friend_id: &str, vp: (f32, f32)) {
-        let existing = self.data.threads.iter().find(|t| t.kind == ThreadKind::Direct(friend_id.into())).map(|t| t.id.clone());
-        let id = match existing {
-            Some(id) => id,
+        let kind = ThreadKind::Direct(friend_id.into());
+        let id = match self.data.threads.iter().find(|t| t.kind == kind) {
+            Some(t) => t.id.clone(),
             None => {
                 let Some(f) = self.data.friend(friend_id) else { return };
-                let t = ChatThread {
-                    id: friend_id.into(),
-                    name: f.name.clone(),
-                    kind: ThreadKind::Direct(friend_id.into()),
-                    unread: 0,
-                    entries: vec![],
-                };
+                let t = ChatThread { id: friend_id.into(), name: f.name.clone(), kind, unread: 0, entries: vec![] };
                 self.data.threads.insert(0, t);
                 friend_id.to_string()
             }
@@ -1125,7 +1080,7 @@ mod tests {
         assert_eq!(s.invite_friend("v"), Some(UiCommand::SendGameInvite { action_id: 3, profile_id: "v".into() }));
         assert_eq!(s.invite_friend("v"), None);
         assert_eq!(s.add_friend(" someone_new "), Ok(Some(UiCommand::AddFriend { action_id: 4, name: "someone_new".into() })));
-        assert!(s.add_friend_pending());
+        assert_eq!(s.pending.get(&4), Some(&PendingAction::AddFriend("someone_new".into())));
         // Validation still answers first.
         assert_eq!(s.add_friend(" "), Err(AddFriendError::Empty));
         assert_eq!(s.add_friend("vireo"), Err(AddFriendError::AlreadyFriends("Vireo".into())));

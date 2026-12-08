@@ -34,6 +34,10 @@ fn be32(m: &[u8]) -> Vec<u8> {
     v
 }
 
+async fn send<S: AsyncWrite + Unpin>(s: &mut S, m: Downstream) {
+    write_frame(s, &m.encode_to_vec()).await.unwrap();
+}
+
 fn data_push(conn: u32, data: Vec<u8>) -> Downstream {
     Downstream { response: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None }) }
 }
@@ -151,7 +155,6 @@ struct Seen {
 
 /// Plays dmx.upc.ubisoft.com for one Denuvo activation.
 async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen: Arc<Mutex<Seen>>) {
-    let send = |m: Downstream| m.encode_to_vec();
     while let Ok(Some(frame)) = read_frame(&mut s).await {
         let up = Upstream::decode(frame.as_slice()).unwrap();
         if let Some(req) = up.request {
@@ -159,7 +162,7 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
             if req.authenticate.is_some() {
                 seen.lock().unwrap().sent.push(Sent::Auth(id));
                 let a = AuthenticateRsp { success: Some(1) };
-                write_frame(&mut s, &send(Downstream { response: Some(Rsp { request_id: id, authenticate: Some(a), open_connection: None }), push: None })).await.unwrap();
+                send(&mut s, Downstream { response: Some(Rsp { request_id: id, authenticate: Some(a), open_connection: None }), push: None }).await;
             } else if let Some(o) = req.open_connection {
                 let name = o.service_name.unwrap_or_default();
                 let (conn, success) = match name.as_str() {
@@ -169,7 +172,7 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
                 };
                 seen.lock().unwrap().sent.push(Sent::Open(id, name));
                 let o = OpenConnectionRsp { connection_id: Some(conn), success: Some(success) };
-                write_frame(&mut s, &send(Downstream { response: Some(Rsp { request_id: id, authenticate: None, open_connection: Some(o) }), push: None })).await.unwrap();
+                send(&mut s, Downstream { response: Some(Rsp { request_id: id, authenticate: None, open_connection: Some(o) }), push: None }).await;
             }
             continue;
         }
@@ -199,7 +202,7 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
                 OwnershipRsp { request_id: req.request_id, ownership_token: Some(t), ..Default::default() }
             };
             let bytes = be32(&OwnershipDownstream { response: Some(rsp) }.encode_to_vec());
-            write_frame(&mut s, &send(data_push(OWNERSHIP_CONN, bytes))).await.unwrap();
+            send(&mut s, data_push(OWNERSHIP_CONN, bytes)).await;
         } else {
             assert_eq!(conn, DENUVO_CONN);
             let req = DenuvoUpstream::decode(inner.as_slice()).unwrap().request.unwrap();
@@ -208,12 +211,12 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
             let rsp = DenuvoRsp { request_id: req.request_id, game_token: Some(DenuvoGameTokenRsp { game_token: token }) };
             // Noise first: an ownership message nobody asked for, then the answer split over two pushes, with an
             // unrelated denuvo message in front of it.
-            write_frame(&mut s, &send(data_push(OWNERSHIP_CONN, be32(b"\x0a\x02\x08\x63")))).await.unwrap();
+            send(&mut s, data_push(OWNERSHIP_CONN, be32(b"\x0a\x02\x08\x63"))).await;
             let mut bytes = be32(&DenuvoDownstream { response: Some(DenuvoRsp { request_id: Some(77), game_token: None }) }.encode_to_vec());
             bytes.extend(be32(&DenuvoDownstream { response: Some(rsp) }.encode_to_vec()));
             let (a, b) = bytes.split_at(bytes.len() / 2);
-            write_frame(&mut s, &send(data_push(DENUVO_CONN, a.to_vec()))).await.unwrap();
-            write_frame(&mut s, &send(data_push(DENUVO_CONN, b.to_vec()))).await.unwrap();
+            send(&mut s, data_push(DENUVO_CONN, a.to_vec())).await;
+            send(&mut s, data_push(DENUVO_CONN, b.to_vec())).await;
         }
     }
 }

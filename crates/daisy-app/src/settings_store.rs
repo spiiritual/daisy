@@ -1,23 +1,19 @@
-//! Overlay settings that survive a restart, in `%LOCALAPPDATA%\daisy\overlay-settings.json` (`DAISY_DATA_DIR`
-//! overrides the directory, as for `daisy-daemon`).
+//! Overlay settings kept across restarts in `%LOCALAPPDATA%\daisy\overlay-settings.json` (`DAISY_DATA_DIR` overrides
+//! the directory, as for `daisy-daemon`): toasts, toast corner, FPS / HUD toggles, the hotkey, open panels and where
+//! panels and the HUD were dragged. Nothing about the account or friends.
 //!
-//! What is kept: notification toasts on/off, the toast corner, the FPS pill and pinned-challenges HUD toggles, the
-//! overlay hotkey, which panels are open, where panels were dragged to and where the HUD was dragged to. Nothing
-//! about the account or friends.
-//!
-//! Saving writes a temporary file next to the real one and renames it over it, so a crash mid-write never leaves a
-//! half-written file. Loading never fails: a missing, unreadable or corrupt file (or one from a newer, incompatible
-//! version) just means "use the defaults"; a single bad value (an unregistrable hotkey, a non-finite position, a panel
-//! this version doesn't know) is dropped on its own.
+//! Saves are atomic (temp file + rename). Loading never fails: a missing, unreadable, corrupt or newer-version file
+//! means "use the defaults", and a single bad value (unregistrable hotkey, non-finite position, unknown panel) is
+//! dropped on its own.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::hotkey::{HotkeySpec, Mods};
-use crate::state::{Corner, Panel, UiState, Vec2};
+use crate::state::{Corner, Panel, Settings, UiState, Vec2};
 
 pub const FILE_NAME: &str = "overlay-settings.json";
 /// Bumped only for incompatible changes; a file with a higher version is ignored (defaults are used).
@@ -58,7 +54,8 @@ pub struct StoredHotkey {
 
 impl From<&HotkeySpec> for StoredHotkey {
     fn from(h: &HotkeySpec) -> Self {
-        StoredHotkey { ctrl: h.mods.ctrl, alt: h.mods.alt, shift: h.mods.shift, win: h.mods.win, key: h.key.clone() }
+        let Mods { ctrl, alt, shift, win } = h.mods;
+        StoredHotkey { ctrl, alt, shift, win, key: h.key.clone() }
     }
 }
 
@@ -70,8 +67,8 @@ impl StoredHotkey {
     }
 }
 
-/// The file's contents. Every field is optional on disk (`#[serde(default)]`); panels are stored by name so a panel
-/// this version doesn't know is skipped rather than failing the whole file.
+/// The file's contents. Every field is optional on disk; panels are stored by name so one this version doesn't know
+/// is skipped rather than failing the whole file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Persisted {
@@ -88,18 +85,7 @@ pub struct Persisted {
 
 impl Default for Persisted {
     fn default() -> Self {
-        let s = crate::state::Settings::default();
-        Persisted {
-            version: VERSION,
-            notifications: s.toasts,
-            corner: s.corner,
-            fps: s.fps,
-            hud: s.hud,
-            hotkey: Some(StoredHotkey::from(&s.hotkey)),
-            open_panels: Vec::new(),
-            panel_positions: Vec::new(),
-            hud_position: None,
-        }
+        Self::with_settings(&Settings::default())
     }
 }
 
@@ -115,11 +101,27 @@ pub fn panel_name(p: Panel) -> &'static str {
     }
 }
 
+/// The tab named `s` (never the picker).
 pub fn panel_from_name(s: &str) -> Option<Panel> {
     Panel::TABS.into_iter().find(|p| panel_name(*p) == s)
 }
 
 impl Persisted {
+    /// `s`, with no panel layout.
+    fn with_settings(s: &Settings) -> Self {
+        Persisted {
+            version: VERSION,
+            notifications: s.toasts,
+            corner: s.corner,
+            fps: s.fps,
+            hud: s.hud,
+            hotkey: Some(StoredHotkey::from(&s.hotkey)),
+            open_panels: Vec::new(),
+            panel_positions: Vec::new(),
+            hud_position: None,
+        }
+    }
+
     /// What `ui` would save. The friend picker is transient: never saved as open, and while it is up the panels it
     /// replaced are saved instead.
     pub fn capture(ui: &UiState) -> Self {
@@ -136,16 +138,12 @@ impl Persisted {
             .collect();
         positions.sort_by(|a, b| a.panel.cmp(&b.panel));
         Persisted {
-            version: VERSION,
-            notifications: ui.settings.toasts,
-            corner: ui.settings.corner,
-            fps: ui.settings.fps,
-            hud: ui.settings.hud,
             // The chosen one, not a Shift+F2 fallback in use only because the choice was taken at startup.
             hotkey: Some(StoredHotkey::from(ui.chosen_hotkey())),
             open_panels: open.into_iter().filter(|p| *p != Panel::Picker).map(|p| panel_name(p).into()).collect(),
             panel_positions: positions,
             hud_position: ui.hud_pos.map(|v| Pos { x: v.x, y: v.y }),
+            ..Self::with_settings(&ui.settings)
         }
     }
 
@@ -164,8 +162,7 @@ impl Persisted {
             ui.settings.hotkey = h;
         }
         for pp in &self.panel_positions {
-            let pos = Pos { x: pp.x, y: pp.y };
-            if let (Some(p), true) = (panel_from_name(&pp.panel), pos.valid()) {
+            if let (Some(p), true) = (panel_from_name(&pp.panel), Pos { x: pp.x, y: pp.y }.valid()) {
                 ui.layout.pos.insert(p, Vec2::new(pp.x, pp.y));
             }
         }
@@ -232,19 +229,8 @@ impl SettingsStore {
         let dir = self.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or(FILE_NAME);
-        let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
         let json = serde_json::to_vec_pretty(p).map_err(io::Error::other)?;
-        let written = (|| {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &self.path)
-        })();
-        if written.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        written
+        crate::write_atomic(&dir.join(format!(".{name}.{}.tmp", std::process::id())), &self.path, &json)
     }
 }
 
@@ -261,25 +247,31 @@ mod tests {
         (dir, s)
     }
 
-    fn customised() -> UiState {
-        let mut ui = UiState::new(OverlayData::default()).with_default_panels(VP);
-        ui.settings.toasts = false;
-        ui.settings.corner = Corner::BottomLeft;
-        ui.settings.hud = false;
-        ui.settings.fps = false;
-        ui.settings.hotkey = HotkeySpec::from_key(Mods { ctrl: true, alt: true, ..Mods::default() }, "k").unwrap();
-        ui.toggle_panel(Panel::Settings, VP);
-        ui.toggle_panel(Panel::Challenges, VP);
-        ui.layout.pos.insert(Panel::Friends, Vec2::new(40.0, 300.0));
-        ui.hud_pos = Some(Vec2::new(12.0, 600.0));
-        ui
+    /// Put `text` in the settings file, as if an older (or broken) build had written it.
+    fn write(store: &SettingsStore, text: &str) {
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), text).unwrap();
+    }
+
+    fn fresh() -> UiState {
+        UiState::new(OverlayData::default()).with_default_panels(VP)
+    }
+
+    fn ctrl_alt_k() -> HotkeySpec {
+        HotkeySpec::from_key(Mods { ctrl: true, alt: true, ..Mods::default() }, "k").unwrap()
     }
 
     #[test]
     fn round_trips_through_the_file() {
         let (_dir, store) = store();
         assert_eq!(store.load(), None, "nothing saved yet");
-        let ui = customised();
+        let mut ui = fresh();
+        let corner = Corner::BottomLeft;
+        ui.settings = Settings { toasts: false, corner, fps: false, hud: false, hotkey: ctrl_alt_k() };
+        ui.toggle_panel(Panel::Settings, VP);
+        ui.toggle_panel(Panel::Challenges, VP);
+        ui.layout.pos.insert(Panel::Friends, Vec2::new(40.0, 300.0));
+        ui.hud_pos = Some(Vec2::new(12.0, 600.0));
         let saved = Persisted::capture(&ui);
         store.save(&saved).unwrap();
         assert_eq!(store.load().as_ref(), Some(&saved));
@@ -287,36 +279,35 @@ mod tests {
         let names: Vec<_> = fs::read_dir(store.path().parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, [std::ffi::OsString::from(FILE_NAME)]);
 
-        let mut fresh = UiState::new(OverlayData::default()).with_default_panels(VP);
-        store.load().unwrap().apply(&mut fresh, VP);
-        assert_eq!(fresh.settings, ui.settings);
-        assert_eq!(fresh.layout.open, [Panel::Friends, Panel::Settings]);
-        assert_eq!(fresh.layout.position(Panel::Friends, VP), Vec2::new(40.0, 300.0));
-        assert_eq!(fresh.hud_pos, Some(Vec2::new(12.0, 600.0)));
-        assert_eq!(Persisted::capture(&fresh), saved);
+        let mut restored = fresh();
+        store.load().unwrap().apply(&mut restored, VP);
+        assert_eq!(restored.settings, ui.settings);
+        assert_eq!(restored.layout.open, [Panel::Friends, Panel::Settings]);
+        assert_eq!(restored.layout.position(Panel::Friends, VP), Vec2::new(40.0, 300.0));
+        assert_eq!(restored.hud_pos, Some(Vec2::new(12.0, 600.0)));
+        assert_eq!(Persisted::capture(&restored), saved);
     }
 
     #[test]
     fn a_startup_fallback_does_not_overwrite_the_saved_hotkey() {
         let (_dir, store) = store();
-        let chosen = HotkeySpec::from_key(Mods { ctrl: true, alt: true, ..Mods::default() }, "k").unwrap();
-        let mut ui = UiState::new(OverlayData::default()).with_default_panels(VP);
-        ui.settings.hotkey = chosen.clone();
+        let mut ui = fresh();
+        ui.settings.hotkey = ctrl_alt_k();
         store.save(&Persisted::capture(&ui)).unwrap();
 
         // Next start: Ctrl+Alt+K is taken by another app, so Shift+F2 is registered instead.
-        let mut next = UiState::new(OverlayData::default()).with_default_panels(VP);
+        let mut next = fresh();
         store.load().unwrap().apply(&mut next, VP);
         next.set_active_hotkey(HotkeySpec::shift_f2());
         assert_eq!(next.settings.hotkey, HotkeySpec::shift_f2(), "Settings shows the one that works");
         next.settings.corner = Corner::TopLeft; // any other change triggers a save
         store.save(&Persisted::capture(&next)).unwrap();
-        assert_eq!(store.load().unwrap().hotkey_spec(), Some(chosen.clone()), "the choice survives");
+        assert_eq!(store.load().unwrap().hotkey_spec(), Some(ctrl_alt_k()), "the choice survives");
 
         // Registered fine: nothing to remember on the side.
-        let mut ok = UiState::new(OverlayData::default()).with_default_panels(VP);
+        let mut ok = fresh();
         store.load().unwrap().apply(&mut ok, VP);
-        ok.set_active_hotkey(chosen.clone());
+        ok.set_active_hotkey(ctrl_alt_k());
         assert_eq!(ok.preferred_hotkey, None);
 
         // Picking a new hotkey in Settings replaces the choice.
@@ -338,21 +329,18 @@ mod tests {
     #[test]
     fn corrupt_or_newer_files_mean_defaults() {
         let (_dir, store) = store();
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        for bad in ["", "{", "not json", "[1,2]", r#"{"corner": "Middle"}"#, r#"{"notifications": "yes"}"#] {
-            fs::write(store.path(), bad).unwrap();
+        let newer = format!(r#"{{"version": {}}}"#, VERSION + 1);
+        for bad in ["", "{", "not json", "[1,2]", r#"{"corner": "Middle"}"#, r#"{"notifications": "yes"}"#, &newer] {
+            write(&store, bad);
             assert_eq!(store.load(), None, "{bad:?}");
         }
-        fs::write(store.path(), format!(r#"{{"version": {}}}"#, VERSION + 1)).unwrap();
-        assert_eq!(store.load(), None);
     }
 
     #[test]
     fn missing_fields_take_defaults_and_bad_values_are_skipped() {
         let (_dir, store) = store();
-        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        fs::write(
-            store.path(),
+        write(
+            &store,
             r#"{
                 "corner": "BottomRight",
                 "hotkey": {"key": "K"},
@@ -360,11 +348,9 @@ mod tests {
                 "panel_positions": [{"panel": "chat", "x": 50, "y": 200}, {"panel": "radar", "x": 1, "y": 1}],
                 "hud_position": {"x": 1e30, "y": 4}
             }"#,
-        )
-        .unwrap();
-        let p = store.load().expect("usable");
-        let mut ui = UiState::new(OverlayData::default()).with_default_panels(VP);
-        p.apply(&mut ui, VP);
+        );
+        let mut ui = fresh();
+        store.load().expect("usable").apply(&mut ui, VP);
         assert_eq!(ui.settings.corner, Corner::BottomRight);
         assert!(ui.settings.toasts && ui.settings.hud, "defaults for what is missing");
         assert_eq!(ui.settings.hotkey, HotkeySpec::shift_f2(), "a bare K would hijack typing: refused");
@@ -375,7 +361,7 @@ mod tests {
 
     #[test]
     fn the_picker_is_never_saved_as_open() {
-        let mut ui = UiState::new(OverlayData::default()).with_default_panels(VP);
+        let mut ui = fresh();
         ui.open_picker(VP);
         ui.layout.pos.insert(Panel::Picker, Vec2::new(1.0, 2.0));
         let p = Persisted::capture(&ui);

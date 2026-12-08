@@ -1,6 +1,5 @@
 target/
 captures/
-.superpowers/
 __pycache__/
 # Daisy Millennium plugin: per-machine daemon path and runtime state
 plugins/millennium/backend/daisy.json
@@ -8,3 +7,6 @@ plugins/millennium/backend/data/
 
 # Release zips from plugins/millennium/package.ps1
 plugins/millennium/dist/
+
+# Millennium plugin runtime state
+plugins/millennium/.millennium/

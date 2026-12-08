@@ -16,7 +16,6 @@ use crate::auth::{game_app_id, AccountSession, AuthProvider, SteamTickets};
 use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::friends::FriendsState;
-use crate::overlay::OverlayRegistry;
 use crate::profiles::ProfileLookup;
 use crate::proto::*;
 use crate::social::SocialState;
@@ -50,59 +49,47 @@ impl AvatarProvider for StubAvatarProvider {
 pub struct AppState {
     auth: Arc<dyn AuthProvider>,
     avatars: Arc<dyn AvatarProvider>,
-    /// Fetches the game's own ticket (demux) after sign-in; `None`: the game gets the launcher ticket.
+    /// Demux game tickets after sign-in; `None`: the game gets the launcher ticket.
     game_tickets: Option<Arc<dyn GameTicketProvider>>,
     product_id: u32,
     init_timeout: Duration,
-    /// The launcher's install directory (daisy-daemon's own, since it sits at `upc.exe`'s path): saves go under
-    /// `<dir>/savegames/` (`InitRsp.17`). `None`: no savegame directory is sent.
+    /// Saves go under `<dir>/savegames/` (`InitRsp.17`); `None`: no savegame directory is sent.
     launcher_dir: Option<PathBuf>,
-    /// `None` until a `game_start` login finishes; then the latest session (or `None` again never).
     session: watch::Sender<Option<AccountSession>>,
-    /// Set when a login attempt has finished, successfully or not, so waiters stop waiting early.
+    /// A login attempt has finished (successfully or not), so waiters stop early.
     login_done: watch::Sender<bool>,
-    /// The session came from [`AppState::set_session`] (a direct launch), not from a `game_start` Steam login.
+    /// The session came from [`AppState::set_session`] (a direct launch), not a `game_start` Steam login.
     preauthenticated: AtomicBool,
-    /// A `game_start` request has arrived: the Ubisoft launcher chain is starting the game.
     game_start_seen: AtomicBool,
-    /// The `game_start` grant (`StartGrantedRsp`) has been written: `UbisoftGameLauncher.exe` may now start the game.
-    /// `run` signals the launcher's `-gamelauncher_wait_handle` on this (it blocks on it before `CreateProcess`).
+    /// The `game_start` grant has been written; `run` then releases `-gamelauncher_wait_handle`.
     start_granted: watch::Sender<bool>,
     ipc_active: AtomicUsize,
     ipc_served: AtomicBool,
-    /// Open game connections on `uplay_api_process` or `uplay_ipc` (Siege's middle start-up stage
-    /// only ever opens `uplay_api_process`).
+    /// Open `uplay_api_process` or `uplay_ipc` connections (Siege's middle stage only opens the former).
     game_active: AtomicUsize,
     game_served: AtomicBool,
     game_last_close: Mutex<Option<Instant>>,
-    /// Open `uplay_ipc` connections by id, for server-initiated pushes (overlay state).
+    /// Open `uplay_ipc` connections by id, for server-initiated pushes.
     ipc_conns: Mutex<HashMap<u64, IpcConn>>,
     next_conn_id: AtomicU64,
-    /// Whether the UI says the overlay is showing. Held while pushing, so pushes go out in the order they were set.
+    /// Held while pushing, so overlay state pushes go out in the order they were set.
     overlay_open: Mutex<bool>,
-    /// Live events for control-pipe (UI) clients.
     events: broadcast::Sender<DaemonEvent>,
-    /// Connected control-pipe clients (for the overlay fail-safe).
     control_clients: Mutex<usize>,
-    /// Open `uplay_overlay_ipc_pipe_` connections (`overlay64.dll` in the game).
-    overlays: OverlayRegistry,
-    /// Denuvo activation for `uplay_aux_ipc_pipe_` (`uplay_aux_r1(64).dll` in the game).
     aux: AuxState,
-    /// Friends, requests and our presence (`crate::friends`).
     friends: FriendsState,
-    /// Friend pickers, game invites and the game's published session (`crate::social`).
     social: SocialState,
-    /// Finds players by name for "Add friend"; `None`: adding friends by name is unavailable.
+    /// Finds players by name for "Add friend".
     profiles: Option<Arc<dyn ProfileLookup>>,
 }
 
-/// One open `uplay_ipc` connection, as the rest of the daemon sees it.
+/// One open `uplay_ipc` connection.
 struct IpcConn {
-    /// Frames to push to the game unprompted; the connection's writer task drains it.
+    /// Unprompted frames; the connection's writer task drains it.
     push: mpsc::UnboundedSender<IpcRsp>,
-    /// The game process's pid, once its `InitReq` has arrived.
+    /// From its `InitReq`.
     pid: Option<u32>,
-    /// `InitRsp` has gone out: only then does the connection get unprompted pushes.
+    /// `InitRsp` has gone out: only then does it get pushes.
     ready: bool,
     /// Its `InitReq` set `subSystemMultiplayer`: invites go to it as `MultiplayerRsp` pushes.
     multiplayer: bool,
@@ -147,7 +134,6 @@ impl AppState {
             overlay_open: Mutex::new(false),
             events: broadcast::channel(EVENT_BUFFER).0,
             control_clients: Mutex::new(0),
-            overlays: OverlayRegistry::default(),
             aux: AuxState::default(),
             friends: FriendsState::default(),
             social: SocialState::default(),
@@ -193,7 +179,7 @@ impl AppState {
 
     /// The game pid of `uplay_ipc` connection `conn`, once it has sent `InitReq`.
     pub(crate) fn ipc_conn_pid(&self, conn: u64) -> Option<u32> {
-        self.ipc_pid(conn)
+        lock(&self.ipc_conns).get(&conn).and_then(|c| c.pid)
     }
 
     /// Denuvo activation state (`uplay_aux_ipc_pipe_`).
@@ -210,11 +196,6 @@ impl AppState {
     /// Counts as an open game connection until dropped (for the idle-exit timer).
     pub(crate) fn game_connection(self: &Arc<Self>) -> impl Drop {
         GameConnGuard::new(self.clone(), false)
-    }
-
-    /// The in-game overlay connections (`uplay_overlay_ipc_pipe_`).
-    pub fn overlays(&self) -> &OverlayRegistry {
-        &self.overlays
     }
 
     /// Live [`DaemonEvent`]s from now on (what each control-pipe client forwards).
@@ -264,10 +245,8 @@ impl AppState {
         *lock(&self.overlay_open)
     }
 
-    /// Record that the overlay is now open or closed. If that changes the state, tell UI clients
-    /// ([`DaemonEvent::OverlayStateChanged`]) and push `OverlayStateChangedPush` (`6 {7 {1: 2|3}}`) to every ready
-    /// `uplay_ipc` connection (one that has had its `InitRsp`). Returns how many connections it was queued for: `0`
-    /// when nothing changed.
+    /// Record the overlay as open or closed. On a change, tell UI clients and push `OverlayStateChangedPush` to
+    /// every ready `uplay_ipc` connection; returns how many it was queued for (`0` when nothing changed).
     pub fn set_overlay_open(&self, open: bool) -> usize {
         let mut current = lock(&self.overlay_open);
         if *current == open {
@@ -277,15 +256,13 @@ impl AppState {
         *current = open;
         // Under the lock, so UI clients see state changes in the order they happened.
         self.emit(DaemonEvent::OverlayStateChanged { open });
-        let push = IpcRsp::overlay_state(open);
-        let conns = lock(&self.ipc_conns);
-        let sent = conns.values().filter(|c| c.ready && c.push.send(push.clone()).is_ok()).count();
+        let sent = self.push_ready(|_| IpcRsp::overlay_state(open));
         tracing::info!(open, connections = sent, "OverlayStateChangedPush");
         sent
     }
 
-    /// The connection's `InitRsp` has gone out: from now on it gets pushes. If the overlay is open already (or opened
-    /// while the `InitRsp` was being written), it is told so at once, since a fresh connection assumes it's hidden.
+    /// The connection's `InitRsp` has gone out: from now on it gets pushes, starting with "open" if the overlay is
+    /// (a fresh connection assumes it's hidden).
     fn mark_ipc_ready(&self, id: u64) {
         // Same lock order as `set_overlay_open`, so a change can't slip between the two and be missed.
         let open = lock(&self.overlay_open);
@@ -325,35 +302,24 @@ impl AppState {
         (id, rx)
     }
 
-    fn set_ipc_pid(&self, id: u64, pid: u32, multiplayer: bool) {
+    /// Change the registry with `f`; UI clients hear of any change to the pid list (under the lock, so in order).
+    fn update_conns(&self, f: impl FnOnce(&mut HashMap<u64, IpcConn>)) {
         let mut conns = lock(&self.ipc_conns);
         let before = Self::pids(&conns);
-        match conns.get_mut(&id) {
-            Some(c) => {
+        f(&mut conns);
+        let after = Self::pids(&conns);
+        if after != before {
+            self.emit(DaemonEvent::GamePidsUpdated { active_game_pids: after });
+        }
+    }
+
+    fn set_ipc_pid(&self, id: u64, pid: u32, multiplayer: bool) {
+        self.update_conns(|conns| {
+            if let Some(c) = conns.get_mut(&id) {
                 c.pid = Some(pid);
                 c.multiplayer = multiplayer;
             }
-            None => return,
-        }
-        let after = Self::pids(&conns);
-        if after != before {
-            // Emitted under the lock so UI clients see pid updates in order.
-            self.emit(DaemonEvent::GamePidsUpdated { active_game_pids: after });
-        }
-    }
-
-    fn ipc_pid(&self, id: u64) -> Option<u32> {
-        lock(&self.ipc_conns).get(&id).and_then(|c| c.pid)
-    }
-
-    fn unregister_ipc(&self, id: u64) {
-        let mut conns = lock(&self.ipc_conns);
-        let before = Self::pids(&conns);
-        conns.remove(&id);
-        let after = Self::pids(&conns);
-        if after != before {
-            self.emit(DaemonEvent::GamePidsUpdated { active_game_pids: after });
-        }
+        });
     }
 
     pub fn with_game_tickets(mut self, p: Arc<dyn GameTicketProvider>) -> Self {
@@ -372,8 +338,7 @@ impl AppState {
         self
     }
 
-    /// `InitRsp.17` for `account_id`, after making sure the directory exists (best effort: the game may still
-    /// manage, and a failure is logged).
+    /// `InitRsp.17` for `account_id`, after making sure the directory exists (best effort).
     async fn prepare_savegames(&self, account_id: &str) -> Option<String> {
         let dir = self.launcher_dir.as_deref()?;
         let Some(path) = savegame_dir(dir, account_id, self.product_id) else {
@@ -398,8 +363,8 @@ impl AppState {
         self
     }
 
-    /// Install a session signed in elsewhere (direct account refresh) and mark login as done, so `InitReq` answers
-    /// at once. UI clients get [`DaemonEvent::SessionUpdated`] and a fresh [`DaemonEvent::Snapshot`].
+    /// Install a session signed in elsewhere and mark login as done, so `InitReq` answers at once. UI clients get
+    /// [`DaemonEvent::SessionUpdated`] and a fresh [`DaemonEvent::Snapshot`].
     pub fn set_session(&self, session: AccountSession) {
         tracing::info!(profile_id = %session.profile_id, name = %session.display_name, product_id = self.product_id, "using a pre-authenticated session");
         let summary = summary(&session);
@@ -425,8 +390,7 @@ impl AppState {
         *self.start_granted.borrow()
     }
 
-    /// Resolves once a `game_start` request has been answered with the grant. `UbisoftGameLauncher.exe` blocks on
-    /// its `-gamelauncher_wait_handle` before it creates the game process, so `run` signals that handle here.
+    /// Resolves once a `game_start` request has been answered with the grant.
     pub async fn wait_start_granted(&self) {
         let mut rx = self.start_granted.subscribe();
         // The sender lives in `self`, so the channel can't close while we wait.
@@ -448,8 +412,7 @@ impl AppState {
         self.game_served.load(Ordering::SeqCst)
     }
 
-    /// When the game was last seen leaving: `Some` only if it has connected before and no
-    /// `uplay_api_process` or `uplay_ipc` connection is open now.
+    /// When the game was last seen leaving: `Some` only if it has connected and no game connection is open now.
     pub fn game_idle_since(&self) -> Option<Instant> {
         if !self.game_served() || self.game_active.load(Ordering::SeqCst) > 0 {
             return None;
@@ -463,14 +426,7 @@ impl AppState {
                 tracing::info!(profile_id = %s.profile_id, name = %s.display_name, "signed in to UbiServices");
                 // Published only after the game ticket attempt, so InitReq waits for the ticket the game needs.
                 if let Some(p) = &self.game_tickets {
-                    match p.game_ticket(&s, &tickets, self.product_id).await {
-                        Ok(t) => {
-                            tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
-                            s.game_app_id = t.app_id().map(String::from);
-                            s.game_ticket = Some(t.into_string());
-                        }
-                        Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
-                    }
+                    add_game_ticket(p.as_ref(), &mut s, &tickets, self.product_id).await;
                 }
                 let session = summary(&s);
                 self.session.send_replace(Some(s));
@@ -502,6 +458,18 @@ impl AppState {
     }
 }
 
+/// Fetch the game's own ticket from demux into `s`; on failure the game gets the launcher ticket.
+pub(crate) async fn add_game_ticket(p: &dyn GameTicketProvider, s: &mut AccountSession, steam: &SteamTickets, product_id: u32) {
+    match p.game_ticket(s, steam, product_id).await {
+        Ok(t) => {
+            tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
+            s.game_app_id = t.app_id().map(String::from);
+            s.game_ticket = Some(t.into_string());
+        }
+        Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
+    }
+}
+
 fn hex_preview(raw: &[u8]) -> String {
     let mut s: String = raw.iter().take(64).map(|b| format!("{b:02x}")).collect();
     if raw.len() > 64 {
@@ -519,8 +487,7 @@ struct UnknownInfo {
     hex: Option<String>,
 }
 
-/// Raw bytes are only dumped for the game API pipes; `game_start` carries Steam tickets and the stub
-/// pipes carry content we know nothing about, so those log field numbers and lengths only.
+/// Raw bytes are only dumped for the game API pipes: `game_start` carries Steam tickets and stub pipes are unknown.
 fn describe_unknown(pipe: &str, raw: &[u8]) -> UnknownInfo {
     let (field, req_id) = inspect_unknown_req(raw).map_or((None, None), |(f, r)| (Some(f), r));
     let hex = matches!(pipe, "uplay_ipc" | "uplay_api_process").then(|| hex_preview(raw));
@@ -538,16 +505,14 @@ async fn reply<S: AsyncWrite, M: Message>(w: &SharedWriter<S>, m: &M) -> std::io
     write_frame(&mut *w.lock().await, &m.encode_to_vec()).await
 }
 
-/// `game_start_ipc_pipe_`: answer the launcher's start request at once and sign in in the background,
-/// like the real launcher (its first reply goes out ~50 ms after the request, before login finishes).
+/// `game_start_ipc_pipe_`: answer the start request at once and sign in in the background, like the real launcher.
 pub async fn handle_game_start<S>(stream: S, state: Arc<AppState>) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (mut r, mut w) = tokio::io::split(stream);
     while let Some(frame) = read_frame(&mut r).await? {
-        // The handshake reply is constant, so it goes out whatever the request held: a field we
-        // can't parse must never block the launch.
+        // The handshake reply is constant: a field we can't parse must never block the launch.
         state.game_start_seen.store(true, Ordering::SeqCst);
         match GameStartIn::decode(frame.as_slice()).ok().and_then(|m| m.info().cloned()) {
             Some(info) => {
@@ -593,22 +558,22 @@ pub async fn handle_api_process<S>(stream: S, state: Arc<AppState>) -> std::io::
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let _open = GameConnGuard::new(state, false);
+    let _open = state.game_connection();
     let (mut r, mut w) = tokio::io::split(stream);
     while let Some(frame) = read_frame(&mut r).await? {
         match ApiProcessIn::decode(frame.as_slice()) {
             Ok(ApiProcessIn { register: Some(reg) }) => {
                 tracing::info!(product = reg.product_id, pid = reg.pid, api_version = reg.api_version, "game process registered");
-                write_frame(&mut w, &ApiProcessOut::registered().encode_to_vec()).await?;
             }
-            Ok(_) => log_unknown("uplay_api_process", &frame),
-            // Registration is the only request seen on this pipe and its reply is constant: answer it
-            // even if a field changed shape, rather than leave the game waiting.
-            Err(_) => {
+            Ok(_) => {
                 log_unknown("uplay_api_process", &frame);
-                write_frame(&mut w, &ApiProcessOut::registered().encode_to_vec()).await?;
+                continue;
             }
+            // Registration is the only request seen here and its reply is constant: answer it even if a field
+            // changed shape, rather than leave the game waiting.
+            Err(_) => log_unknown("uplay_api_process", &frame),
         }
+        write_frame(&mut w, &ApiProcessOut::registered().encode_to_vec()).await?;
     }
     Ok(())
 }
@@ -650,14 +615,15 @@ struct IpcConnGuard {
 impl Drop for IpcConnGuard {
     fn drop(&mut self) {
         // Dropping the push sender also ends the connection's push task.
-        self.state.unregister_ipc(self.id);
+        self.state.update_conns(|conns| {
+            conns.remove(&self.id);
+        });
         self.state.drop_social_of(self.id);
     }
 }
 
-/// `uplay_ipc_pipe_`: the game API. Requests are answered in order, except avatars, which are fetched
-/// concurrently so a slow download never holds up other replies. Server-initiated pushes (overlay state)
-/// go out through the connection's registry entry.
+/// `uplay_ipc_pipe_`: the game API. Requests are answered in order, except avatars (fetched concurrently so a slow
+/// download never holds up other replies); pushes go out through the connection's registry entry.
 pub async fn handle_ipc<S>(stream: S, state: Arc<AppState>) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -739,16 +705,12 @@ where
             state.social().set_game_session(conn.id, None);
         } else if let Some(o) = req.overlay_show {
             let body = o.req.unwrap_or_default();
-            let game_pid = state.ipc_pid(conn.id);
+            let game_pid = state.ipc_conn_pid(conn.id);
             let ui_clients = state.control_clients();
             tracing::info!(req_id = body.req_id, section = body.section, ?game_pid, ui_clients, "OverlayShowReq");
             reply(&w, &IpcRsp::overlay_show(body.req_id)).await?;
-            // The in-game overlay (overlay64.dll's surface) opens itself, after the reply, like the real launcher's.
-            let in_game = state.overlays.request_open(game_pid);
-            if in_game > 0 {
-                tracing::info!(connections = in_game, "opening the in-game overlay");
-            } else if ui_clients == 0 {
-                tracing::warn!("OverlayShowReq with no overlay64.dll connection and no daisy-app; nothing will be shown");
+            if ui_clients == 0 {
+                tracing::warn!("OverlayShowReq with no daisy-app connected; nothing will be shown");
             }
             state.emit(DaemonEvent::OverlayShowRequested { section: body.section, game_pid });
         } else if let Some(s) = req.store {
@@ -772,8 +734,8 @@ where
     Ok(())
 }
 
-/// Counts a control-pipe client for its lifetime. When the last one goes (the UI crashed, hung up or was
-/// restarted) while the overlay is open, the overlay is closed for it, so the game takes the cursor back.
+/// Counts a control-pipe client for its lifetime. When the last one goes, an open overlay is closed (so the game
+/// takes the cursor back) and pending pickers are cancelled.
 struct ControlClientGuard {
     state: Arc<AppState>,
 }
@@ -790,12 +752,11 @@ impl Drop for ControlClientGuard {
         // Held across the fail-safe, so a client connecting meanwhile can't have its overlay closed under it.
         let mut n = lock(&self.state.control_clients);
         *n = n.saturating_sub(1);
-        if *n == 0 && self.state.overlay_open() {
-            tracing::warn!("last daisy-app client left with the overlay open; hiding it so the game gets the cursor back");
-            self.state.set_overlay_open(false);
-        }
         if *n == 0 {
-            // Nobody is left to answer them: the games waiting on a picker hear "cancelled" now.
+            if self.state.overlay_open() {
+                tracing::warn!("last daisy-app client left with the overlay open; hiding it so the game gets the cursor back");
+                self.state.set_overlay_open(false);
+            }
             self.state.cancel_all_pickers();
         }
     }
@@ -810,10 +771,8 @@ async fn send_event<W: AsyncWrite + Unpin>(w: &mut W, e: &DaemonEvent) -> std::i
 /// Longest control-pipe line accepted (commands are tens of bytes). Longer lines are dropped, not buffered.
 pub const MAX_CONTROL_LINE: usize = 64 * 1024;
 
-/// Reads newline-terminated lines of at most [`MAX_CONTROL_LINE`] bytes. A longer line is skipped (its bytes are
-/// discarded as they arrive, so memory stays bounded) and invalid UTF-8 is replaced, never an error.
-///
-/// Cancel safe: everything consumed from the reader is recorded in `self` before the next `.await`.
+/// Newline-terminated lines of at most [`MAX_CONTROL_LINE`] bytes; longer ones are skipped as they arrive (memory stays
+/// bounded) and invalid UTF-8 is replaced. Cancel safe: all consumed input is recorded in `self` before an `.await`.
 struct ControlLines<R> {
     r: R,
     buf: Vec<u8>,

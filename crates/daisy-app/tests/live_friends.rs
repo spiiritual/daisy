@@ -17,11 +17,12 @@ use daisy_daemon::friends::{
     self, ActivityStatus, Friend, FriendAction, FriendsCommand, FriendsEvent, FriendsProvider, Game, GameSession,
     JoinGameInvite, OnlineStatus, Relation, Relationship, Status,
 };
-use prost::Message;
 use daisy_daemon::handler::{handle_control, AppState, StubAvatarProvider};
 use daisy_ipc::{PresenceStatus, UiCommand};
+use prost::Message;
 use tokio::net::windows::named_pipe::ServerOptions;
-use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{self, unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const T: Duration = Duration::from_secs(5);
@@ -98,9 +99,42 @@ impl FriendsProvider for FakeFriends {
     }
 }
 
+/// A counter as well as the time: tests run in parallel and `SystemTime` is coarse (see `control_client.rs`).
 fn unique_pipe() -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    format!(r"\\.\pipe\daisy_app_live_friends_{}_{nanos}", std::process::id())
+    format!(r"\\.\pipe\daisy_app_live_friends_{}_{n}_{nanos}", std::process::id())
+}
+
+/// The daemon side, `daisy-daemon`'s real state with the fake friends connection.
+fn daemon(product_id: u32) -> (Arc<AppState>, Arc<FakeFriends>) {
+    let state = Arc::new(AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), product_id));
+    let fake = Arc::new(FakeFriends::default());
+    friends::spawn(state.clone(), fake.clone());
+    (state, fake)
+}
+
+fn sign_in(state: &AppState) {
+    state.set_session(AccountSession { profile_id: "me".into(), display_name: "spiiritual".into(), ..Default::default() });
+}
+
+/// Serve the control pipe for one client with `state`, and start `daisy-app`'s control client against it.
+fn connect(state: &Arc<AppState>) -> (UnboundedReceiver<ControlMsg>, UnboundedSender<UiCommand>, JoinHandle<()>) {
+    let name = unique_pipe();
+    let server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+    let daemon_state = state.clone();
+    tokio::spawn(async move {
+        server.connect().await.unwrap();
+        handle_control(server, daemon_state).await
+    });
+    start_client(name)
+}
+
+fn start_client(name: String) -> (UnboundedReceiver<ControlMsg>, UnboundedSender<UiCommand>, JoinHandle<()>) {
+    let (ev_tx, ev_rx) = unbounded_channel();
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    (ev_rx, cmd_tx, tokio::spawn(control::run(name, ev_tx, cmd_rx)))
 }
 
 /// Fold control messages into the model (as the GPUI view does) until `done` holds.
@@ -123,28 +157,15 @@ async fn wait_until(what: &str, f: impl Fn() -> bool) {
 
 #[tokio::test]
 async fn daemon_friends_reach_the_overlay_and_presence_reaches_ubisoft() {
-    // --- daisy-daemon: state, friends driver with the fake connection, control pipe server ---
-    let state = Arc::new(AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), 635));
-    let fake = Arc::new(FakeFriends::default());
-    friends::spawn(state.clone(), fake.clone());
-    let name = unique_pipe();
-    let server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
-    let daemon_state = state.clone();
-    tokio::spawn(async move {
-        server.connect().await.unwrap();
-        handle_control(server, daemon_state).await
-    });
-
-    // --- daisy-app: control client → model ---
-    let (ev_tx, mut ev_rx) = unbounded_channel();
-    let (cmd_tx, cmd_rx) = unbounded_channel();
-    let client = tokio::spawn(control::run(name, ev_tx, cmd_rx));
+    // daisy-daemon (state, friends driver with the fake connection, control pipe) → daisy-app's client → model.
+    let (state, fake) = daemon(635);
+    let (mut ev_rx, cmd_tx, client) = connect(&state);
     let mut model = OverlayModel::default();
     pump(&mut ev_rx, &mut model, |m| m.presence.is_some()).await;
     assert!(model.connected && model.friends.is_empty(), "nothing before sign-in");
 
     // Sign-in: the driver connects, the list reaches the app.
-    state.set_session(AccountSession { profile_id: "me".into(), display_name: "spiiritual".into(), ..Default::default() });
+    sign_in(&state);
     pump(&mut ev_rx, &mut model, |m| m.friends.len() == 4).await;
 
     // --- the view's side: live mode starts empty (no fake HUD / pins), then shows the daemon's friends ---
@@ -199,49 +220,37 @@ async fn next_intent<T>(rx: &mut UnboundedReceiver<ControlMsg>, model: &mut Over
     }
 }
 
+/// The next `ActionResult`'s `(action_id, ok, message)`.
+async fn next_result(rx: &mut UnboundedReceiver<ControlMsg>, model: &mut OverlayModel) -> (u64, bool, String) {
+    next_intent(rx, model, |i| match i {
+        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
+        _ => None,
+    })
+    .await
+}
+
 #[tokio::test]
 async fn overlay_actions_reach_ubisoft_and_results_come_back_as_toasts() {
-    let state = Arc::new(AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), 3352));
-    let fake = Arc::new(FakeFriends::default());
-    friends::spawn(state.clone(), fake.clone());
-    state.set_session(AccountSession { profile_id: "me".into(), display_name: "spiiritual".into(), ..Default::default() });
+    let (state, fake) = daemon(3352);
+    sign_in(&state);
     wait_until("friends connected", || state.friends().connected()).await;
-    let name = unique_pipe();
-    let server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
-    let daemon_state = state.clone();
-    tokio::spawn(async move {
-        server.connect().await.unwrap();
-        handle_control(server, daemon_state).await
-    });
-    let (ev_tx, mut ev_rx) = unbounded_channel();
-    let (cmd_tx, cmd_rx) = unbounded_channel();
-    let client = tokio::spawn(control::run(name, ev_tx, cmd_rx));
+    let (mut ev_rx, cmd_tx, client) = connect(&state);
     let mut model = OverlayModel::default();
     pump(&mut ev_rx, &mut model, |m| m.friends.len() == 4).await;
     let mut ui = UiState::new(OverlayData::default());
     live::apply_friends(&mut ui, &model.friends, &model.requests);
 
     // Accept Corvid's request: the panel's click → UiCommand → daemon → friends_service → ActionResult → toast.
-    let cmd = ui.accept_request("p-cor").expect("live: a command");
-    cmd_tx.send(cmd).unwrap();
-    let (id, ok, message) = next_intent(&mut ev_rx, &mut model, |i| match i {
-        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
-        _ => None,
-    })
-    .await;
+    cmd_tx.send(ui.accept_request("p-cor").expect("live: a command")).unwrap();
+    let (id, ok, message) = next_result(&mut ev_rx, &mut model).await;
     let outcome = ui.action_result(id, ok, &message);
     assert!(outcome.ok);
     assert_eq!(outcome.toast.title, "You and Corvid are now friends");
     assert!(fake.commands.lock().unwrap().iter().any(|c| matches!(c, FriendsCommand::Action { action: FriendAction::Accept { profile_id }, .. } if profile_id == "p-cor")));
 
     // Invite Vireo from the friends list.
-    let cmd = ui.invite_friend("p-vir").expect("live: a command");
-    cmd_tx.send(cmd).unwrap();
-    let (id, ok, message) = next_intent(&mut ev_rx, &mut model, |i| match i {
-        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
-        _ => None,
-    })
-    .await;
+    cmd_tx.send(ui.invite_friend("p-vir").expect("live: a command")).unwrap();
+    let (id, ok, message) = next_result(&mut ev_rx, &mut model).await;
     assert_eq!(ui.action_result(id, ok, &message).toast.title, "Invited Vireo");
     assert!(ui.invited.contains("p-vir"));
 
@@ -262,11 +271,7 @@ async fn overlay_actions_reach_ubisoft_and_results_come_back_as_toasts() {
     live::apply_invites(&mut ui, &model.invites);
     assert_eq!(ui.data.invite.as_ref().unwrap().invite_id, Some(received.invite_id));
     cmd_tx.send(ui.respond_invite(true).unwrap()).unwrap();
-    let (id, ok, message) = next_intent(&mut ev_rx, &mut model, |i| match i {
-        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
-        _ => None,
-    })
-    .await;
+    let (id, ok, message) = next_result(&mut ev_rx, &mut model).await;
     let outcome = ui.action_result(id, ok, &message);
     assert!(!outcome.ok);
     assert_eq!(outcome.toast.title, "No game is connected to join Kestrel_9");
@@ -277,11 +282,7 @@ async fn overlay_actions_reach_ubisoft_and_results_come_back_as_toasts() {
 
     // Declined instead: now it closes.
     cmd_tx.send(ui.respond_invite(false).unwrap()).unwrap();
-    let (id, ok, message) = next_intent(&mut ev_rx, &mut model, |i| match i {
-        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
-        _ => None,
-    })
-    .await;
+    let (id, ok, message) = next_result(&mut ev_rx, &mut model).await;
     assert!(ui.action_result(id, ok, &message).ok, "{message}");
     assert_eq!(ui.data.invite, None);
     // Its `GameInviteClosed` (broadcast) may come before or after the result (to us only).
@@ -294,23 +295,13 @@ async fn overlay_actions_reach_ubisoft_and_results_come_back_as_toasts() {
 #[tokio::test]
 async fn actions_without_a_daemon_fail_at_once() {
     // Nobody serves this pipe: the client keeps retrying, and answers actions itself.
-    let (ev_tx, mut ev_rx) = unbounded_channel();
-    let (cmd_tx, cmd_rx) = unbounded_channel();
-    let client = tokio::spawn(control::run(unique_pipe(), ev_tx, cmd_rx));
+    let (mut ev_rx, cmd_tx, client) = start_client(unique_pipe());
     let mut ui = UiState::new(OverlayData::default());
-    ui.data.requests.push(daisy_app::data::FriendRequest {
-        id: "p-cor".into(),
-        name: "Corvid".into(),
-        tint: daisy_app::data::AvatarTint::Steel,
-        sub: String::new(),
-    });
+    let (id, name, tint) = ("p-cor".into(), "Corvid".into(), daisy_app::data::AvatarTint::Steel);
+    ui.data.requests.push(daisy_app::data::FriendRequest { id, name, tint, sub: String::new() });
     cmd_tx.send(ui.accept_request("p-cor").unwrap()).unwrap();
     let mut model = OverlayModel::default();
-    let (id, ok, message) = next_intent(&mut ev_rx, &mut model, |i| match i {
-        Intent::ActionResult { action_id, ok, message, .. } => Some((action_id, ok, message)),
-        _ => None,
-    })
-    .await;
+    let (id, ok, message) = next_result(&mut ev_rx, &mut model).await;
     assert!(!ok);
     assert_eq!(message, "Not connected to daisy-daemon");
     assert!(!ui.action_result(id, ok, &message).ok);

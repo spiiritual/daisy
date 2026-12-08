@@ -1,6 +1,4 @@
-//! The direct-use subcommands (`login`, `accounts`, `games`, `library`, `run`), minus the terminal and process
-//! plumbing that `main.rs` does, so each is tested against fakes: a mocked [`DirectAuth`], an in-memory secret store,
-//! a fixed install list, a fake owned-games provider.
+//! The direct-use subcommands minus the terminal and process plumbing in `main.rs`, so each is tested against fakes.
 
 use std::fmt;
 use std::io;
@@ -54,7 +52,10 @@ impl fmt::Display for CommandError {
             CommandError::Auth(e) => write!(f, "{e}"),
             CommandError::Account(e) => write!(f, "{e}"),
             CommandError::Io(e) => write!(f, "{e}"),
-            CommandError::Input(e) => write!(f, "{e}"),
+            CommandError::Input(e) => f.write_str(e),
+            CommandError::Verify(e) => write!(f, "{e}"),
+            CommandError::Dmx(e) => write!(f, "{e}"),
+            CommandError::Install(e) => write!(f, "{e}"),
             CommandError::SignInExpired { account, cause } => {
                 write!(f, "the saved sign-in for {account} was refused ({cause}); run `daisy-daemon login` again")
             }
@@ -72,14 +73,25 @@ impl fmt::Display for CommandError {
                 "signed in as {account}, but Ubisoft returned no remember-me ticket, so the account was not saved; \
                  tick \"Keep me signed in\" on the login page and try again, or use `daisy-daemon login --cli`"
             ),
-            CommandError::Verify(e) => write!(f, "{e}"),
-            CommandError::Dmx(e) => write!(f, "{e}"),
             CommandError::NotOwned { product_id, account } => write!(f, "{account} does not own product {product_id}"),
             CommandError::NotDownloadable { product_id, reason } => write!(f, "product {product_id} cannot be downloaded: {reason}"),
-            CommandError::Install(e) => write!(f, "{e}"),
         }
     }
 }
+
+impl std::error::Error for CommandError {}
+
+macro_rules! from_errors {
+    ($($t:ty => $v:ident),*) => {$(
+        impl From<$t> for CommandError {
+            fn from(e: $t) -> Self {
+                CommandError::$v(e)
+            }
+        }
+    )*};
+}
+from_errors!(AuthError => Auth, AccountError => Account, io::Error => Io, crate::install::InstallError => Install,
+    crate::dmx::DmxError => Dmx);
 
 impl CommandError {
     /// The `error.kind` of an `InstallFinished` / `UninstallFinished` event.
@@ -91,44 +103,14 @@ impl CommandError {
             CommandError::NotOwned { .. } => K::NotOwned,
             CommandError::NotDownloadable { .. } => K::Unsupported,
             CommandError::Install(e) => e.kind(),
-            CommandError::GameNotInstalled(_) => K::NotInstalled,
+            CommandError::GameNotInstalled(_) | CommandError::Input(_) => K::NotInstalled,
             CommandError::Io(_) | CommandError::NoExecutable { .. } | CommandError::ExecutableMissing(_) => K::Disk,
-            CommandError::Input(_) => K::NotInstalled,
             CommandError::Verify(_) => K::Manifest,
         }
     }
 
     pub fn event_error(&self) -> crate::events::ErrorInfo {
         crate::events::ErrorInfo { kind: self.event_kind(), message: self.to_string() }
-    }
-}
-
-impl From<crate::install::InstallError> for CommandError {
-    fn from(e: crate::install::InstallError) -> Self {
-        CommandError::Install(e)
-    }
-}
-impl From<crate::dmx::DmxError> for CommandError {
-    fn from(e: crate::dmx::DmxError) -> Self {
-        CommandError::Dmx(e)
-    }
-}
-
-impl std::error::Error for CommandError {}
-
-impl From<AuthError> for CommandError {
-    fn from(e: AuthError) -> Self {
-        CommandError::Auth(e)
-    }
-}
-impl From<AccountError> for CommandError {
-    fn from(e: AccountError) -> Self {
-        CommandError::Account(e)
-    }
-}
-impl From<io::Error> for CommandError {
-    fn from(e: io::Error) -> Self {
-        CommandError::Io(e)
     }
 }
 
@@ -179,14 +161,9 @@ pub async fn login<S: SecretStore>(
     Ok(store.save_login(&login)?)
 }
 
-/// Finish a web login (`login` without `--cli`): turn what the login page handed over into a stored account.
-///
-/// - A captured `rememberMeTicket` is tried first: refreshing with it under our application id both proves it works
-///   for later launches and gives the account details; it is then saved (or the rotated one the refresh returns).
-/// - Otherwise (or if that refresh is refused) the session `ticket` is exchanged with `ubi_v1`, asking for a
-///   remember-me ticket, exactly like `upc.exe` after `UplayWebCore`'s form.
-/// - If neither yields a remember-me ticket the account isn't saved ([`CommandError::NoRememberMe`]): it couldn't be
-///   signed in again later without the password.
+/// Finish a web login: a captured `rememberMeTicket` is refreshed (proving it works under our app id) and saved;
+/// otherwise, or if that is refused, the session `ticket` is exchanged with `ubi_v1` for one, like `upc.exe` does.
+/// Without a remember-me ticket nothing is saved ([`CommandError::NoRememberMe`]).
 pub async fn complete_web_login<S: SecretStore>(
     auth: &dyn DirectAuth,
     store: &AccountStore<S>,
@@ -217,13 +194,8 @@ pub async fn complete_web_login<S: SecretStore>(
     Ok(store.save_login(&login)?)
 }
 
-/// Where `run` puts `savegames/` (`InitRsp.17` is `<dir>/savegames/<profile>/<product>/`):
-///
-/// 1. `DAISY_LAUNCHER_DIR`, if set;
-/// 2. else the Ubisoft launcher's install directory, if it already holds this profile's saves for this product (someone
-///    switching from Ubisoft Connect keeps their progress);
-/// 3. else Daisy's data directory (`%LOCALAPPDATA%\daisy`) — never next to the daisy-daemon binary, which for a dev
-///    build is `target\`.
+/// Where `run` puts `savegames/` (`InitRsp.17`): `DAISY_LAUNCHER_DIR`; else the Ubisoft launcher's directory if it
+/// already holds this profile's saves for this product; else Daisy's data directory (never next to a dev build).
 pub fn run_launcher_dir(
     launcher_dir_env: Option<PathBuf>,
     ubisoft_launcher_dir: Option<PathBuf>,
@@ -328,10 +300,8 @@ pub struct LibraryReport {
     pub errors: Vec<LibraryFailure>,
 }
 
-/// `library`: sign in each stored account (or just `--account`), read what it owns from demux, keep the playable
-/// games ([`crate::library`]) and merge them with the installed ones. An account that fails is reported in `errors`
-/// and the others still count; installed games are always listed. Accounts are read one after another, so a rotated
-/// remember-me ticket is saved before the next sign-in.
+/// `library`: each stored account's (or just `--account`'s) playable owned games merged with the installed ones. A
+/// failing account goes to `errors`; accounts are signed in one after another so rotated tickets are saved in turn.
 pub async fn library<S: SecretStore>(
     store: &AccountStore<S>,
     auth: &dyn DirectAuth,
@@ -341,8 +311,7 @@ pub async fn library<S: SecretStore>(
     extra_installs: &[(u32, std::path::PathBuf)],
 ) -> Result<LibraryReport, CommandError> {
     let mut installed = games::discover(registry)?;
-    // Installs the registry doesn't know (`install --dir` without admin rights), named by the caller
-    // (`library --install <id>=<dir>`). Taken only if the folder holds that product's `uplay_install.state`.
+    // `--install <id>=<dir>`: taken only if the folder holds that product's `uplay_install.state`.
     for (id, dir) in extra_installs {
         if installed.iter().any(|g| g.product_id == *id) {
             continue;
@@ -462,16 +431,8 @@ pub async fn prepare_run<S: SecretStore>(
 
     if let Some(p) = game_tickets {
         // No Steam proof on a direct launch: demux skips that step.
-        match p.game_ticket(&session, &SteamTickets::default(), args.product_id).await {
-            Ok(t) => {
-                tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
-                session.game_app_id = t.app_id().map(String::from);
-                session.game_ticket = Some(t.into_string());
-            }
-            Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
-        }
+        crate::handler::add_game_ticket(p, &mut session, &SteamTickets::default(), args.product_id).await;
     }
-
     let working_dir = executable.parent().map(PathBuf::from).unwrap_or_default();
     let install_dir = game.map(|g| g.install_dir).unwrap_or_else(|| working_dir.clone());
     Ok(PreparedRun {
@@ -553,9 +514,8 @@ pub fn installed_manifest_id(dir: &std::path::Path) -> Option<String> {
     s.manifest_sha1.filter(|m| !m.is_empty()).map(|m| m.to_ascii_uppercase())
 }
 
-/// Where `install` / `update` / `uninstall` work: `--dir`; else the directory the launcher registered for the product;
-/// else daisy's own `daisy_root\<product_id>` if an install is there (it has a `uplay_install.state`: installs made
-/// without admin rights have no registry entry); else, for a fresh install (`fresh`), `daisy_root\<product_id>`.
+/// Where `install` / `update` / `uninstall` work: `--dir`; else the launcher's registered directory; else
+/// `daisy_root\<product_id>` if it holds an install (non-admin installs aren't registered) or the install is `fresh`.
 pub fn resolve_install_dir(
     product_id: u32,
     dir: Option<PathBuf>,
@@ -600,9 +560,8 @@ pub struct InstallEnv<'a, S: SecretStore> {
     pub events: &'a dyn crate::events::EventSink,
 }
 
-/// `install` (`update = false`) and `update`: sign in, check ownership and find the latest manifest on demux, fetch
-/// it from the CDN through `download_service`, and install it ([`crate::install::install`]). `update` needs an existing
-/// install and stops early when it already has the latest manifest; `install` over an existing install repairs it.
+/// `install` / `update`: sign in, check ownership and find the latest manifest on demux, fetch it from the CDN and
+/// install it. `update` needs an existing install and stops early when it is current; `install` over one repairs it.
 pub async fn install_game<S: SecretStore>(
     args: &crate::cli::InstallArgs,
     update: bool,
@@ -626,16 +585,12 @@ pub async fn install_game<S: SecretStore>(
         Err(e) => Err(e.into()),
     };
     let info = match info {
-        Ok(i) => i,
-        Err(e) => {
+        Ok(i) if !(update && current.as_deref() == Some(i.manifest_id.as_str())) => i,
+        r => {
             dmx.close().await;
-            return Err(e);
+            return r.map(|i| InstallOutcome::UpToDate { manifest_id: i.manifest_id, install_dir });
         }
     };
-    if update && current.as_deref() == Some(info.manifest_id.as_str()) {
-        dmx.close().await;
-        return Ok(InstallOutcome::UpToDate { manifest_id: info.manifest_id, install_dir });
-    }
 
     env.events.emit(Event::Phase { product_id: pid, phase: Phase::Manifest });
     let mut urls = crate::download_service::DownloadServiceClient::new(env.dmx.clone(), session, pid)
@@ -675,18 +630,12 @@ pub fn uninstall_game(
     Ok(crate::uninstall::uninstall(&opts, launcher, events)?)
 }
 
-/// The Ubisoft launcher's game starter. The real `upc.exe` never starts a game's exe itself: it starts this with the
-/// game's details, and it does the `game_start` handshake and starts the game (see `docs/protocol.md`).
+/// The Ubisoft launcher's game starter: `upc.exe` starts this, which does the `game_start` handshake and starts the game.
 pub const GAME_LAUNCHER_EXE: &str = "UbisoftGameLauncher.exe";
 
 /// The first of `dirs` that holds [`GAME_LAUNCHER_EXE`].
 pub fn find_game_launcher(dirs: &[PathBuf]) -> Option<PathBuf> {
     dirs.iter().map(|d| d.join(GAME_LAUNCHER_EXE)).find(|p| p.is_file())
-}
-
-fn b64(s: &str) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
 }
 
 /// Game arguments as one command-line string (what `-upc_arguments` carries, before base64): space-separated, with
@@ -704,11 +653,9 @@ pub fn join_game_args(args: &[String]) -> String {
         .join(" ")
 }
 
-/// `UbisoftGameLauncher.exe`'s arguments, exactly as the real `upc.exe` passes them:
-/// `[-gamelauncher_wait_handle <h>] -upc_uplay_id <id> -upc_game_version 1 -upc_exe_path <b64>
-/// -upc_working_directory <b64> -upc_arguments <b64>`, each path/string as standard base64 of its UTF-8 text
-/// (`-upc_arguments` is an empty string when there are no arguments). The game starter reads the wait handle only
-/// when it is present.
+/// `UbisoftGameLauncher.exe`'s arguments exactly as `upc.exe` passes them: `[-gamelauncher_wait_handle <h>]
+/// -upc_uplay_id <id> -upc_game_version 1 -upc_exe_path <b64> -upc_working_directory <b64> -upc_arguments <b64>`
+/// (standard base64 of the UTF-8 text; empty arguments encode to an empty string).
 pub fn game_launcher_args(
     product_id: u32,
     exe: &std::path::Path,
@@ -716,23 +663,22 @@ pub fn game_launcher_args(
     game_args: &[String],
     wait_handle: Option<u64>,
 ) -> Vec<String> {
-    let mut out = Vec::with_capacity(12);
-    if let Some(h) = wait_handle {
-        out.extend(["-gamelauncher_wait_handle".to_string(), h.to_string()]);
-    }
-    out.extend([
+    use base64::Engine;
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let wait = wait_handle.map(|h| ["-gamelauncher_wait_handle".to_string(), h.to_string()]);
+    let rest = [
         "-upc_uplay_id".to_string(),
         product_id.to_string(),
-        "-upc_game_version".to_string(),
-        "1".to_string(),
-        "-upc_exe_path".to_string(),
+        "-upc_game_version".into(),
+        "1".into(),
+        "-upc_exe_path".into(),
         b64(&exe.to_string_lossy()),
-        "-upc_working_directory".to_string(),
+        "-upc_working_directory".into(),
         b64(&working_dir.to_string_lossy()),
-        "-upc_arguments".to_string(),
+        "-upc_arguments".into(),
         b64(&join_game_args(game_args)),
-    ]);
-    out
+    ];
+    wait.into_iter().flatten().chain(rest).collect()
 }
 
 /// What `run` starts.

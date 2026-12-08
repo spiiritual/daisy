@@ -1,14 +1,7 @@
-//! The one-time sign-in window for `daisy-daemon login`: Ubisoft's real login page in a WebView2 control (the
-//! system's Microsoft Edge WebView2 Runtime; no browser is bundled, the loader is linked statically).
-//!
-//! The window watches the page's own `POST /v3/profiles/sessions` answers (`WebResourceResponseReceived`) and
-//! closes itself as soon as one carries a sign-in. If the page reaches `connect.ubisoft.com/ready` without one having
-//! been seen, the web app's stored login data is read instead. The browsing session is InPrivate (when the runtime
-//! supports it) in a throwaway profile directory that is deleted afterwards, so no Ubisoft cookies or tickets stay on
-//! disk. Parsing and every decision about what was captured live in [`crate::weblogin`], which is tested without a
-//! window.
-//!
-//! Nothing here logs a ticket: only whether one was seen.
+//! The one-time sign-in window for `daisy-daemon login`: Ubisoft's login page in the system's WebView2 Runtime. It
+//! closes as soon as one of the page's own `POST /v3/profiles/sessions` answers carries a sign-in (or, on reaching
+//! `connect.ubisoft.com/ready`, reads the web app's stored login data). InPrivate in a throwaway profile directory,
+//! so nothing stays on disk; parsing lives in [`crate::weblogin`]. Nothing here logs a ticket.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -124,7 +117,7 @@ fn create_environment(profile: &Path) -> Result<ICoreWebView2Environment, WebLog
         ),
         e => fail("cannot start WebView2", e),
     })?;
-    rx.recv().map_err(|e| fail("cannot start WebView2", e))?.map_err(|e| fail("cannot start WebView2", e))
+    received(rx, "cannot start WebView2")
 }
 
 /// An InPrivate controller where the runtime supports it (`ICoreWebView2Environment10`), a normal one otherwise
@@ -153,7 +146,12 @@ fn create_controller(env: &ICoreWebView2Environment, hwnd: HWND) -> Result<ICore
         }),
     )
     .map_err(|e| fail("cannot create the WebView2 control", e))?;
-    rx.recv().map_err(|e| fail("cannot create the WebView2 control", e))?.map_err(|e| fail("cannot create the WebView2 control", e))
+    received(rx, "cannot create the WebView2 control")
+}
+
+/// What an async WebView2 completion handler sent.
+fn received<T, E: fmt::Display>(rx: mpsc::Receiver<Result<T, E>>, what: &str) -> Result<T, WebLoginError> {
+    rx.recv().map_err(|e| fail(what, e))?.map_err(|e| fail(what, e))
 }
 
 fn take_pwstr(p: PWSTR) -> String {

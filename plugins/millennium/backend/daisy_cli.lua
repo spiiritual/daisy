@@ -1,39 +1,29 @@
--- Pure helpers for talking to daisy-daemon's command line: JSON output handling, quoting, command building and the
--- library mapping. No Millennium modules here, so this file runs under any Lua 5.1/LuaJIT (see tests/test_backend.py).
+-- Pure helpers for daisy-daemon's command line: JSON output, quoting, command building, the library mapping. No
+-- Millennium modules here, so this runs under any Lua 5.1/LuaJIT (see tests/test_backend.py).
 
 local M = {}
 
 local function lines(text)
     local out = {}
-    for line in (text .. "\n"):gmatch("(.-)\r?\n") do
-        out[#out + 1] = line
-    end
+    for line in (text .. "\n"):gmatch("(.-)\r?\n") do out[#out + 1] = line end
     return out
 end
 
---- The JSON document in a `--json` command's stdout: from the first line that starts with `{` or `[` to the end
---- (daisy-daemon prints one line; anything before it, such as a stray log line, is skipped). nil if there is none.
+--- The JSON document in a `--json` command's stdout: from the first line starting with `{` or `[` to the end (a stray
+--- log line before it is skipped). nil if there is none.
 function M.json_payload(text)
     for _, line in ipairs(lines(text or "")) do
         local s = line:match("^%s*([%[{].*)$")
-        if s then
-            local start = (text):find(s, 1, true)
-            return (text:sub(start):gsub("%s+$", ""))
-        end
+        if s then return (text:sub(text:find(s, 1, true)):gsub("%s+$", "")) end
     end
     return nil
 end
 
 local ART_FROM_UBISOFT = { capsule = "thumb_image", hero = "background_image", logo = "logo_image", icon = "icon_image" }
 
---- The frontend's games from `daisy-daemon library --json` (`library.games`), with `catalog.json` overrides applied.
----
---- Each game keeps daisy-daemon's fields (product_id, name, owned, installed, install_dir, exe, app_id, steam_app_id,
---- platform, accounts, publisher, brand, *_image) and gains `developer` (the publisher) and `art`: Ubisoft's own images,
---- but only for games without a Steam counterpart (Steam's art for `steam_app_id` fits Steam's layouts better).
----
---- `catalog.products["<product id>"]` may override `name`, `steam_app_id`, `developer`, `art` (merged key by key),
---- or `hidden = true` to leave the game out. The catalog adds no games of its own.
+--- The frontend's games from `library --json`, with catalog.json overrides. Each keeps daisy-daemon's fields and gains
+--- `developer` (the publisher) and `art` (Ubisoft's images, only for games without a Steam counterpart). A catalog
+--- entry may override name / steam_app_id / developer / art, or `hidden = true`; it adds no games.
 function M.library_games(library_games, catalog)
     local products = (catalog and catalog.products) or {}
     local out = {}
@@ -43,9 +33,7 @@ function M.library_games(library_games, catalog)
         if id and not o.hidden then
             local game = {}
             for k, v in pairs(g) do game[k] = v end
-            game.product_id = id
-            game.installed = g.installed and true or false
-            game.owned = g.owned ~= false
+            game.product_id, game.installed, game.owned = id, g.installed and true or false, g.owned ~= false
             if o.name then game.name = o.name end
             local steam = o.steam_app_id or o.steam_art_appid -- (the old key name)
             if steam ~= nil then game.steam_app_id = tonumber(steam) end
@@ -64,91 +52,44 @@ function M.library_games(library_games, catalog)
     return out
 end
 
---- Installed games (`daisy-daemon games --json`) in the shape of `library --json` games, for an older or failing
---- `library`: no ownership, no Ubisoft metadata.
+--- Installed games (`games --json`) shaped like `library --json` games, for an older or failing `library`.
 function M.installed_as_library(installed)
     local out = {}
     for _, g in ipairs(installed or {}) do
-        out[#out + 1] = {
-            product_id = g.product_id, name = g.name, installed = true, owned = false,
-            install_dir = g.install_dir, exe = g.exe, platform = "ubisoft", accounts = {},
-        }
+        out[#out + 1] = { product_id = g.product_id, name = g.name, installed = true, owned = false,
+            install_dir = g.install_dir, exe = g.exe, platform = "ubisoft", accounts = {} }
     end
     return out
 end
 
--- Every character PowerShell accepts as a single quote: ' and U+2018..U+201B (‘ ’ ‚ ‛), as UTF-8.
+-- ── Quoting ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+-- PowerShell ends a '…' string at ' and at U+2018..U+201B too (‘ ’ ‚ ‛), so ps_quote doubles every one of them.
 local PS_SINGLE_QUOTES = { "'", "\226\128\152", "\226\128\153", "\226\128\154", "\226\128\155" }
 
---- `s` as a PowerShell single-quoted string literal. PowerShell ends a '…' string at any of its single-quote
---- characters, curly ones included, so each of them is doubled (a doubled quote is a literal quote).
 function M.ps_quote(s)
     s = tostring(s)
     for _, q in ipairs(PS_SINGLE_QUOTES) do s = s:gsub(q, q .. q) end
     return "'" .. s .. "'"
 end
 
---- Whether `s` contains one of PowerShell's curly single quotes (U+2018..U+201B).
-function M.has_curly_quote(s)
-    return tostring(s):find("\226\128[\152-\155]") ~= nil
-end
+function M.has_curly_quote(s) return tostring(s):find("\226\128[\152-\155]") ~= nil end
 
---- `s` as a cmd.exe double-quoted argument (paths can't contain `"` on Windows; reject them anyway).
+--- `s` as a cmd.exe double-quoted argument (paths can't contain `"`; reject them anyway).
 function M.cmd_quote(s)
     s = tostring(s)
     assert(not s:find('"', 1, true), "argument contains a double quote")
     return '"' .. s .. '"'
 end
 
---- A cmd.exe command line that starts `exe args...` fully detached and prints its PID.
----
---- Millennium's `utils.exec` runs `cmd.exe /c <cmd>` and reads its stdout pipe to EOF, so a child that inherits the
---- pipe (`start /b`, plain `start`, `io.popen`) blocks the Lua VM for the game's whole lifetime. `Start-Process`
---- goes through ShellExecuteEx, which does not inherit handles: the call returns as soon as PowerShell prints the PID.
-function M.detached_spawn_command(exe, args, working_dir)
-    local quoted = {}
-    for i, a in ipairs(args or {}) do quoted[i] = M.ps_quote(a) end
-    local ps = "$p = Start-Process -FilePath " .. M.ps_quote(exe)
-    if #quoted > 0 then ps = ps .. " -ArgumentList " .. table.concat(quoted, ",") end
-    if working_dir and working_dir ~= "" then ps = ps .. " -WorkingDirectory " .. M.ps_quote(working_dir) end
-    ps = ps .. " -WindowStyle Hidden -PassThru; $p.Id"
-    assert(not ps:find('"', 1, true), "PowerShell command must not contain double quotes")
-    return 'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "' .. ps .. '"'
+--- Whether `s` can be a double-quoted cmd.exe argument: no `"`, no `%` (expanded even inside quotes), no control
+--- characters.
+function M.cmd_arg_ok(s)
+    s = tostring(s)
+    return s ~= "" and not s:find('["%%%c]')
 end
 
---- The PID PowerShell printed, or nil.
-function M.parse_pid(text)
-    for _, line in ipairs(lines(text or "")) do
-        local pid = line:match("^%s*(%d+)%s*$")
-        if pid then return tonumber(pid) end
-    end
-    return nil
-end
-
---- `tasklist` filtered to one PID, CSV without header.
-function M.tasklist_command(pid)
-    return 'tasklist /FI "PID eq ' .. math.floor(tonumber(pid)) .. '" /NH /FO CSV'
-end
-
---- Whether `tasklist_command(pid)` output shows `pid` alive, optionally requiring the image name
---- (case-insensitive) so a recycled PID isn't mistaken for our process.
-function M.tasklist_has(text, pid, image)
-    for _, line in ipairs(lines(text or "")) do
-        local name, p = line:match('^"([^"]+)","(%d+)"')
-        if name and tonumber(p) == tonumber(pid) then
-            return image == nil or name:lower() == tostring(image):lower()
-        end
-    end
-    return false
-end
-
-function M.taskkill_command(pid)
-    return "taskkill /PID " .. math.floor(tonumber(pid)) .. " /T /F"
-end
-
--- ── Background jobs (install / uninstall) ───────────────────────────────────────────────────────────────────────
-
---- `s` (UTF-8) as UTF-16LE bytes, what PowerShell's `-EncodedCommand` expects. Invalid bytes become U+FFFD.
+--- `s` (UTF-8) as UTF-16LE, what `-EncodedCommand` expects. Invalid bytes become U+FFFD.
 function M.utf16le(s)
     local out, i, n = {}, 1, #s
     local function unit(u) out[#out + 1] = string.char(u % 256, math.floor(u / 256)) end
@@ -188,23 +129,38 @@ function M.base64(bytes)
     return table.concat(out)
 end
 
---- A cmd.exe command line running the PowerShell `script`, passed as `-EncodedCommand` so no quoting can break it.
+--- A cmd.exe command line running PowerShell `script` as `-EncodedCommand`, so no quoting can break it.
 function M.encoded_powershell(script)
     return "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand "
         .. M.base64(M.utf16le(script))
 end
 
---- Whether `s` can be a double-quoted cmd.exe argument: no `"`, no `%` (cmd expands variables even inside quotes),
---- no control characters.
-function M.cmd_arg_ok(s)
-    s = tostring(s)
-    return s ~= "" and not s:find('["%%%c]')
+-- ── Detached processes ───────────────────────────────────────────────────────────────────────────────────────────
+--
+-- Millennium's utils.exec runs `cmd.exe /c <cmd>` and reads stdout to EOF, so a child that inherits the pipe blocks
+-- the Lua VM for its whole lifetime. Start-Process goes through ShellExecuteEx (no inherited handles) and returns at
+-- once. Every spawn prints "<pid> <start>": the PID and StartTime.ToFileTimeUtc(), which together tell our process
+-- apart from a later one that reuses the PID (see process_is).
+
+local function start_process(file_expr, args, exe, visible)
+    local quoted = {}
+    for i, a in ipairs(args) do quoted[i] = M.ps_quote(a) end
+    local dir = M.dirname(exe)
+    return M.encoded_powershell("$p = Start-Process -FilePath " .. file_expr
+        .. (#quoted > 0 and (" -ArgumentList " .. table.concat(quoted, ",")) or "")
+        .. " -WorkingDirectory " .. M.ps_quote(dir ~= "" and dir or ".")
+        .. (visible and "" or " -WindowStyle Hidden")
+        .. " -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()")
 end
 
---- A cmd.exe command line that starts `"exe" args... > out_file 2> err_file` in the background (hidden, detached,
---- ShellExecute so no handle is inherited) and prints "<pid> <start>": the PID of the `cmd.exe` that runs it and that
---- process's start time (`StartTime.ToFileTimeUtc()`, which tells it apart from a later process reusing the PID).
---- Killing that PID's tree stops the job; the process is alive exactly as long as the job.
+--- Start `exe args...` detached, in exe's folder, hidden unless `visible`; prints "<pid> <start>".
+function M.spawn_command(exe, args, visible)
+    return start_process(M.ps_quote(exe), args or {}, exe, visible)
+end
+
+--- Start `"exe" args... > out_file 2> err_file` in the background through cmd.exe; prints "<pid> <start>" of that
+--- cmd.exe, which lives exactly as long as the job (killing its tree stops it). `/s /c "<line>"` strips just the outer
+--- quotes, `/v:off` keeps a `!` in a path literal, `/d` skips AutoRun.
 function M.job_spawn_command(exe, args, out_file, err_file)
     local parts = { M.cmd_quote(exe) }
     for _, a in ipairs(args or {}) do
@@ -212,17 +168,25 @@ function M.job_spawn_command(exe, args, out_file, err_file)
         parts[#parts + 1] = M.cmd_quote(a)
     end
     assert(M.cmd_arg_ok(exe) and M.cmd_arg_ok(out_file) and M.cmd_arg_ok(err_file), "path not allowed")
-    -- `/s /c "<line>"`: cmd strips exactly the outer quotes, keeping every inner quoted path intact. `/v:off`: no
-    -- delayed expansion, so a `!` in a path stays a `!`. `/d`: no AutoRun commands.
     local line = '/d /s /v:off /c "' .. table.concat(parts, " ") .. " > " .. M.cmd_quote(out_file) .. " 2> " .. M.cmd_quote(err_file) .. '"'
-    local script = "$p = Start-Process -FilePath $env:ComSpec -ArgumentList " .. M.ps_quote(line)
-        .. " -WorkingDirectory " .. M.ps_quote(M.dirname(exe) ~= "" and M.dirname(exe) or ".")
-        .. " -WindowStyle Hidden -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()"
-    return M.encoded_powershell(script)
+    return start_process("$env:ComSpec", { line }, exe)
 end
 
---- The "<pid> <start>" job_spawn_command printed: the PID (a number) and the start time (a string: a FILETIME is
---- ~1.3e17, past what a Lua number holds exactly). nil if there is none.
+--- job_spawn_command for a PowerShell script file (`-File script args...`).
+function M.ps_file_command(script, args, out_file, err_file)
+    local all = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", script }
+    for _, a in ipairs(args or {}) do all[#all + 1] = a end
+    return M.job_spawn_command("powershell.exe", all, out_file, err_file)
+end
+
+--- runtime_setup.ps1 running daisy-daemon `exe` elevated: `setup` (action "enable") or `setup --restore` ("restore").
+function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file)
+    assert(action == "enable" or action == "restore", "bad action")
+    return M.ps_file_command(script, { "-Daemon", exe, "-Action", action, "-JobFile", job_file }, out_file, err_file)
+end
+
+--- The "<pid> <start>" a spawn printed: the PID (a number) and the start time (a string: a FILETIME is past what a
+--- Lua number holds exactly). nil if there is none.
 function M.parse_pid_start(text)
     for _, line in ipairs(lines(text or "")) do
         local pid, start = line:match("^%s*(%d+)%s+(%d+)%s*$")
@@ -231,54 +195,96 @@ function M.parse_pid_start(text)
     return nil
 end
 
---- Whether `s` is a well-formed Ubisoft profile id: ASCII letters, digits and `-` only (a UUID is), starting with a
---- letter or digit (so it can never read as a command-line flag), at most 64 characters.
+--- The process name Get-Process reports for what Start-Process started from `exe` (a .cmd/.bat runs in `cmd`).
+function M.process_name(exe)
+    local base = M.basename(exe)
+    if base:lower():match("%.cmd$") or base:lower():match("%.bat$") then return "cmd" end
+    return (base:gsub("%.[eE][xX][eE]$", ""))
+end
+
+--- A command printing "<process name> <StartTime.ToFileTimeUtc()>" for `pid`, or nothing.
+function M.process_check_command(pid)
+    return M.encoded_powershell("$p = Get-Process -Id " .. math.floor(tonumber(pid))
+        .. " -ErrorAction SilentlyContinue; if ($p) { $p.ProcessName + ' ' + $p.StartTime.ToFileTimeUtc() }")
+end
+
+--- Whether process_check_command's output shows a process named `name` (case-insensitive) that started at exactly
+--- `start`: the one we spawned, not another that got its PID later.
+function M.process_is(text, name, start)
+    if start == nil or start == "" then return false end
+    for _, line in ipairs(lines(text or "")) do
+        local n, s = line:match("^%s*(%S+)%s+(%d+)%s*$")
+        if n then return n:lower() == tostring(name):lower() and s == tostring(start) end
+    end
+    return false
+end
+
+function M.taskkill_command(pid) return "taskkill /PID " .. math.floor(tonumber(pid)) .. " /T /F" end
+
+-- ── Validation ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+--- A Ubisoft profile id: ASCII letters, digits and `-` (a UUID is), not starting with `-` (never a flag), ≤ 64 chars.
 function M.profile_id_ok(s)
     return type(s) == "string" and #s <= 64 and s:match("^[%w][%w%-]*$") ~= nil and not s:find("[\128-\255]")
 end
 
---- Whether `v` is a plain X.Y.Z version (what plugin.json and release tags carry; updater.ps1 compares them).
+--- A plain X.Y.Z version (plugin.json, release tags).
 function M.version_ok(v)
     return type(v) == "string" and #v <= 32 and v:match("^%d+%.%d+%.%d+$") ~= nil
 end
 
---- The detached command (see job_spawn_command) that runs backend\runtime_setup.ps1: daisy-daemon `exe` as
---- administrator with `setup --json` (action "enable") or `setup --restore --json` (action "restore"), its outcome
---- written to `job_file`. The action is one of those two words; the script maps it to fixed daisy-daemon arguments.
-function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file)
-    assert(action == "enable" or action == "restore", "bad action")
-    return M.job_spawn_command("powershell.exe", {
-        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-        "-File", script, "-Daemon", exe, "-Action", action, "-JobFile", job_file,
-    }, out_file, err_file)
+local RESERVED = { CON = 1, PRN = 1, AUX = 1, NUL = 1 }
+for i = 1, 9 do RESERVED["COM" .. i], RESERVED["LPT" .. i] = 1, 1 end
+
+--- A folder name for a game: ASCII letters, digits and a few punctuation marks, nothing Windows or cmd.exe treats
+--- specially, at most 64 characters; `fallback` when nothing is left.
+function M.safe_game_name(name, fallback)
+    local s = tostring(name or ""):gsub("[^%w %-_%.,'()&!+]", " ")
+    s = s:gsub("%s+", " "):gsub("^[%s%.]+", ""):sub(1, 64):gsub("[%s%.]+$", "")
+    if s == "" then s = tostring(fallback or "Game") end
+    if RESERVED[s:upper()] then s = s .. "_" end
+    return s
 end
 
---- The detached command (see job_spawn_command) that runs backend\updater.ps1 for the plugin in `plugin_dir`.
-function M.updater_spawn_command(script, plugin_dir, out_file, err_file)
-    return M.job_spawn_command("powershell.exe", {
-        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
-        "-File", script, "-PluginDir", plugin_dir,
-    }, out_file, err_file)
+--- `dir` cleaned up as an install folder (`D:\Games\UNO`), or nil and why not: an absolute local or UNC path, not a
+--- drive root, no `..`, nothing cmd.exe or PowerShell would choke on.
+function M.install_dir(dir)
+    dir = tostring(dir or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/", "\\")
+    if dir == "" then return nil, "Choose a folder to install into." end
+    if not M.cmd_arg_ok(dir) or dir:find('[<>|?*]') or M.has_curly_quote(dir) then
+        return nil, 'The folder name can\'t contain " % < > | ? * \226\128\152 \226\128\153 \226\128\154 \226\128\155 or control characters.'
+    end
+    local unc_rest = dir:match("^\\\\[^\\]+\\[^\\]+(.*)$")
+    local rest = dir:match("^%a:(\\.*)$") or unc_rest
+    if not rest then return nil, "Use a full path, such as C:\\Games\\UNO." end
+    if rest:find(":", 1, true) then return nil, "The folder name can't contain ':'." end
+    dir = dir:gsub("\\+$", "")
+    if dir:match("^%a:$") or (unc_rest and not unc_rest:find("[^\\]")) then return nil, "Choose a folder, not the root of a drive." end
+    for seg in (dir .. "\\"):gmatch("([^\\]*)\\") do
+        if seg == ".." or seg == "." then return nil, "The path can't contain '.' or '..' folders." end
+    end
+    return dir
 end
 
---- Ubisoft's public avatar CDN (no sign-in needed; a profile without its own picture gets Ubisoft's default one).
-M.AVATAR_URL = "https://ubisoft-avatars.akamaized.net/%s/default_146_146.png"
+function M.basename(path) return (tostring(path):match("([^\\/]+)$")) or tostring(path) end
+function M.dirname(path) return (tostring(path):match("^(.*)[\\/][^\\/]*$")) or "" end
+
+-- ── Avatars ──────────────────────────────────────────────────────────────────────────────────────────────────────
+
+M.AVATAR_URL = "https://ubisoft-avatars.akamaized.net/%s/default_146_146.png" -- public, no sign-in
 M.AVATAR_MAX_BYTES = 1048576
 
---- A command that downloads `profile_id`'s avatar (8 s timeout) and, if it is a PNG or JPEG of at most
---- AVATAR_MAX_BYTES, writes it to `out_file` as a `data:` URL (text, so Lua never handles the image bytes). It prints
---- one line: `ok`, `http <status>` (the CDN answered with an error), `bad` (not an image / too big) or `offline`.
+--- Downloads `profile_id`'s avatar (TLS 1.2, 8 s, no redirects) and, if it is a PNG/JPEG ≤ AVATAR_MAX_BYTES, writes
+--- it to `out_file` as a data: URL. Prints `ok`, `http <status>`, `redirect`, `bad` or `offline`.
 function M.avatar_fetch_command(profile_id, out_file)
     assert(M.profile_id_ok(profile_id), "bad profile id")
-    local url = M.AVATAR_URL:format(profile_id)
     return M.encoded_powershell(table.concat({
         "$ProgressPreference = 'SilentlyContinue'",
         "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12",
         "$o = " .. M.ps_quote(out_file) .. "; $t = $o + '.part'",
         "try {",
         "  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($o))",
-        -- No redirects: the picture must come from the avatar CDN itself (a 3xx counts as "missing").
-        "  Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 0 -Uri " .. M.ps_quote(url) .. " -OutFile $t -ErrorAction Stop",
+        "  Invoke-WebRequest -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 0 -Uri " .. M.ps_quote(M.AVATAR_URL:format(profile_id)) .. " -OutFile $t -ErrorAction Stop",
         "  $b = [IO.File]::ReadAllBytes($t); Remove-Item -LiteralPath $t -Force",
         "  $m = $null",
         "  if ($b.Length -ge 8 -and $b[0] -eq 137 -and $b[1] -eq 80 -and $b[2] -eq 78 -and $b[3] -eq 71) { $m = 'image/png' }",
@@ -296,8 +302,7 @@ function M.avatar_fetch_command(profile_id, out_file)
     }, "\n"))
 end
 
---- What avatar_fetch_command printed: "ok", "missing" (the CDN has no such avatar, redirects elsewhere, or it isn't an image) or
---- "offline" (no answer: try again later, keep any older copy).
+--- avatar_fetch_command's answer: "ok", "missing" (no such avatar, a redirect, not an image) or "offline".
 function M.avatar_result(text)
     for _, line in ipairs(lines(text or "")) do
         local l = line:match("^%s*(.-)%s*$")
@@ -308,87 +313,44 @@ function M.avatar_result(text)
     return "offline"
 end
 
---- Whether `s` is a data: URL avatar_fetch_command wrote (and nothing else: it ends up in an <img src>).
+--- Whether `s` is a data: URL avatar_fetch_command wrote (it ends up in an <img src>).
 function M.avatar_data_url_ok(s)
     return type(s) == "string" and #s < M.AVATAR_MAX_BYTES * 2
         and (s:match("^data:image/png;base64,[%w+/]+=*$") or s:match("^data:image/jpeg;base64,[%w+/]+=*$")) ~= nil
 end
 
---- A cmd.exe command line that starts `"exe" login` (Ubisoft's sign-in page in daisy-daemon's own window) detached
---- and prints "<pid> <start>" like job_spawn_command. The window is left visible: it is the whole point.
-function M.login_spawn_command(exe)
-    assert(M.cmd_arg_ok(exe), "path not allowed")
-    local dir = M.dirname(exe)
-    return M.encoded_powershell("$p = Start-Process -FilePath " .. M.ps_quote(exe) .. " -ArgumentList 'login'"
-        .. " -WorkingDirectory " .. M.ps_quote(dir ~= "" and dir or ".")
-        .. " -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()")
-end
+-- ── Background job events ────────────────────────────────────────────────────────────────────────────────────────
 
---- The process name Get-Process reports for what Start-Process started from `exe` (`C:\x\daisy-daemon.exe` →
---- `daisy-daemon`; a `.cmd`/`.bat` script runs in `cmd`).
-function M.process_name(exe)
-    local base = M.basename(exe)
-    if base:lower():match("%.cmd$") or base:lower():match("%.bat$") then return "cmd" end
-    return (base:gsub("%.[eE][xX][eE]$", ""))
-end
-
---- A command printing "<process name> <StartTime.ToFileTimeUtc()>" for `pid`, or nothing when there is no such
---- process (or its start time can't be read).
-function M.process_check_command(pid)
-    return M.encoded_powershell("$p = Get-Process -Id " .. math.floor(tonumber(pid))
-        .. " -ErrorAction SilentlyContinue; if ($p) { $p.ProcessName + ' ' + $p.StartTime.ToFileTimeUtc() }")
-end
-
---- Whether `process_check_command` output shows a process named `name` (case-insensitive, without .exe) that started
---- at exactly `start`: the process we spawned, not another one that got its PID later.
-function M.process_is(text, name, start)
-    if start == nil or start == "" then return false end
-    for _, line in ipairs(lines(text or "")) do
-        local n, s = line:match("^%s*(%S+)%s+(%d+)%s*$")
-        if n then return n:lower() == tostring(name):lower() and s == tostring(start) end
-    end
-    return false
-end
-
---- A job file's text for job_summary, reading at most `head_bytes` from the start (for InstallStarted) and
---- `tail_bytes` from the end (the newest events), so a long download's file isn't read whole every second. The tail's
---- first, partial line is dropped. nil when the file can't be opened.
+--- A job file's text, reading at most `head_bytes` from the start (InstallStarted) and `tail_bytes` from the end (the
+--- newest events; its first, partial line dropped). nil when the file can't be opened.
 function M.read_job_window(path, head_bytes, tail_bytes)
     local f = io.open(path, "rb")
     if not f then return nil end
     local size = f:seek("end") or 0
     head_bytes, tail_bytes = head_bytes or 4096, tail_bytes or 65536
+    f:seek("set", 0)
     local text
     if size <= head_bytes + tail_bytes then
-        f:seek("set", 0)
         text = f:read("*a") or ""
     else
-        f:seek("set", 0)
         local head = (f:read(head_bytes) or ""):match("^(.*\n)") or ""
         f:seek("set", size - tail_bytes)
-        local tail = (f:read(tail_bytes) or ""):match("\n(.*)$") or ""
-        text = head .. tail
+        text = head .. ((f:read(tail_bytes) or ""):match("\n(.*)$") or "")
     end
     f:close()
     return text
 end
 
---- The background job's events: daisy-daemon's NDJSON (`install`/`uninstall --json`) summarised for the frontend.
----
---- `decode` is a JSON decoder (Millennium's `json.decode`). The file can hold thousands of `Progress` lines, so lines
---- are only classified by their leading `"type"` and just the newest of each kind is decoded. A torn last line (still
---- being written) is skipped in favour of the one before it.
----
---- Returns { started, phase, progress, finished, warnings (newest 3 messages), warning_count, failures (newest 3
---- {path, error}), failed_files, percent (0-100) }; each of started/phase/progress/finished is nil until seen.
+--- daisy-daemon's install/update/uninstall NDJSON summarised: lines are classified by their leading "type" and only
+--- the newest of each kind decoded (`decode`: a JSON decoder); a torn last line is skipped. Returns { started, phase,
+--- progress, finished, warnings (newest 3), warning_count, failures (newest 3 {path, error}), failed_files, percent }.
 function M.job_summary(text, decode)
     local by_type = {}
     for _, line in ipairs(lines(text or "")) do
         local t = line:match('^%s*{%s*"type"%s*:%s*"(%a+)"')
         if t then
             by_type[t] = by_type[t] or {}
-            local l = by_type[t]
-            l[#l + 1] = line
+            table.insert(by_type[t], line)
         end
     end
     local function newest(t, want)
@@ -424,52 +386,6 @@ function M.job_summary(text, decode)
     elseif bytes_total > 0 then pct = num(p.written) * 100 / bytes_total end
     s.percent = math.max(0, math.min(100, pct))
     return s
-end
-
-local RESERVED = { CON = 1, PRN = 1, AUX = 1, NUL = 1, COM1 = 1, COM2 = 1, COM3 = 1, COM4 = 1, COM5 = 1, COM6 = 1,
-    COM7 = 1, COM8 = 1, COM9 = 1, LPT1 = 1, LPT2 = 1, LPT3 = 1, LPT4 = 1, LPT5 = 1, LPT6 = 1, LPT7 = 1, LPT8 = 1, LPT9 = 1 }
-
---- A folder name for a game: ASCII letters, digits and a few punctuation marks (`Tom Clancy's Rainbow Six Siege`),
---- nothing Windows or cmd.exe treats specially, at most 64 characters; `fallback` when nothing is left.
-function M.safe_game_name(name, fallback)
-    local s = tostring(name or ""):gsub("[^%w %-_%.,'()&!+]", " ")
-    s = s:gsub("%s+", " "):gsub("^[%s%.]+", ""):sub(1, 64):gsub("[%s%.]+$", "")
-    if s == "" then s = tostring(fallback or "Game") end
-    if RESERVED[s:upper()] then s = s .. "_" end
-    return s
-end
-
---- `dir` cleaned up as an install folder (`D:\Games\UNO`, no trailing slash), or nil and why not: an absolute local or
---- UNC path, not a drive root, no `..`, nothing cmd.exe or Windows would choke on.
-function M.install_dir(dir)
-    dir = tostring(dir or ""):gsub("^%s+", ""):gsub("%s+$", ""):gsub("/", "\\")
-    if dir == "" then return nil, "Choose a folder to install into." end
-    if not M.cmd_arg_ok(dir) or dir:find('[<>|?*]') or M.has_curly_quote(dir) then
-        return nil, 'The folder name can\'t contain " % < > | ? * \226\128\152 \226\128\153 \226\128\154 \226\128\155 or control characters.'
-    end
-    local drive_rest = dir:match("^%a:(\\.*)$")
-    local unc_rest = dir:match("^\\\\[^\\]+\\[^\\]+(.*)$")
-    local rest = drive_rest or unc_rest
-    if not rest then return nil, "Use a full path, such as C:\\Games\\UNO." end
-    if rest:find(":", 1, true) then return nil, "The folder name can't contain ':'." end
-    dir = dir:gsub("\\+$", "")
-    if dir:match("^%a:$") or (unc_rest and not unc_rest:find("[^\\]")) then
-        return nil, "Choose a folder, not the root of a drive."
-    end
-    for seg in (dir .. "\\"):gmatch("([^\\]*)\\") do
-        if seg == ".." or seg == "." then return nil, "The path can't contain '.' or '..' folders." end
-    end
-    return dir
-end
-
---- File name part of a Windows path.
-function M.basename(path)
-    return (tostring(path):match("([^\\/]+)$")) or tostring(path)
-end
-
---- Directory part of a Windows path ("" when there is none).
-function M.dirname(path)
-    return (tostring(path):match("^(.*)[\\/][^\\/]*$")) or ""
 end
 
 return M

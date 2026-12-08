@@ -69,59 +69,50 @@ impl HotkeySpec {
 
     /// Check the chord is registrable and won't hijack typing.
     pub fn validate(&self) -> Result<(), HotkeyReject> {
-        if vk_for(&self.key).is_none() {
+        if self.vk().is_none() {
             return Err(HotkeyReject::Unsupported);
         }
-        if !is_function_key(&self.key) && !(self.mods.ctrl || self.mods.alt || self.mods.win) {
+        if function_key(&self.key).is_none() && !(self.mods.ctrl || self.mods.alt || self.mods.win) {
             return Err(HotkeyReject::NeedsModifier);
         }
         Ok(())
     }
 
+    fn mod_flags(&self) -> [(bool, &'static str, HOT_KEY_MODIFIERS); 4] {
+        let m = self.mods;
+        [(m.win, "Win", MOD_WIN), (m.ctrl, "Ctrl", MOD_CONTROL), (m.alt, "Alt", MOD_ALT), (m.shift, "Shift", MOD_SHIFT)]
+    }
+
     /// `Ctrl + Shift + F2`.
     pub fn label(&self) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        if self.mods.win {
-            parts.push("Win");
-        }
-        if self.mods.ctrl {
-            parts.push("Ctrl");
-        }
-        if self.mods.alt {
-            parts.push("Alt");
-        }
-        if self.mods.shift {
-            parts.push("Shift");
-        }
-        parts.push(&self.key);
-        parts.join(" + ")
+        let mods = self.mod_flags().into_iter().filter_map(|(on, name, _)| on.then_some(name));
+        mods.chain([self.key.as_str()]).collect::<Vec<_>>().join(" + ")
     }
 
     /// The Win32 virtual-key code for [`HotkeySpec::key`].
     pub fn vk(&self) -> Option<u32> {
-        vk_for(&self.key)
+        if self.key == "`" {
+            return Some(VK_OEM_3 as u32);
+        }
+        if let Some(n) = function_key(&self.key) {
+            return Some(VK_F1 as u32 + n - 1);
+        }
+        let mut chars = self.key.chars();
+        match (chars.next(), chars.next()) {
+            // 'A'..'Z' and '0'..'9' are their own VK codes.
+            (Some(c), None) if c.is_ascii_uppercase() || c.is_ascii_digit() => Some(c as u32),
+            _ => None,
+        }
     }
 
     fn modifiers(&self) -> HOT_KEY_MODIFIERS {
-        let mut m = MOD_NOREPEAT;
-        if self.mods.ctrl {
-            m |= MOD_CONTROL;
-        }
-        if self.mods.alt {
-            m |= MOD_ALT;
-        }
-        if self.mods.shift {
-            m |= MOD_SHIFT;
-        }
-        if self.mods.win {
-            m |= MOD_WIN;
-        }
-        m
+        self.mod_flags().into_iter().filter(|(on, ..)| *on).fold(MOD_NOREPEAT, |m, (_, _, flag)| m | flag)
     }
 }
 
-fn is_function_key(key: &str) -> bool {
-    key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| (1..=24).contains(&n))
+/// `n` for a (normalized) `F1`..`F24`.
+fn function_key(key: &str) -> Option<u32> {
+    key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n))
 }
 
 fn normalize_key(key: &str) -> Option<String> {
@@ -139,21 +130,6 @@ fn normalize_key(key: &str) -> Option<String> {
     }
 }
 
-fn vk_for(key: &str) -> Option<u32> {
-    if key == "`" {
-        return Some(VK_OEM_3 as u32);
-    }
-    if let Some(n) = key.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()) {
-        return (1..=24).contains(&n).then(|| VK_F1 as u32 + n - 1);
-    }
-    let mut chars = key.chars();
-    match (chars.next(), chars.next()) {
-        // 'A'..'Z' and '0'..'9' are their own VK codes.
-        (Some(c), None) if c.is_ascii_uppercase() || c.is_ascii_digit() => Some(c as u32),
-        _ => None,
-    }
-}
-
 /// The registered hotkey. Dropping it unregisters the hotkey and stops the thread.
 pub struct Hotkey {
     thread_id: u32,
@@ -161,11 +137,6 @@ pub struct Hotkey {
 }
 
 impl Hotkey {
-    /// Register `Shift+F2`; `on_press` runs on the hotkey thread for every press (auto-repeat suppressed).
-    pub fn register_shift_f2(on_press: impl Fn() + Send + 'static) -> Result<Self, String> {
-        Self::register(&HotkeySpec::shift_f2(), on_press)
-    }
-
     /// Register `spec`; `on_press` runs on the hotkey thread for every press (auto-repeat suppressed).
     pub fn register(spec: &HotkeySpec, on_press: impl Fn() + Send + 'static) -> Result<Self, String> {
         let label = spec.label();

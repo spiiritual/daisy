@@ -1,5 +1,7 @@
-//! Command line as the Ubisoft launcher chain passes it. Never fails: anything we don't know is
-//! kept in `ignored` and logged, because a launcher update may add flags at any time.
+//! Command line as the Ubisoft launcher chain passes it (never fails: unknown flags go to `ignored`, because a
+//! launcher update may add some at any time), or a direct-use subcommand.
+
+use std::path::PathBuf;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Cli {
@@ -37,43 +39,26 @@ impl Cli {
     }
 }
 
-/// What daisy-daemon was asked to do. Launched by the Ubisoft launcher chain (as `upc.exe`) the arguments are
-/// launcher flags and it serves the pipes ([`Command::Serve`]); run by a user or a plugin, the first argument names a
-/// subcommand. Launcher flags all start with `-`, so the two never collide.
+/// What daisy-daemon was asked to do: launcher flags (all starting with `-`) serve the pipes; a first argument naming
+/// a subcommand runs it. See [`USAGE`] for each subcommand's arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Launcher mode: the flags as [`Cli::parse`] reads them.
     Serve(Cli),
-    /// `login`: sign in with a Ubisoft account and store it. By default through Ubisoft's own web login page in a
-    /// one-time WebView2 window; `--cli` (or `--basic`) prompts for email, password and 2FA code instead (the password
-    /// is never taken on the command line).
+    /// `login`: Ubisoft's web login page in a one-time WebView2 window; `--cli` (or `--basic`) prompts instead.
     Login { cli: bool, email: Option<String> },
     Accounts(AccountsCommand),
-    /// `games [--json]`: list the installed Ubisoft games.
     Games { json: bool },
-    /// `library [--account <id_or_name>] [--install <product_id>=<dir>]... [--json]`: the games the stored accounts
-    /// own (playable base games only), merged with the installed ones. `--install` names an install the registry
-    /// doesn't list (an `install --dir` made without admin rights).
-    Library { account: Option<String>, json: bool, installs: Vec<(u32, std::path::PathBuf)> },
-    /// `friends [--account <id_or_name>] [--json]`: one look at an account's friends and incoming friend requests
-    /// (signs in; connects to demux's friends service showing the account as invisible).
+    /// `--install` names an install the registry doesn't list (an `install --dir` made without admin rights).
+    Library { account: Option<String>, json: bool, installs: Vec<(u32, PathBuf)> },
     Friends { account: Option<String>, json: bool },
     Run(RunArgs),
-    /// `verify <product_id> [--dir <path>] [--json]`: re-hash an installed game's files against its
-    /// `uplay_install.manifest` (offline; nothing is changed).
-    Verify { product_id: u32, dir: Option<std::path::PathBuf>, json: bool },
-    /// `install <product_id> [--dir <path>] [--account <id_or_name>] [--json]`: download the product's latest manifest
-    /// from the CDN (resuming / reusing what is on disk).
+    Verify { product_id: u32, dir: Option<PathBuf>, json: bool },
     Install(InstallArgs),
-    /// `update <product_id> [--dir <path>] [--account <id_or_name>] [--json]`: bring an existing install to the latest
-    /// manifest (only changed slices are downloaded); nothing to do when it already has it.
     Update(InstallArgs),
-    /// `uninstall <product_id> [--dir <path>] [--json]`: delete exactly the files the install's manifest lists.
-    Uninstall { product_id: u32, dir: Option<std::path::PathBuf>, json: bool },
-    /// `setup [--source auto|cdn|local] [--dir <path>] [--status] [--restore] [--json]`: Zero-Connect mode (see
-    /// [`crate::runtime`]).
+    Uninstall { product_id: u32, dir: Option<PathBuf>, json: bool },
+    /// Zero-Connect mode (see [`crate::runtime`]).
     Setup(SetupArgs),
-    /// `help`, `-h`, `--help`.
     Help,
 }
 
@@ -93,38 +78,8 @@ pub enum SetupAction {
 pub struct SetupArgs {
     pub action: SetupAction,
     pub source: crate::runtime::Source,
-    pub dir: Option<std::path::PathBuf>,
+    pub dir: Option<PathBuf>,
     pub json: bool,
-}
-
-fn setup_args(rest: impl Iterator<Item = String>) -> Result<SetupArgs, UsageError> {
-    let mut rest = rest;
-    let mut out = SetupArgs::default();
-    let mut source_given = false;
-    while let Some(a) = rest.next() {
-        match a.as_str() {
-            "--json" => out.json = true,
-            "--dir" => out.dir = Some(value("--dir", &mut rest)?.into()),
-            "--source" => {
-                out.source = value("--source", &mut rest)?.parse().map_err(|e| UsageError(format!("setup: {e}")))?;
-                source_given = true;
-            }
-            "--status" | "--restore" => {
-                if out.action != SetupAction::Setup {
-                    return Err(UsageError("setup: --status and --restore don't go together".into()));
-                }
-                out.action = if a == "--status" { SetupAction::Status } else { SetupAction::Restore };
-            }
-            other => return Err(UsageError(format!("setup: unexpected argument {other:?}"))),
-        }
-    }
-    if source_given && out.action != SetupAction::Setup {
-        return Err(UsageError("setup: --source only applies when setting up".into()));
-    }
-    if out.dir.is_some() && out.action == SetupAction::Restore {
-        return Err(UsageError("setup: --restore takes no --dir (the backup says what to restore)".into()));
-    }
-    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +95,7 @@ pub enum AccountsCommand {
 pub struct RunArgs {
     pub product_id: u32,
     pub account: Option<String>,
-    pub exe: Option<std::path::PathBuf>,
+    pub exe: Option<PathBuf>,
     pub bind_stub_pipes: bool,
     /// Everything after `--`, passed to the game as is.
     pub game_args: Vec<String>,
@@ -150,28 +105,9 @@ pub struct RunArgs {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InstallArgs {
     pub product_id: u32,
-    pub dir: Option<std::path::PathBuf>,
+    pub dir: Option<PathBuf>,
     pub account: Option<String>,
     pub json: bool,
-}
-
-/// `<cmd> <product_id> [--dir <path>] [--json]`, plus `--account <id_or_name>` when `account` is allowed.
-fn product_args(cmd: &str, rest: impl Iterator<Item = String>, allow_account: bool) -> Result<InstallArgs, UsageError> {
-    let mut rest = rest;
-    let (mut product, mut out) = (None, InstallArgs::default());
-    while let Some(a) = rest.next() {
-        match a.as_str() {
-            "--json" => out.json = true,
-            "--dir" => out.dir = Some(value("--dir", &mut rest)?.into()),
-            "--account" if allow_account => out.account = Some(value("--account", &mut rest)?),
-            p if product.is_none() && !p.starts_with('-') => {
-                product = Some(p.parse::<u32>().map_err(|_| UsageError(format!("{cmd}: {p:?} is not a product id")))?)
-            }
-            other => return Err(UsageError(format!("{cmd}: unexpected argument {other:?}"))),
-        }
-    }
-    out.product_id = product.ok_or_else(|| UsageError(format!("{cmd}: which product id?")))?;
-    Ok(out)
 }
 
 /// A subcommand's arguments didn't make sense; the message says why.
@@ -180,11 +116,15 @@ pub struct UsageError(pub String);
 
 impl std::fmt::Display for UsageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
+        f.write_str(&self.0)
     }
 }
 
 impl std::error::Error for UsageError {}
+
+fn usage(msg: impl Into<String>) -> UsageError {
+    UsageError(msg.into())
+}
 
 pub const USAGE: &str = "\
 daisy-daemon — headless Ubisoft launcher stand-in
@@ -242,7 +182,72 @@ fn take_flag(args: &mut Vec<String>, flag: &str) -> bool {
 }
 
 fn value(flag: &str, args: &mut impl Iterator<Item = String>) -> Result<String, UsageError> {
-    args.next().filter(|v| !v.is_empty()).ok_or_else(|| UsageError(format!("{flag} needs a value")))
+    args.next().filter(|v| !v.is_empty()).ok_or_else(|| usage(format!("{flag} needs a value")))
+}
+
+fn unexpected(cmd: &str, arg: &str) -> UsageError {
+    usage(format!("{cmd}: unexpected argument {arg:?}"))
+}
+
+fn product_id(cmd: &str, p: &str) -> Result<u32, UsageError> {
+    p.parse().map_err(|_| usage(format!("{cmd}: {p:?} is not a product id")))
+}
+
+fn need_product(cmd: &str, product: Option<u32>) -> Result<u32, UsageError> {
+    product.ok_or_else(|| usage(format!("{cmd}: which product id?")))
+}
+
+/// `<cmd> <product_id> [--dir <path>] [--json]`, plus `--account <id_or_name>` when `allow_account`.
+fn product_args(cmd: &str, mut rest: impl Iterator<Item = String>, allow_account: bool) -> Result<InstallArgs, UsageError> {
+    let (mut product, mut out) = (None, InstallArgs::default());
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--json" => out.json = true,
+            "--dir" => out.dir = Some(value("--dir", &mut rest)?.into()),
+            "--account" if allow_account => out.account = Some(value("--account", &mut rest)?),
+            p if product.is_none() && !p.starts_with('-') => product = Some(product_id(cmd, p)?),
+            other => return Err(unexpected(cmd, other)),
+        }
+    }
+    out.product_id = need_product(cmd, product)?;
+    Ok(out)
+}
+
+fn setup_args(mut rest: impl Iterator<Item = String>) -> Result<SetupArgs, UsageError> {
+    let mut out = SetupArgs::default();
+    let mut source_given = false;
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--json" => out.json = true,
+            "--dir" => out.dir = Some(value("--dir", &mut rest)?.into()),
+            "--source" => {
+                out.source = value("--source", &mut rest)?.parse().map_err(|e| usage(format!("setup: {e}")))?;
+                source_given = true;
+            }
+            "--status" | "--restore" if out.action != SetupAction::Setup => {
+                return Err(usage("setup: --status and --restore don't go together"))
+            }
+            "--status" => out.action = SetupAction::Status,
+            "--restore" => out.action = SetupAction::Restore,
+            other => return Err(unexpected("setup", other)),
+        }
+    }
+    if source_given && out.action != SetupAction::Setup {
+        return Err(usage("setup: --source only applies when setting up"));
+    }
+    if out.dir.is_some() && out.action == SetupAction::Restore {
+        return Err(usage("setup: --restore takes no --dir (the backup says what to restore)"));
+    }
+    Ok(out)
+}
+
+/// `--install <product_id>=<dir>`.
+fn install_arg(v: String) -> Result<(u32, PathBuf), UsageError> {
+    v.split_once('=')
+        .and_then(|(id, dir)| Some((id.parse::<u32>().ok()?, dir)))
+        .filter(|(_, dir)| !dir.is_empty())
+        .map(|(id, dir)| (id, PathBuf::from(dir)))
+        .ok_or_else(|| usage(format!("--install: expected <product_id>=<dir>, got {v:?}")))
 }
 
 impl Command {
@@ -258,14 +263,12 @@ impl Command {
                     match a.as_str() {
                         "--cli" | "--basic" => cli = true,
                         "--email" => email = Some(value("--email", &mut rest)?),
-                        "--password" => {
-                            return Err(UsageError("passwords are never taken on the command line; you'll be prompted".into()))
-                        }
-                        other => return Err(UsageError(format!("login: unexpected argument {other:?}"))),
+                        "--password" => return Err(usage("passwords are never taken on the command line; you'll be prompted")),
+                        other => return Err(unexpected("login", other)),
                     }
                 }
                 if email.is_some() && !cli {
-                    return Err(UsageError("--email only applies to `login --cli`".into()));
+                    return Err(usage("--email only applies to `login --cli`"));
                 }
                 Ok(Command::Login { cli, email })
             }
@@ -277,94 +280,54 @@ impl Command {
                     None | Some("list") => AccountsCommand::List { json },
                     Some("default") => AccountsCommand::Default(value("accounts default", &mut rest)?),
                     Some("remove") => AccountsCommand::Remove(value("accounts remove", &mut rest)?),
-                    Some(other) => return Err(UsageError(format!("accounts: unknown action {other:?}"))),
+                    Some(other) => return Err(usage(format!("accounts: unknown action {other:?}"))),
                 };
                 if json && !matches!(cmd, AccountsCommand::List { .. }) {
-                    return Err(UsageError("--json only applies to `accounts list`".into()));
+                    return Err(usage("--json only applies to `accounts list`"));
                 }
                 match rest.next() {
-                    Some(extra) => Err(UsageError(format!("accounts: unexpected argument {extra:?}"))),
+                    Some(extra) => Err(unexpected("accounts", &extra)),
                     None => Ok(Command::Accounts(cmd)),
                 }
             }
-            "games" => {
-                let mut json = false;
-                for a in rest {
-                    match a.as_str() {
-                        "--json" => json = true,
-                        other => return Err(UsageError(format!("games: unexpected argument {other:?}"))),
-                    }
-                }
-                Ok(Command::Games { json })
-            }
-            cmd @ ("library" | "friends") => {
+            cmd @ ("games" | "library" | "friends") => {
                 let (mut account, mut json, mut installs) = (None, false, Vec::new());
                 while let Some(a) = rest.next() {
                     match a.as_str() {
                         "--json" => json = true,
-                        "--account" => account = Some(value("--account", &mut rest)?),
-                        "--install" if cmd == "library" => {
-                            let v = value("--install", &mut rest)?;
-                            let install = v
-                                .split_once('=')
-                                .and_then(|(id, dir)| Some((id.parse::<u32>().ok()?, dir)))
-                                .filter(|(_, dir)| !dir.is_empty())
-                                .map(|(id, dir)| (id, std::path::PathBuf::from(dir)));
-                            installs.push(install.ok_or_else(|| {
-                                UsageError(format!("--install: expected <product_id>=<dir>, got {v:?}"))
-                            })?);
-                        }
-                        other => return Err(UsageError(format!("{cmd}: unexpected argument {other:?}"))),
+                        "--account" if cmd != "games" => account = Some(value("--account", &mut rest)?),
+                        "--install" if cmd == "library" => installs.push(install_arg(value("--install", &mut rest)?)?),
+                        other => return Err(unexpected(cmd, other)),
                     }
                 }
-                Ok(if cmd == "library" {
-                    Command::Library { account, json, installs }
-                } else {
-                    Command::Friends { account, json }
+                Ok(match cmd {
+                    "games" => Command::Games { json },
+                    "library" => Command::Library { account, json, installs },
+                    _ => Command::Friends { account, json },
                 })
             }
             "run" => {
-                let mut run = RunArgs::default();
-                let mut product = None;
+                let (mut product, mut run) = (None, RunArgs::default());
                 while let Some(a) = rest.next() {
                     match a.as_str() {
                         "--account" => run.account = Some(value("--account", &mut rest)?),
                         "--exe" => run.exe = Some(value("--exe", &mut rest)?.into()),
                         "--bind-stub-pipes" => run.bind_stub_pipes = true,
-                        "--" => {
-                            run.game_args = rest.by_ref().collect();
-                        }
-                        p if product.is_none() && !p.starts_with('-') => {
-                            product = Some(p.parse::<u32>().map_err(|_| UsageError(format!("run: {p:?} is not a product id")))?)
-                        }
-                        other => return Err(UsageError(format!("run: unexpected argument {other:?}"))),
+                        "--" => run.game_args = rest.by_ref().collect(),
+                        p if product.is_none() && !p.starts_with('-') => product = Some(product_id("run", p)?),
+                        other => return Err(unexpected("run", other)),
                     }
                 }
-                run.product_id = product.ok_or_else(|| UsageError("run: which product id?".into()))?;
+                run.product_id = need_product("run", product)?;
                 Ok(Command::Run(run))
             }
-            "verify" => {
-                let (mut product, mut dir, mut json) = (None, None, false);
-                while let Some(a) = rest.next() {
-                    match a.as_str() {
-                        "--json" => json = true,
-                        "--dir" => dir = Some(value("--dir", &mut rest)?.into()),
-                        p if product.is_none() && !p.starts_with('-') => {
-                            product =
-                                Some(p.parse::<u32>().map_err(|_| UsageError(format!("verify: {p:?} is not a product id")))?)
-                        }
-                        other => return Err(UsageError(format!("verify: unexpected argument {other:?}"))),
-                    }
-                }
-                let product_id = product.ok_or_else(|| UsageError("verify: which product id?".into()))?;
-                Ok(Command::Verify { product_id, dir, json })
+            cmd @ ("verify" | "uninstall") => {
+                let a = product_args(cmd, rest, false)?;
+                let (product_id, dir, json) = (a.product_id, a.dir, a.json);
+                Ok(if cmd == "verify" { Command::Verify { product_id, dir, json } } else { Command::Uninstall { product_id, dir, json } })
             }
             "install" => Ok(Command::Install(product_args("install", rest, true)?)),
             "update" => Ok(Command::Update(product_args("update", rest, true)?)),
-            "uninstall" => {
-                let a = product_args("uninstall", rest, false)?;
-                Ok(Command::Uninstall { product_id: a.product_id, dir: a.dir, json: a.json })
-            }
             "setup" => Ok(Command::Setup(setup_args(rest)?)),
             _ => Ok(Command::Serve(Cli::parse(args))),
         }

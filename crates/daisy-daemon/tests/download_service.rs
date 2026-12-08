@@ -206,14 +206,19 @@ async fn demux_with_timeout(first: Script, timeout: Duration) -> (DmxClient, Arc
     (DmxClient::plaintext_for_tests("127.0.0.1", port).with_timeout(timeout), seen)
 }
 
+/// A client for `PID` on a fresh demux.
+async fn client(first: Script) -> (DownloadServiceClient, Arc<Mutex<Seen>>) {
+    let (dmx, seen) = demux(first).await;
+    (DownloadServiceClient::new(dmx, account(), PID), seen)
+}
+
 fn paths(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("slices_v3/{}/{:040X}", (b'a' + (i % 20) as u8) as char, i)).collect()
 }
 
 #[tokio::test]
 async fn initializes_with_the_ownership_token_and_batches_url_requests() {
-    let (dmx, seen) = demux(Script::ok()).await;
-    let mut c = DownloadServiceClient::new(dmx, account(), PID);
+    let (mut c, seen) = client(Script::ok()).await;
     let want = paths(45);
     let urls = c.urls(&want).await.unwrap();
     assert_eq!(urls.len(), 45);
@@ -253,17 +258,15 @@ async fn initializes_with_the_ownership_token_and_batches_url_requests() {
 
 #[tokio::test]
 async fn network_id_can_be_left_out() {
-    let (dmx, seen) = demux(Script::ok()).await;
-    let mut c = DownloadServiceClient::new(dmx, account(), PID).with_network_id(NetworkId::None);
-    c.urls(&paths(1)).await.unwrap();
+    let (c, seen) = client(Script::ok()).await;
+    c.with_network_id(NetworkId::None).urls(&paths(1)).await.unwrap();
     assert_eq!(seen.lock().unwrap().inits[0].network_id, None);
 }
 
 #[tokio::test]
 async fn reinitializes_with_a_fresh_token_before_it_expires() {
     // Tokens valid for 60 s: less than the 120 s margin, so every call refreshes first.
-    let (dmx, seen) = demux(Script { token_ttl: 60, ..Script::ok() }).await;
-    let mut c = DownloadServiceClient::new(dmx, account(), PID);
+    let (mut c, seen) = client(Script { token_ttl: 60, ..Script::ok() }).await;
     c.urls(&paths(2)).await.unwrap();
     c.urls(&paths(3)[2..]).await.unwrap();
     let g = seen.lock().unwrap();
@@ -275,12 +278,9 @@ async fn reinitializes_with_a_fresh_token_before_it_expires() {
 
 #[tokio::test]
 async fn reconnects_once_when_demux_drops_the_connection() {
-    let (dmx, seen) = demux(Script { close_after_urls: Some(1), ..Script::ok() }).await;
-    let mut c = DownloadServiceClient::new(dmx, account(), PID);
+    let (mut c, seen) = client(Script { close_after_urls: Some(1), ..Script::ok() }).await;
     c.urls(&paths(1)).await.unwrap();
-    let more = paths(4);
-    let urls = c.urls(&more[1..]).await.unwrap();
-    assert_eq!(urls.len(), 3);
+    assert_eq!(c.urls(&paths(4)[1..]).await.unwrap().len(), 3);
     let g = seen.lock().unwrap();
     assert_eq!(g.connections, 2);
     assert_eq!(g.inits.len(), 2);
@@ -299,9 +299,8 @@ async fn reconnects_once_when_demux_stops_answering() {
 
 #[tokio::test]
 async fn ownership_token_names_the_product_and_url_requests_the_download_id() {
-    let (dmx, seen) = demux(Script::ok()).await;
-    let mut c = DownloadServiceClient::new(dmx, account(), PID).with_download_id(9999);
-    let urls = c.urls(&paths(1)).await.unwrap();
+    let (c, seen) = client(Script::ok()).await;
+    let urls = c.with_download_id(9999).urls(&paths(1)).await.unwrap();
     assert!(urls[0][0].starts_with("http://cdn.test/uplaypc/downloads/9999/"));
     let g = seen.lock().unwrap();
     assert_eq!(g.token_products, vec![Some(PID)]);
@@ -310,8 +309,7 @@ async fn ownership_token_names_the_product_and_url_requests_the_download_id() {
 
 #[tokio::test]
 async fn not_owned_is_reported() {
-    let (dmx, _) = demux(Script { not_owned: true, ..Script::ok() }).await;
-    let mut c = DownloadServiceClient::new(dmx, account(), PID);
+    let (mut c, _) = client(Script { not_owned: true, ..Script::ok() }).await;
     let err = c.urls(&paths(1)).await.unwrap_err();
     assert!(matches!(err, DownloadServiceError::NotOwned { product_id: PID }), "{err:?}");
 }

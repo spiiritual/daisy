@@ -1,19 +1,20 @@
 //! The floating panels: an opaque, draggable, capped-height shell with internal scrolling, and the content of
 //! Friends, Chat, Challenges, Rewards, Achievements, Settings and the game-triggered UNO friend picker.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use daisy_app::data::{fmt_thousands, AvatarTint, ChallengeTab, ChatEntry, Friend, Presence, RewardState, Sender, ThreadKind};
-use daisy_app::state::{Corner, Panel, PinResult};
+use daisy_app::state::{Corner, Panel, PinResult, Settings, Toast, ToastKind, UNO_PRODUCT_ID};
 use gpui::{
-    div, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Div, Entity, Focusable, FontWeight, HighlightStyle,
-    MouseButton, MouseDownEvent, SharedString, Stateful, StyledText, UnderlineStyle, Window,
+    div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, Focusable,
+    FontWeight, HighlightStyle, Hsla, MouseButton, MouseDownEvent, SharedString, Stateful, StyledText, UnderlineStyle,
+    Window,
 };
 
-use super::chrome::corner_icon;
 use super::input::TextInput;
 use super::theme::*;
-use super::{measure, store, DragTarget, Overlay};
+use super::{measure, store, DragTarget, Overlay, STORE_URL};
 
 fn sid(prefix: &str, id: impl std::fmt::Display) -> SharedString {
     SharedString::from(format!("{prefix}-{id}"))
@@ -23,34 +24,85 @@ fn sid(prefix: &str, id: impl std::fmt::Display) -> SharedString {
 fn highlighted(name: &str, query: &str) -> AnyElement {
     let q = query.trim().to_lowercase();
     let lower = name.to_lowercase();
-    match lower.find(&q).filter(|_| !q.is_empty() && lower.len() == name.len()) {
-        Some(i) => StyledText::new(name.to_string())
-            .with_highlights(vec![(
-                i..i + q.len(),
-                HighlightStyle {
-                    color: Some(hex(0xffffff)),
-                    font_weight: Some(FontWeight::SEMIBOLD),
-                    underline: Some(UnderlineStyle { color: Some(acc_a(0.6)), thickness: px(1.), wavy: false }),
-                    ..Default::default()
-                },
-            )])
-            .into_any_element(),
-        None => name.to_string().into_any_element(),
-    }
+    let Some(i) = lower.find(&q).filter(|_| !q.is_empty() && lower.len() == name.len()) else {
+        return name.to_string().into_any_element();
+    };
+    let mark = HighlightStyle {
+        color: Some(hex(0xffffff)),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        underline: Some(UnderlineStyle { color: Some(acc_a(0.6)), thickness: px(1.), wavy: false }),
+        ..Default::default()
+    };
+    StyledText::new(name.to_string()).with_highlights(vec![(i..i + q.len(), mark)]).into_any_element()
 }
 
 /// `.row`: a 46px list row with hover background.
 fn row(id: SharedString) -> Stateful<Div> {
+    hbox(11.).id(id).group("row").min_h(px(46.)).px(px(10.)).rounded(px(6.)).hover(|s| s.bg(wa(0.05)))
+}
+
+/// A panel title.
+fn title(text: impl Into<SharedString>) -> Div {
+    div().text_size(px(15.)).font_weight(W600).child(text.into())
+}
+
+/// `items` under a section label, or nothing when there are none.
+fn section(label: Div, items: Vec<AnyElement>) -> Vec<AnyElement> {
+    if items.is_empty() {
+        return items;
+    }
+    std::iter::once(label.into_any_element()).chain(items).collect()
+}
+
+/// A greyed-out title over a secondary line (locked / hidden things).
+fn dim_lines(title: impl IntoElement, sub: impl IntoElement, color: Hsla) -> Div {
+    vbox().child(t1(title).text_color(color)).child(t2_line(sub))
+}
+
+/// A big figure and its detail over a gold progress bar (Challenges level, Achievements completion).
+fn stat_head(big: String, color: Hsla, spread: bool, detail: String, fraction: f32) -> Div {
+    let line = div().flex().items_baseline().gap(px(8.)).text_size(px(12.5)).text_color(t2());
+    let line = line.child(div().text_size(px(26.)).font_weight(W600).text_color(color).child(big));
     div()
-        .id(id)
-        .group("row")
-        .min_h(px(46.))
-        .flex()
-        .items_center()
-        .gap(px(11.))
-        .px(px(10.))
+        .px(px(8.))
+        .flex_none()
+        .child(line.when(spread, |d| d.child(spacer())).child(detail))
+        .child(div().mt(px(12.)).child(progress(fraction, acc())))
+}
+
+/// The card's padded column (`padding: 18px 12px 12px`).
+fn column() -> Div {
+    vbox().flex_1().min_h_0().pt(px(18.)).px(px(12.))
+}
+
+/// The scrolling part of a panel.
+fn scroll(id: &'static str) -> Stateful<Div> {
+    vbox().id(id).flex_1().min_h_0().overflow_y_scroll().pb(px(12.))
+}
+
+/// A panel body with a full-width footer strip under it.
+fn with_foot(body: Div, foot: impl IntoElement) -> AnyElement {
+    vbox().flex_1().min_h_0().child(body).child(foot).into_any_element()
+}
+
+/// `.foot`: full-width footer strip.
+fn foot() -> Div {
+    let d = div().flex().flex_none().items_center().h(px(40.)).text_size(px(12.)).text_color(t3());
+    d.border_t_1().border_color(hair()).px(px(22.))
+}
+
+/// A Settings row: icon, label, then whatever is added.
+fn set_row(id: &str, ico: Icon, label: &str) -> Stateful<Div> {
+    hbox(12.)
+        .id(sid("set", id))
+        .flex_none()
+        .min_h(px(48.))
+        .px(px(8.))
         .rounded(px(6.))
-        .hover(|s| s.bg(wa(0.05)))
+        .text_size(px(13.))
+        .child(div().text_color(t2()).child(icon(ico, 16.)))
+        .child(label.to_string())
+        .child(spacer())
 }
 
 impl Overlay {
@@ -79,7 +131,7 @@ impl Overlay {
         let pos = self.ui.layout.position(p, self.vp);
         let max_h = p.max_height(self.vp.1);
         let gen = self.panel_gen.get(&p).copied().unwrap_or(0);
-        div()
+        vbox()
             .id(sid("card", p.label()))
             .occlude()
             .absolute()
@@ -92,10 +144,8 @@ impl Overlay {
             .bg(hex(CARD))
             .border_1()
             .border_color(wa(if front { 0.1 } else { 0.08 }))
-            .shadow(if front { front_shadow() } else { surf_shadow() })
+            .shadow(card_shadow(front))
             .overflow_hidden()
-            .flex()
-            .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -115,73 +165,44 @@ impl Overlay {
             .into_any_element()
     }
 
-    /// `.ch`: the drag-handle header row with the panel's ✕.
-    fn header(&self, p: Panel, title: &str, extra: Vec<AnyElement>, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id(sid("ch", p.label()))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .pb(px(14.))
-            .min_h(px(30.))
-            .cursor_grab()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.start_drag(DragTarget::Panel(p), ev.position);
-                    cx.notify();
-                }),
-            )
-            .child(div().text_size(px(15.)).font_weight(W600).child(title.to_string()))
-            .child(spacer())
-            .children(extra)
-            .child(self.close_btn(p, cx))
+    /// A row that drags panel `p` around.
+    fn handle(&self, id: impl Into<ElementId>, p: Panel, cx: &Context<Self>) -> Stateful<Div> {
+        let drag = cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            this.start_drag(DragTarget::Panel(p), ev.position);
+            cx.notify();
+        });
+        div().id(id).flex().flex_none().items_center().cursor_grab().on_mouse_down(MouseButton::Left, drag)
     }
 
-    fn close_btn(&self, p: Panel, cx: &mut Context<Self>) -> impl IntoElement {
+    /// `.ch`: the drag-handle header row with the panel's ✕.
+    fn header(&self, p: Panel, text: &str, extra: Option<AnyElement>, cx: &Context<Self>) -> Stateful<Div> {
+        let close = self.close_btn(p, cx);
+        let d = self.handle(sid("ch", p.label()), p, cx).gap(px(8.)).px(px(8.)).pb(px(14.)).min_h(px(30.));
+        d.child(title(text.to_string())).child(spacer()).children(extra).child(close)
+    }
+
+    fn close_btn(&self, p: Panel, cx: &Context<Self>) -> Stateful<Div> {
         icon_btn(sid("close", p.label()), Icon::X, 15., 28.).mr(px(-4.)).on_click(cx.listener(move |this, _, _, cx| {
             if p == Panel::Picker {
                 this.finish_picker(false, cx);
             } else {
-                this.close_panel(p, cx);
+                this.ui.layout.close_panel(p);
+                cx.notify();
             }
         }))
     }
 
-    /// The card's padded column (`padding: 18px 12px 12px`).
-    fn column() -> Div {
-        div().flex().flex_col().flex_1().min_h_0().pt(px(18.)).px(px(12.))
-    }
-
-    /// The scrolling part of a panel.
-    fn scroll(id: &str) -> Stateful<Div> {
-        div().id(SharedString::from(id.to_string())).flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pb(px(12.))
-    }
-
-    /// `.foot`: full-width footer strip.
-    fn foot() -> Div {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(40.))
-            .text_size(px(12.))
-            .text_color(t3())
-            .border_t_1()
-            .border_color(hair())
-            .px(px(22.))
+    /// The current game's title, shown in a panel header.
+    fn game_label(&self) -> Option<AnyElement> {
+        let game = self.ui.data.game_title.clone()?;
+        Some(div().text_size(px(12.5)).text_color(t3()).child(game).into_any_element())
     }
 
     /// `.field`: a 34px input pill with a leading icon.
     fn field(&self, lead: Icon, input: &Entity<TextInput>, trailing: Option<AnyElement>, window: &Window, cx: &Context<Self>) -> Div {
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
-        div()
-            .flex()
+        hbox(9.)
             .flex_none()
-            .items_center()
-            .gap(px(9.))
             .h(px(34.))
             .mx(px(2.))
             .mb(px(8.))
@@ -198,32 +219,17 @@ impl Overlay {
             .children(trailing)
     }
 
-    fn invite_button(&self, friend_id: &str, cx: &mut Context<Self>) -> AnyElement {
+    fn invite_button(&self, friend_id: &str, cx: &Context<Self>) -> Stateful<Div> {
+        let small = |b: Stateful<Div>| b.h(px(26.)).px(px(11.)).text_size(px(12.));
         if self.ui.invite_pending(friend_id) {
-            btn(sid("inviting", friend_id), Btn::Disabled)
-                .h(px(26.))
-                .px(px(11.))
-                .text_size(px(12.))
-                .child(spinner(11.))
-                .child("Inviting")
-                .into_any_element()
+            small(btn(sid("inviting", friend_id), Btn::Disabled)).child(spinner(11.)).child("Inviting")
         } else if self.ui.invited.contains(friend_id) {
-            btn(sid("invited", friend_id), Btn::Ok)
-                .h(px(26.))
-                .px(px(11.))
-                .text_size(px(12.))
-                .child(icon_w(Icon::Check, 12., 2.2))
-                .child("Invited")
-                .into_any_element()
+            small(btn(sid("invited", friend_id), Btn::Ok)).child(icon_w(Icon::Check, 12., 2.2)).child("Invited")
         } else {
             let id = friend_id.to_string();
-            btn(sid("invite", friend_id), Btn::Quiet)
-                .h(px(26.))
-                .px(px(11.))
-                .text_size(px(12.))
+            small(btn(sid("invite", friend_id), Btn::Quiet))
                 .child("Invite")
-                .on_click(cx.listener(move |this, _, _, cx| this.invite_friend(&id, cx)))
-                .into_any_element()
+                .on_click(cx.listener(move |this, _, _, cx| this.act(|ui| ui.invite_friend(&id), cx)))
         }
     }
 
@@ -233,6 +239,8 @@ impl Overlay {
         let reachable = f.presence != Presence::Offline;
         let keep = self.ui.invited.contains(&f.id);
         let fid = f.id.clone();
+        let dm = icon_btn(sid("dm", &f.id), Icon::Chat, 14., 26.)
+            .on_click(cx.listener(move |this, _, window, cx| this.open_thread_for(&fid, window, cx)));
         row(sid("fr", &f.id))
             .when(!reachable, |d| d.opacity(0.45))
             .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f), self.pic(&f.id)))
@@ -240,14 +248,9 @@ impl Overlay {
             .child(spacer())
             .when(reachable, |d| {
                 d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
+                    hbox(6.)
                         .when(!keep, |d| d.opacity(0.).group_hover("row", |s| s.opacity(1.)))
-                        .child(icon_btn(sid("dm", &f.id), Icon::Chat, 14., 26.).on_click(cx.listener(
-                            move |this, _, window, cx| this.open_thread_for(&fid, window, cx),
-                        )))
+                        .child(dm)
                         .child(self.invite_button(&f.id, cx)),
                 )
             })
@@ -258,7 +261,6 @@ impl Overlay {
         let query = self.inputs.friend_search.read(cx).text().to_string();
         let add_open = self.ui.add_open;
         let add_btn = btn("add-toggle", Btn::Quiet)
-            .h(px(28.))
             .pl(px(8.))
             .pr(px(11.))
             .gap(px(5.))
@@ -292,60 +294,34 @@ impl Overlay {
         // Pending squad invite.
         let invite = self.ui.data.invite.clone().and_then(|inv| {
             let f = self.ui.data.friend(&inv.from)?.clone();
-            let acts: AnyElement = if inv.joining {
+            let acts = if inv.joining {
                 tag(true).child(spinner(12.)).child("Joining squad…")
-                    .into_any_element()
             } else {
+                let accept = btn("accept-invite", Btn::White).child("Accept");
+                let decline = btn("decline-invite", Btn::Quiet).child("Decline");
                 div()
                     .flex()
                     .gap(px(6.))
-                    .child(btn("accept-invite", Btn::White).child("Accept").on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx))))
-                    .child(btn("decline-invite", Btn::Quiet).child("Decline").on_click(cx.listener(|this, _, _, cx| this.decline_invite(cx))))
-                    .into_any_element()
+                    .child(accept.on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx))))
+                    .child(decline.on_click(cx.listener(|this, _, _, cx| this.decline_invite(cx))))
             };
-            Some(
-                div()
-                    .flex_none()
-                    .mx(px(2.))
-                    .mb(px(4.))
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .map(|d| {
-                        if inv.joining {
-                            d.bg(acc_a(0.06)).border_color(acc_a(0.35))
-                        } else {
-                            d.bg(wa(0.035)).border_color(hair())
-                        }
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(11.))
-                            .child(avatar(&f.name, f.tint, 32., None, hex(CARD), self.pic(&f.id)))
-                            .child(two_lines(
-                                div()
-                                    .flex()
-                                    .gap(px(4.))
-                                    .child(f.name.clone())
-                                    .child(div().text_color(t2()).font_weight(gpui::FontWeight::NORMAL).child("invited you")),
-                                inv.detail.clone(),
-                            )),
-                    )
-                    .child(div().mt(px(12.)).pl(px(43.)).child(acts)),
-            )
+            let who = div()
+                .flex()
+                .gap(px(4.))
+                .child(f.name.clone())
+                .child(div().text_color(t2()).font_weight(FontWeight::NORMAL).child("invited you"));
+            let (bg, ring) = if inv.joining { (acc_a(0.06), acc_a(0.35)) } else { (wa(0.035), hair()) };
+            let card = div().flex_none().mx(px(2.)).mb(px(4.)).p(px(12.)).rounded(px(8.)).border_1().bg(bg).border_color(ring);
+            let head = hbox(11.).child(avatar(&f.name, f.tint, 32., None, hex(CARD), self.pic(&f.id)));
+            Some(card.child(head.child(two_lines(who, inv.detail.clone()))).child(div().mt(px(12.)).pl(px(43.)).child(acts)))
         });
 
         // Friend requests (collapsible).
         let req_open = self.ui.requests_open;
         let requests = (!self.ui.data.requests.is_empty()).then(|| {
-            let toggle = div()
+            let toggle = hbox(8.)
                 .id("req-toggle")
-                .flex()
                 .flex_none()
-                .items_center()
-                .gap(px(8.))
                 .h(px(36.))
                 .px(px(10.))
                 .mt(px(6.))
@@ -362,37 +338,26 @@ impl Overlay {
                     this.ui.requests_open = !this.ui.requests_open;
                     cx.notify();
                 }));
-            let pending: Vec<bool> = self.ui.data.requests.iter().map(|r| self.ui.request_pending(&r.id)).collect();
-            let rows = self.ui.data.requests.clone().into_iter().zip(pending).filter(|_| req_open).map(|(r, busy)| {
+            let rows = self.ui.data.requests.iter().filter(|_| req_open).map(|r| {
                 let (a, b) = (r.id.clone(), r.id.clone());
+                let decline = icon_btn(sid("req-decline", &r.id), Icon::X, 13., 26.).bg(wa(0.05));
+                let accept = icon_btn(sid("req-accept", &r.id), Icon::Check, 13., 26.).bg(wa(0.05)).text_color(hex(0xffffff));
                 row(sid("req", &r.id))
                     .flex_none()
                     // Waiting for Ubisoft: dimmed (a second click is ignored).
-                    .when(busy, |d| d.opacity(0.5))
+                    .when(self.ui.request_pending(&r.id), |d| d.opacity(0.5))
                     .child(avatar(&r.name, r.tint, 30., None, hex(CARD), self.pic(&r.id)))
                     .child(two_lines(r.name.clone(), r.sub.clone()))
                     .child(spacer())
-                    .child(
-                        icon_btn(sid("req-decline", &r.id), Icon::X, 13., 26.)
-                            .bg(wa(0.05))
-                            .on_click(cx.listener(move |this, _, _, cx| this.decline_request(&a, cx))),
-                    )
-                    .child(
-                        icon_btn(sid("req-accept", &r.id), Icon::Check, 13., 26.)
-                            .bg(wa(0.05))
-                            .text_color(hex(0xffffff))
-                            .on_click(cx.listener(move |this, _, _, cx| this.accept_request(&b, cx))),
-                    )
+                    .child(decline.on_click(cx.listener(move |this, _, _, cx| this.act(|ui| ui.decline_request(&a), cx))))
+                    .child(accept.on_click(cx.listener(move |this, _, _, cx| this.act(|ui| ui.accept_request(&b), cx))))
             });
-            div().flex().flex_col().flex_none().child(toggle).children(rows)
+            vbox().flex_none().child(toggle).children(rows)
         });
 
         let sent = self.ui.data.sent_requests.iter().map(|n| {
-            div()
-                .flex()
+            hbox(8.)
                 .flex_none()
-                .items_center()
-                .gap(px(8.))
                 .h(px(30.))
                 .px(px(10.))
                 .text_size(px(12.))
@@ -403,74 +368,48 @@ impl Overlay {
         });
 
         // The scrolling list.
-        let groups = self.ui.friend_groups(&query);
-        let mut list: Vec<AnyElement> = Vec::new();
-        for (label, friends) in groups.iter() {
-            if friends.is_empty() {
-                continue;
-            }
-            list.push(sec(format!("{label} · {}", friends.len())).into_any_element());
-            for f in friends {
-                list.push(self.friend_row(f, &query, cx));
-            }
+        let mut items = Vec::new();
+        for (label, friends) in self.ui.friend_groups(&query).iter() {
+            let rows = friends.iter().map(|f| self.friend_row(f, &query, cx)).collect();
+            items.extend(section(sec(format!("{label} · {}", friends.len())), rows));
         }
-        if list.is_empty() && !query.trim().is_empty() {
-            list.push(
-                div()
-                    .flex()
-                    .justify_center()
-                    .my(px(24.))
-                    .text_size(px(11.5))
-                    .text_color(t3())
-                    .child(format!("No friends match “{}”", query.trim()))
-                    .into_any_element(),
-            );
+        if items.is_empty() && !query.trim().is_empty() {
+            let none = div().flex().justify_center().my(px(24.)).text_size(px(11.5)).text_color(t3());
+            items.push(none.child(format!("No friends match “{}”", query.trim())).into_any_element());
         }
+        let list = vbox().id("fr-list").flex_1().min_h(px(96.)).overflow_y_scroll().mx(px(-12.)).px(px(12.)).pb(px(12.));
 
-        Self::column()
-            .child(self.header(Panel::Friends, "Friends", vec![add_btn.into_any_element()], cx))
+        column()
+            .child(self.header(Panel::Friends, "Friends", Some(add_btn.into_any_element()), cx))
             .children(add_field)
             .child(search)
             .children(invite)
             .children(requests)
             .children(sent)
-            .child(
-                div()
-                    .id("fr-list")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(96.))
-                    .overflow_y_scroll()
-                    .mx(px(-12.))
-                    .px(px(12.))
-                    .pb(px(12.))
-                    .children(list),
-            )
+            .child(list.children(items))
             .into_any_element()
     }
 
     // ===================================================================== Chat
 
-    fn thread_avatar(&self, kind: &ThreadKind, size: f32, ring: gpui::Hsla) -> AnyElement {
+    fn thread_avatar(&self, kind: &ThreadKind, size: f32, ring: Hsla) -> Div {
+        let person = |id: &str, size, presence: bool| match self.ui.data.friend(id) {
+            Some(f) => avatar(&f.name, f.tint, size, presence.then_some(f.presence), ring, self.pic(&f.id)),
+            None => avatar("?", AvatarTint::Steel, size, None, ring, self.pic(id)),
+        };
         match kind {
-            ThreadKind::Direct(fid) => match self.ui.data.friend(fid) {
-                Some(f) => avatar(&f.name, f.tint, size, Some(f.presence), ring, self.pic(&f.id)).into_any_element(),
-                None => avatar("?", AvatarTint::Steel, size, None, ring, self.pic(fid)).into_any_element(),
-            },
+            ThreadKind::Direct(fid) => person(fid, size, true),
             ThreadKind::Group(ids) => {
-                let a = ids.first().and_then(|i| self.ui.data.friend(i));
-                let b = ids.get(1).and_then(|i| self.ui.data.friend(i));
-                let mini = |f: Option<&Friend>| {
-                    f.map_or_else(|| avatar("?", AvatarTint::Steel, 22., None, ring, None), |f| avatar(&f.name, f.tint, 22., None, ring, self.pic(&f.id)))
+                let mini = |i: usize| match ids.get(i) {
+                    Some(id) if self.ui.data.friend(id).is_some() => person(id, 22., false),
+                    _ => avatar("?", AvatarTint::Steel, 22., None, ring, None),
                 };
                 div()
                     .relative()
                     .flex_none()
                     .size(px(32.))
-                    .child(mini(a).absolute().left_0().top_0())
-                    .child(div().absolute().right(px(-2.)).bottom(px(-2.)).p(px(2.)).rounded(px(6.)).bg(ring).child(mini(b)))
-                    .into_any_element()
+                    .child(mini(0).absolute().left_0().top_0())
+                    .child(div().absolute().right(px(-2.)).bottom(px(-2.)).p(px(2.)).rounded(px(6.)).bg(ring).child(mini(1)))
             }
         }
     }
@@ -494,58 +433,35 @@ impl Overlay {
                 None => (String::new(), String::new()),
             };
             let id = t.id.clone();
-            let ring = if sel { hex(0x1d1f22) } else { hex(CARD) };
-            div()
+            let name = div()
+                .text_size(px(13.5))
+                .font_weight(if unread { W600 } else { W500 })
+                .when(unread, |d| d.text_color(hex(0xffffff)))
+                .truncate()
+                .child(t.name.clone());
+            let top = div().flex().items_baseline().gap(px(8.)).child(name).child(
+                div().ml_auto().text_size(px(11.)).text_color(t3()).whitespace_nowrap().child(time),
+            );
+            let bottom = hbox(8.)
+                .mt(px(2.))
+                .text_size(px(12.))
+                .text_color(if unread { wa(0.8) } else { t2() })
+                .child(div().flex_1().min_w_0().truncate().child(preview))
+                .when(unread, |d| d.child(div().size(px(7.)).flex_none().rounded_full().bg(acc())));
+            hbox(11.)
                 .id(sid("conv", &t.id))
-                .flex()
                 .flex_none()
-                .items_center()
-                .gap(px(11.))
                 .h(px(56.))
                 .px(px(10.))
                 .rounded(px(6.))
                 .cursor_pointer()
                 .map(|d| if sel { d.bg(wa(0.065)) } else { d.hover(|s| s.bg(wa(0.035))) })
-                .child(self.thread_avatar(&t.kind, 32., ring))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_weight(if unread { W600 } else { W500 })
-                                        .when(unread, |d| d.text_color(hex(0xffffff)))
-                                        .truncate()
-                                        .child(t.name.clone()),
-                                )
-                                .child(div().ml_auto().text_size(px(11.)).text_color(t3()).whitespace_nowrap().child(time)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .mt(px(2.))
-                                .text_size(px(12.))
-                                .text_color(if unread { wa(0.8) } else { t2() })
-                                .child(div().flex_1().min_w_0().truncate().child(preview))
-                                .when(unread, |d| d.child(div().size(px(7.)).flex_none().rounded_full().bg(acc()))),
-                        ),
-                )
+                .child(self.thread_avatar(&t.kind, 32., if sel { hex(0x1d1f22) } else { hex(CARD) }))
+                .child(vbox().flex_1().min_w_0().child(top).child(bottom))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_thread(&id, window, cx)))
         });
 
-        let conv_col = div()
-            .flex()
-            .flex_col()
+        let conv_col = vbox()
             .flex_none()
             .w(px(262.))
             .border_r_1()
@@ -553,178 +469,109 @@ impl Overlay {
             .pt(px(18.))
             .px(px(10.))
             .pb(px(10.))
-            .child(
-                div()
-                    .id("ch-Chat")
-                    .flex()
-                    .items_center()
-                    .px(px(8.))
-                    .pb(px(12.))
-                    .min_h(px(30.))
-                    .cursor_grab()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            this.start_drag(DragTarget::Panel(Panel::Chat), ev.position);
-                            cx.notify();
-                        }),
-                    )
-                    .child(div().text_size(px(15.)).font_weight(W600).child("Chat")),
-            )
-            .child(div().id("conv-list").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().children(convs));
+            .child(self.handle("ch-Chat", Panel::Chat, cx).px(px(8.)).pb(px(12.)).min_h(px(30.)).child(title("Chat")))
+            .child(vbox().id("conv-list").flex_1().min_h_0().overflow_y_scroll().children(convs));
 
         let Some(t) = self.ui.data.thread(&active).cloned() else {
             return div().flex().flex_1().child(conv_col).into_any_element();
         };
-        let direct = match &t.kind {
-            ThreadKind::Direct(fid) => self.ui.data.friend(fid).cloned(),
-            ThreadKind::Group(_) => None,
-        };
-        let status = match (&direct, &t.kind) {
-            (Some(f), _) => f.status.clone(),
-            (None, ThreadKind::Group(ids)) => {
+        let (status, head_action) = match &t.kind {
+            ThreadKind::Direct(fid) => match self.ui.data.friend(fid) {
+                Some(f) => (f.status.clone(), self.invite_button(&f.id, cx).into_any_element()),
+                None => (String::new(), div().into_any_element()),
+            },
+            ThreadKind::Group(ids) => {
                 let names: Vec<String> = ids.iter().filter_map(|i| self.ui.data.friend(i)).map(|f| f.name.clone()).collect();
-                format!("{} and you", names.join(", "))
+                let members = tag(false).child(format!("{} members", ids.len() + 1));
+                (format!("{} and you", names.join(", ")), members.into_any_element())
             }
-            _ => String::new(),
         };
-        let head_action: AnyElement = match (&direct, &t.kind) {
-            (Some(f), _) => self.invite_button(&f.id, cx),
-            (None, ThreadKind::Group(ids)) => tag(false).child(format!("{} members", ids.len() + 1)).into_any_element(),
-            _ => div().into_any_element(),
-        };
-        let thread_head = div()
-            .id("thh")
-            .flex()
-            .flex_none()
-            .items_center()
+        let close = self.close_btn(Panel::Chat, cx);
+        let thread_head = self
+            .handle("thh", Panel::Chat, cx)
             .gap(px(12.))
             .h(px(66.))
             .pl(px(20.))
             .pr(px(14.))
             .border_b_1()
             .border_color(hair())
-            .cursor_grab()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    this.start_drag(DragTarget::Panel(Panel::Chat), ev.position);
-                    cx.notify();
-                }),
-            )
             .child(self.thread_avatar(&t.kind, 34., hex(CARD)))
             .child(two_lines(t.name.clone(), status))
             .child(spacer())
             .child(head_action)
-            .child(div().ml(px(-4.)).child(self.close_btn(Panel::Chat, cx)));
+            .child(div().ml(px(-4.)).child(close));
 
         // Messages.
-        let mut msgs: Vec<AnyElement> = vec![div()
-            .mt_auto()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .text_size(px(11.))
-            .text_color(t3())
-            .child(div().flex_1().h(px(1.)).bg(hair()))
-            .child("Today")
-            .child(div().flex_1().h(px(1.)).bg(hair()))
-            .into_any_element()];
-        let me_name = self.ui.data.self_name.clone();
-        let mut prev: Option<(Sender, String)> = None;
+        let rule = || div().flex_1().h(px(1.)).bg(hair());
+        let today = hbox(12.).mt_auto().text_size(px(11.)).text_color(t3()).child(rule()).child("Today").child(rule());
+        let mut msgs: Vec<AnyElement> = vec![today.into_any_element()];
+        let mut prev: Option<(&Sender, &String)> = None;
         for (i, e) in t.entries.iter().enumerate() {
             match e {
                 ChatEntry::Invite { from, detail } => {
                     prev = None;
-                    let Some(f) = self.ui.data.friend(from).cloned() else { continue };
+                    let Some(f) = self.ui.data.friend(from) else { continue };
                     let live = self.ui.data.invite.as_ref().is_some_and(|inv| inv.from == *from && !inv.joining);
+                    let action = if live {
+                        let accept = btn(sid("ev-accept", i), Btn::White).h(px(26.)).text_size(px(12.)).child("Accept");
+                        accept.on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx))).into_any_element()
+                    } else {
+                        tag(false).child("Expired").into_any_element()
+                    };
+                    let card = hbox(12.).ml(px(39.)).py(px(10.)).px(px(12.)).max_w(px(360.)).rounded(px(8.));
+                    let card = card.bg(wa(0.035)).border_1().border_color(hair());
                     msgs.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .ml(px(39.))
-                            .py(px(10.))
-                            .px(px(12.))
-                            .max_w(px(360.))
-                            .rounded(px(8.))
-                            .bg(wa(0.035))
-                            .border_1()
-                            .border_color(hair())
-                            .child(avatar(&f.name, f.tint, 28., None, hex(CARD), self.pic(&f.id)))
+                        card.child(avatar(&f.name, f.tint, 28., None, hex(CARD), self.pic(&f.id)))
                             .child(div().flex_1().child(two_lines("Squad invite", detail.clone())))
-                            .child(if live {
-                                btn(sid("ev-accept", i), Btn::White)
-                                    .h(px(26.))
-                                    .text_size(px(12.))
-                                    .child("Accept")
-                                    .on_click(cx.listener(|this, _, _, cx| this.accept_invite(cx)))
-                                    .into_any_element()
-                            } else {
-                                tag(false).child("Expired").into_any_element()
-                            })
+                            .child(action)
                             .into_any_element(),
                     );
                 }
                 ChatEntry::Message { from, time, text } => {
-                    let cont = prev.as_ref().is_some_and(|(s, t)| s == from && t == time);
+                    let cont = prev.is_some_and(|(s, at)| s == from && at == time);
                     let (name, tint, pic) = match from {
-                        Sender::Me => (me_name.clone(), AvatarTint::Me, self.self_pic()),
-                        Sender::Friend(id) => {
-                            let (name, tint) = self.ui.data.friend(id).map_or(("?".into(), AvatarTint::Steel), |f| (f.name.clone(), f.tint));
-                            (name, tint, self.pic(id))
-                        }
+                        Sender::Me => (self.ui.data.self_name.clone(), AvatarTint::Me, self.self_pic()),
+                        Sender::Friend(id) => match self.ui.data.friend(id) {
+                            Some(f) => (f.name.clone(), f.tint, self.pic(id)),
+                            None => ("?".into(), AvatarTint::Steel, self.pic(id)),
+                        },
                     };
+                    let lead = if cont { div().w(px(28.)).flex_none() } else { avatar(&name, tint, 28., None, hex(CARD), pic).mt(px(2.)) };
+                    let byline = div().flex().items_baseline().gap(px(7.)).text_size(px(12.5)).font_weight(W550);
+                    let stamp = div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t3()).child(time.clone());
+                    let body = div().mt(px(2.)).text_size(px(13.5)).line_height(relative(1.5)).text_color(wa(0.86));
                     msgs.push(
                         div()
                             .flex()
                             .gap(px(11.))
                             .when(cont, |d| d.mt(px(-12.)))
-                            .child(if cont {
-                                div().w(px(28.)).flex_none()
-                            } else {
-                                avatar(&name, tint, 28., None, hex(CARD), pic).mt(px(2.))
-                            })
+                            .child(lead)
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                vbox()
                                     .min_w_0()
-                                    .when(!cont, |d| {
-                                        d.child(
-                                            div()
-                                                .flex()
-                                                .items_baseline()
-                                                .gap(px(7.))
-                                                .text_size(px(12.5))
-                                                .font_weight(W550)
-                                                .child(name.clone())
-                                                .child(div().text_size(px(11.5)).font_weight(gpui::FontWeight::NORMAL).text_color(t3()).child(time.clone())),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .mt(px(2.))
-                                            .text_size(px(13.5))
-                                            .line_height(gpui::relative(1.5))
-                                            .text_color(wa(0.86))
-                                            .child(text.clone()),
-                                    ),
+                                    .when(!cont, |d| d.child(byline.child(name.clone()).child(stamp)))
+                                    .child(body.child(text.clone())),
                             )
                             .into_any_element(),
                     );
-                    prev = Some((from.clone(), time.clone()));
+                    prev = Some((from, time));
                 }
             }
         }
 
         let has_text = !self.inputs.composer.read(cx).text().trim().is_empty();
         let composer_focused = self.inputs.composer.read(cx).focus_handle(cx).is_focused(window);
-        let composer = div()
-            .flex()
+        let send = center()
+            .id("send")
+            .size(px(30.))
             .flex_none()
-            .items_center()
-            .gap(px(10.))
+            .rounded(px(4.))
+            .when(has_text, |d| d.bg(hex(0xEDEDEF)).text_color(hex(0x111111)).cursor_pointer())
+            .when(!has_text, |d| d.bg(wa(0.07)).text_color(t3()))
+            .child(icon_w(Icon::Send, 14., 2.))
+            .on_click(cx.listener(|this, _, _, cx| this.send_message(cx)));
+        let composer = hbox(10.)
+            .flex_none()
             .mt(px(8.))
             .mx(px(14.))
             .mb(px(14.))
@@ -738,25 +585,8 @@ impl Overlay {
             .text_size(px(13.5))
             .child(self.inputs.composer.clone())
             .child(div().text_size(px(11.)).text_color(t3()).whitespace_nowrap().child("Enter to send"))
-            .child(
-                div()
-                    .id("send")
-                    .size(px(30.))
-                    .flex_none()
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .map(|d| {
-                        if has_text {
-                            d.bg(hex(0xEDEDEF)).text_color(hex(0x111111)).cursor_pointer()
-                        } else {
-                            d.bg(wa(0.07)).text_color(t3())
-                        }
-                    })
-                    .child(icon_w(Icon::Send, 14., 2.))
-                    .on_click(cx.listener(|this, _, _, cx| this.send_message(cx))),
-            );
+            .child(send);
+        let messages = vbox().id("msgs").track_scroll(&self.chat_scroll).flex_1().min_h_0().overflow_y_scroll();
 
         div()
             .flex()
@@ -764,27 +594,11 @@ impl Overlay {
             .min_h_0()
             .child(conv_col)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                vbox()
                     .flex_1()
                     .min_w_0()
                     .child(thread_head)
-                    .child(
-                        div()
-                            .id("msgs")
-                            .track_scroll(&self.chat_scroll)
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .gap(px(14.))
-                            .pt(px(16.))
-                            .px(px(20.))
-                            .pb(px(6.))
-                            .children(msgs),
-                    )
+                    .child(messages.gap(px(14.)).pt(px(16.)).px(px(20.)).pb(px(6.)).children(msgs))
                     .child(composer),
             )
             .into_any_element()
@@ -795,162 +609,90 @@ impl Overlay {
     fn challenges(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let ch = &self.ui.data.challenges;
         let tab = self.ui.challenge_tab;
-        let game = self.ui.data.game_title.clone();
         let level_frac = if ch.xp_next == 0 { 1.0 } else { ch.xp as f32 / ch.xp_next as f32 };
-        let level = div()
-            .px(px(8.))
-            .pb(px(2.))
-            .flex_none()
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(8.))
-                    .text_size(px(12.5))
-                    .text_color(t2())
-                    .child(div().text_size(px(26.)).font_weight(W600).text_color(fg_hi()).child(format!("Level {}", ch.level)))
-                    .child(spacer())
-                    .child(format!("{} / {} XP", fmt_thousands(ch.xp), fmt_thousands(ch.xp_next))),
-            )
-            .child(div().mt(px(12.)).child(progress(level_frac, acc())));
+        let xp = format!("{} / {} XP", fmt_thousands(ch.xp), fmt_thousands(ch.xp_next));
+        let level = stat_head(format!("Level {}", ch.level), fg_hi(), true, xp, level_frac).pb(px(2.));
 
-        let seg = div()
-            .flex()
-            .flex_none()
-            .mt(px(18.))
-            .mx(px(2.))
-            .mb(px(6.))
-            .p(px(3.))
-            .rounded(px(6.))
-            .bg(wa(0.04))
-            .children(ChallengeTab::ALL.map(|t| {
-                let a = t == tab;
-                div()
-                    .id(sid("chtab", t.label()))
-                    .flex_1()
-                    .h(px(28.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.5))
-                    .font_weight(W500)
-                    .cursor_pointer()
-                    .map(|d| if a { d.bg(wa(0.09)).text_color(fg_hi()) } else { d.text_color(t2()).hover(|s| s.text_color(hex(0xffffff))) })
-                    .child(t.label())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ui.challenge_tab = t;
-                        cx.notify();
-                    }))
-            }));
+        let seg = div().flex().flex_none().mt(px(18.)).mx(px(2.)).mb(px(6.)).p(px(3.)).rounded(px(6.)).bg(wa(0.04));
+        let seg = seg.children(ChallengeTab::ALL.map(|t| {
+            center()
+                .id(sid("chtab", t.label()))
+                .flex_1()
+                .h(px(28.))
+                .rounded(px(4.))
+                .text_size(px(12.5))
+                .font_weight(W500)
+                .cursor_pointer()
+                .when(t == tab, |d| d.bg(wa(0.09)).text_color(fg_hi()))
+                .when(t != tab, |d| d.text_color(t2()).hover(|s| s.text_color(hex(0xffffff))))
+                .child(t.label())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ui.challenge_tab = t;
+                    cx.notify();
+                }))
+        }));
 
-        let items: Vec<AnyElement> = ch
+        let items: Vec<_> = ch
             .tab(tab)
             .iter()
             .map(|c| {
                 let done = c.done();
                 let pinned = self.ui.pins.contains(&c.id);
                 let id = c.id.clone();
-                let right: AnyElement = if done {
-                    tag(true).child(icon_w(Icon::Check, 11., 2.4)).child("Done").into_any_element()
+                let right = if done {
+                    tag(true).child(icon_w(Icon::Check, 11., 2.4)).child("Done")
                 } else {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(div().text_size(px(12.)).text_color(t2()).child(format!("{} / {}", fmt_thousands(c.current), fmt_thousands(c.target))))
-                        .child(
-                            div()
-                                .id(sid("pin", &c.id))
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .map(|d| {
-                                    if pinned {
-                                        d.text_color(acc()).bg(acc_a(0.12))
-                                    } else {
-                                        d.text_color(wa(0.3)).hover(|s| s.text_color(hex(0xffffff)).bg(wa(0.06)))
-                                    }
-                                })
-                                .child(icon(Icon::Pin, 13.))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.ui.toggle_pin(&id) == PinResult::Full {
-                                        tracing::debug!("pin limit reached");
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .into_any_element()
+                    let pin = center()
+                        .id(sid("pin", &c.id))
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .map(|d| {
+                            if pinned {
+                                d.text_color(acc()).bg(acc_a(0.12))
+                            } else {
+                                d.text_color(wa(0.3)).hover(|s| s.text_color(hex(0xffffff)).bg(wa(0.06)))
+                            }
+                        })
+                        .child(icon(Icon::Pin, 13.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.ui.toggle_pin(&id) == PinResult::Full {
+                                tracing::debug!("pin limit reached");
+                            }
+                            cx.notify();
+                        }));
+                    let progress = format!("{} / {}", fmt_thousands(c.current), fmt_thousands(c.target));
+                    hbox(10.).child(div().text_size(px(12.)).text_color(t2()).child(progress)).child(pin)
                 };
-                let mut meta: Vec<AnyElement> = vec![div()
-                    .text_color(t2())
-                    .child(if done { format!("+{} XP earned", fmt_thousands(c.xp)) } else { format!("+{} XP", fmt_thousands(c.xp)) })
-                    .into_any_element()];
+                let xp = fmt_thousands(c.xp);
+                let mut meta = vec![div().text_color(t2()).child(if done { format!("+{xp} XP earned") } else { format!("+{xp} XP") })];
                 if pinned {
-                    meta.push(div().child("·").into_any_element());
-                    meta.push(div().text_color(acc()).child("Pinned to HUD").into_any_element());
+                    meta.extend([div().child("·"), div().text_color(acc()).child("Pinned to HUD")]);
                 }
                 if let Some(m) = &c.meta {
-                    meta.push(div().child("·").into_any_element());
-                    meta.push(div().child(m.clone()).into_any_element());
+                    meta.extend([div().child("·"), div().child(m.clone())]);
                 }
+                let name = t1(c.title.clone()).flex_1().when(done, |d| d.text_color(t2()));
                 div()
                     .id(sid("cl", &c.id))
                     .flex_none()
-                    .pt(px(11.))
-                    .pb(px(11.))
+                    .py(px(11.))
                     .pl(px(10.))
                     .pr(px(8.))
                     .rounded(px(6.))
                     .hover(|s| s.bg(wa(0.035)))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(13.5))
-                                    .font_weight(W500)
-                                    .when(done, |d| d.text_color(t2()))
-                                    .child(c.title.clone()),
-                            )
-                            .child(right),
-                    )
+                    .child(hbox(10.).child(name).child(right))
                     .child(div().mt(px(9.)).child(progress(c.fraction(), if pinned || done { acc() } else { wa(0.82) })))
-                    .child(div().flex().items_center().gap(px(7.)).mt(px(7.)).text_size(px(11.5)).text_color(t3()).children(meta))
-                    .into_any_element()
+                    .child(hbox(7.).mt(px(7.)).text_size(px(11.5)).text_color(t3()).children(meta))
             })
             .collect();
 
-        let mut extra = Vec::new();
-        if let Some(g) = &game {
-            extra.push(div().text_size(px(12.5)).text_color(t3()).child(g.clone()).into_any_element());
-        }
+        let limited = (tab == ChallengeTab::Limited).then(|| sec(ch.limited_ends_short.clone()).mt(px(8.)).child(div()));
         let footer = ch.footer(tab).to_string();
-        let ends_short = ch.limited_ends_short.clone();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                Self::column()
-                    .child(self.header(Panel::Challenges, "Challenges", extra, cx))
-                    .child(
-                        Self::scroll("ch-body")
-                            .child(level)
-                            .child(seg)
-                            .when(tab == ChallengeTab::Limited, |d| d.child(sec(ends_short).mt(px(8.)).child(div())))
-                            .children(items),
-                    ),
-            )
-            .child(Self::foot().child(footer))
-            .into_any_element()
+        let body = column()
+            .child(self.header(Panel::Challenges, "Challenges", self.game_label(), cx))
+            .child(scroll("ch-body").child(level).child(seg).children(limited).children(items));
+        with_foot(body, foot().child(footer))
     }
 
     // ===================================================================== Rewards
@@ -958,18 +700,15 @@ impl Overlay {
     fn rewards(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let units = self.ui.data.units;
         let rewards = self.ui.data.rewards.clone();
-        let get_units = div()
+        let get_units = hbox(5.)
             .id("get-units")
-            .flex()
-            .items_center()
-            .gap(px(5.))
             .text_size(px(12.5))
             .text_color(t3())
             .cursor_pointer()
             .hover(|s| s.text_color(wa(0.8)))
             .child("Get Units")
             .child(icon(Icon::Ext, 12.))
-            .on_click(cx.listener(|this, _, _, cx| this.open_store(cx)));
+            .on_click(cx.listener(|_, _, _, cx| cx.open_url(STORE_URL)));
 
         let balance = div()
             .flex()
@@ -980,95 +719,68 @@ impl Overlay {
             .pt(px(2.))
             .pb(px(4.))
             .child(div().text_color(acc()).mb(px(6.)).child(icon_w(Icon::Units, 26., 1.5)))
-            .child(div().text_size(px(30.)).font_weight(W600).line_height(gpui::relative(1.2)).child(fmt_thousands(units)))
+            .child(div().text_size(px(30.)).font_weight(W600).line_height(relative(1.2)).child(fmt_thousands(units)))
             .child(div().text_size(px(13.)).text_color(t2()).mb(px(5.)).child("Ubisoft Units"));
 
-        let rw_row = |id: &str| div().id(sid("rw", id)).flex().flex_none().items_center().gap(px(12.)).min_h(px(58.)).px(px(8.)).rounded(px(6.));
+        let rw_row = |id: &str| hbox(12.).id(sid("rw", id)).flex_none().min_h(px(58.)).px(px(8.)).rounded(px(6.));
+        let (mut ready, mut claimed, mut locked) = (Vec::new(), Vec::new(), Vec::new());
+        for r in &rewards {
+            let base = rw_row(&r.id);
+            match r.state {
+                RewardState::Ready => {
+                    let id = r.id.clone();
+                    let action = if r.cost > units {
+                        btn(sid("need", &r.id), Btn::Disabled).child(format!("Need {} more", fmt_thousands(r.cost - units)))
+                    } else {
+                        btn(sid("claim", &r.id), if r.cost > 0 { Btn::Soft } else { Btn::White }).child("Claim").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.ui.claim(&id);
+                                cx.notify();
+                            }),
+                        )
+                    };
+                    let sub = if r.cost > 0 {
+                        hbox(4.).child(icon(Icon::Units, 11.)).child(format!("{} Units", fmt_thousands(r.cost))).into_any_element()
+                    } else {
+                        format!("{} · free", r.sub).into_any_element()
+                    };
+                    ready.push(
+                        base.child(thumb(Icon::Gift, 16., r.cost == 0, false))
+                            .child(div().flex_1().min_w_0().child(two_lines(r.title.clone(), sub)))
+                            .child(action)
+                            .into_any_element(),
+                    );
+                }
+                RewardState::Claimed => claimed.push(
+                    base.child(thumb(Icon::Gift, 16., false, false))
+                        .child(div().flex_1().min_w_0().text_color(t2()).child(two_lines(r.title.clone(), r.sub.clone())))
+                        .child(tag(true).child(icon_w(Icon::Check, 11., 2.4)).child("Claimed"))
+                        .into_any_element(),
+                ),
+                RewardState::Locked { level, needed } => locked.push(
+                    base.child(thumb(Icon::Lock, 15., false, true))
+                        .child(
+                            dim_lines(r.title.clone(), r.sub.clone(), wa(0.6))
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().mt(px(8.)).child(progress(level as f32 / needed.max(1) as f32, wa(0.35)))),
+                        )
+                        .child(div().ml(px(14.)).text_size(px(11.5)).text_color(t2()).child(format!("{level} / {needed}")))
+                        .into_any_element(),
+                ),
+            }
+        }
+        let note = hbox(6.).pt(px(10.)).px(px(8.)).pb(px(2.)).text_size(px(11.5)).text_color(t3());
 
-        let ready: Vec<AnyElement> = rewards
-            .iter()
-            .filter(|r| r.state == RewardState::Ready)
-            .map(|r| {
-                let id = r.id.clone();
-                let action: AnyElement = if r.cost > units {
-                    btn(sid("need", &r.id), Btn::Disabled).child(format!("Need {} more", fmt_thousands(r.cost - units))).into_any_element()
-                } else {
-                    btn(sid("claim", &r.id), if r.cost > 0 { Btn::Soft } else { Btn::White })
-                        .child("Claim")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.ui.claim(&id);
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                };
-                let sub: AnyElement = if r.cost > 0 {
-                    div().flex().items_center().gap(px(4.)).child(icon(Icon::Units, 11.)).child(format!("{} Units", fmt_thousands(r.cost))).into_any_element()
-                } else {
-                    format!("{} · free", r.sub).into_any_element()
-                };
-                rw_row(&r.id)
-                    .child(thumb(Icon::Gift, 16., r.cost == 0, false))
-                    .child(div().flex_1().min_w_0().child(two_lines(r.title.clone(), sub)))
-                    .child(action)
-                    .into_any_element()
-            })
-            .collect();
-        let claimed: Vec<AnyElement> = rewards
-            .iter()
-            .filter(|r| r.state == RewardState::Claimed)
-            .map(|r| {
-                rw_row(&r.id)
-                    .child(thumb(Icon::Gift, 16., false, false))
-                    .child(div().flex_1().min_w_0().text_color(t2()).child(two_lines(r.title.clone(), r.sub.clone())))
-                    .child(tag(true).child(icon_w(Icon::Check, 11., 2.4)).child("Claimed"))
-                    .into_any_element()
-            })
-            .collect();
-        let locked: Vec<AnyElement> = rewards
-            .iter()
-            .filter_map(|r| match r.state {
-                RewardState::Locked { level, needed } => Some((r, level, needed)),
-                _ => None,
-            })
-            .map(|(r, level, needed)| {
-                rw_row(&r.id)
-                    .child(thumb(Icon::Lock, 15., false, true))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_size(px(13.5)).font_weight(W500).text_color(wa(0.6)).child(r.title.clone()))
-                            .child(div().text_size(px(12.)).text_color(t2()).mt(px(1.)).child(r.sub.clone()))
-                            .child(div().mt(px(8.)).child(progress(level as f32 / needed.max(1) as f32, wa(0.35)))),
-                    )
-                    .child(div().ml(px(14.)).text_size(px(11.5)).text_color(t2()).child(format!("{level} / {needed}")))
-                    .into_any_element()
-            })
-            .collect();
-
-        Self::column()
-            .child(self.header(Panel::Rewards, "Rewards", vec![get_units.into_any_element()], cx))
+        column()
+            .child(self.header(Panel::Rewards, "Rewards", Some(get_units.into_any_element()), cx))
             .child(
-                Self::scroll("rw-body")
+                scroll("rw-body")
                     .child(balance)
-                    .when(!ready.is_empty(), |d| d.child(sec("Ready to claim")).children(ready))
-                    .when(!claimed.is_empty(), |d| d.child(sec("Claimed")).children(claimed))
-                    .when(!locked.is_empty(), |d| d.child(sec("Locked")).children(locked))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .pt(px(10.))
-                            .px(px(8.))
-                            .pb(px(2.))
-                            .text_size(px(11.5))
-                            .text_color(t3())
-                            .child(icon(Icon::Clock, 12.))
-                            .child("Claimed items arrive in-game within a minute."),
-                    ),
+                    .children(section(sec("Ready to claim"), ready))
+                    .children(section(sec("Claimed"), claimed))
+                    .children(section(sec("Locked"), locked))
+                    .child(note.child(icon(Icon::Clock, 12.)).child("Claimed items arrive in-game within a minute.")),
             )
             .into_any_element()
     }
@@ -1076,115 +788,73 @@ impl Overlay {
     // ===================================================================== Achievements
 
     fn achievements(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let a = self.ui.data.achievements.clone();
+        let a = &self.ui.data.achievements;
         let pct = a.percent();
-        let mut extra = Vec::new();
-        if let Some(g) = &self.ui.data.game_title {
-            extra.push(div().text_size(px(12.5)).text_color(t3()).child(g.clone()).into_any_element());
-        }
-        let ach_row = || div().flex().flex_none().items_center().gap(px(12.)).min_h(px(54.)).px(px(8.));
-        Self::column()
-            .child(self.header(Panel::Achievements, "Achievements", extra, cx))
-            .child(
-                Self::scroll("ac-body")
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .flex_none()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap(px(8.))
-                                    .child(div().text_size(px(26.)).font_weight(W600).child(format!("{pct}%")))
-                                    .child(div().text_size(px(12.5)).text_color(t2()).child(format!("{} of {} unlocked", a.unlocked, a.total))),
-                            )
-                            .child(div().mt(px(12.)).child(progress(pct as f32 / 100.0, acc()))),
-                    )
-                    .child(sec("Recently unlocked").mt(px(20.)))
-                    .children(a.recent.iter().take(4).map(|x| {
-                        ach_row()
-                            .child(thumb(Icon::Trophy, 16., true, false))
-                            .child(two_lines(x.title.clone(), x.desc.clone()))
-                            .child(div().ml_auto().text_size(px(11.5)).text_color(t3()).whitespace_nowrap().child(x.when.clone()))
-                    }))
-                    .child(sec("Locked"))
-                    .children(a.locked.iter().take(2).map(|x| {
-                        ach_row()
-                            .child(thumb(Icon::Lock, 15., false, true))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_size(px(13.5)).font_weight(W500).text_color(wa(0.62)).child(x.title.clone()))
-                                    .child(div().text_size(px(12.)).text_color(t2()).mt(px(1.)).child(x.desc.clone())),
-                            )
-                    }))
-                    .when(a.hidden > 0, |d| {
-                        d.child(
-                            ach_row().child(thumb(Icon::EyeOff, 15., false, true)).child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_size(px(13.5)).font_weight(W500).text_color(wa(0.5)).child("Hidden achievement"))
-                                    .child(div().text_size(px(12.)).text_color(t2()).mt(px(1.)).child(format!("Keep playing to reveal · {} more", a.hidden))),
-                            ),
-                        )
-                    }),
-            )
-            .into_any_element()
+        let ach_row = || hbox(12.).flex_none().min_h(px(54.)).px(px(8.));
+        let summary = stat_head(format!("{pct}%"), fg(), false, format!("{} of {} unlocked", a.unlocked, a.total), pct as f32 / 100.0);
+        let recent = a.recent.iter().take(4).map(|x| {
+            ach_row()
+                .child(thumb(Icon::Trophy, 16., true, false))
+                .child(two_lines(x.title.clone(), x.desc.clone()))
+                .child(div().ml_auto().text_size(px(11.5)).text_color(t3()).whitespace_nowrap().child(x.when.clone()))
+        });
+        let locked = a.locked.iter().take(2).map(|x| {
+            ach_row().child(thumb(Icon::Lock, 15., false, true)).child(dim_lines(x.title.clone(), x.desc.clone(), wa(0.62)))
+        });
+        let hidden = (a.hidden > 0).then(|| {
+            let more = format!("Keep playing to reveal · {} more", a.hidden);
+            ach_row().child(thumb(Icon::EyeOff, 15., false, true)).child(dim_lines("Hidden achievement", more, wa(0.5)))
+        });
+        let body = scroll("ac-body")
+            .child(summary)
+            .child(sec("Recently unlocked").mt(px(20.)))
+            .children(recent)
+            .child(sec("Locked"))
+            .children(locked)
+            .children(hidden);
+        column().child(self.header(Panel::Achievements, "Achievements", self.game_label(), cx)).child(body).into_any_element()
     }
 
     // ===================================================================== Settings
 
+    /// A Settings row with a switch that flips `field`.
+    fn toggle_row(&self, id: &str, ico: Icon, label: &str, field: fn(&mut Settings) -> &mut bool, cx: &Context<Self>) -> Stateful<Div> {
+        let on = *field(&mut self.ui.settings.clone());
+        set_row(id, ico, label).cursor_pointer().hover(|st| st.bg(wa(0.035))).child(switch(on)).on_click(cx.listener(
+            move |this, _, _, cx| {
+                let v = field(&mut this.ui.settings);
+                *v = !*v;
+                cx.notify();
+            },
+        ))
+    }
+
     fn settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.ui.settings.clone();
         let capturing = self.ui.capturing_hotkey;
-        let set_row = |id: &str, ico: Icon, label: &str| {
-            div()
-                .id(sid("set", id))
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(12.))
-                .min_h(px(48.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .text_size(px(13.))
-                .child(div().text_color(t2()).child(icon(ico, 16.)))
-                .child(label.to_string())
-                .child(spacer())
-        };
-        let toggle_row = |id: &str, ico: Icon, label: &str, on: bool| {
-            set_row(id, ico, label).cursor_pointer().hover(|st| st.bg(wa(0.035))).child(switch(on))
-        };
 
         let corners = div().flex().gap(px(2.)).p(px(2.)).rounded(px(6.)).bg(wa(0.05)).children(Corner::ALL.map(|c| {
-            let a = c == s.corner;
-            div()
+            center()
                 .id(sid("corner", c.label()))
                 .w(px(30.))
                 .h(px(24.))
                 .rounded(px(4.))
-                .flex()
-                .items_center()
-                .justify_center()
                 .cursor_pointer()
-                .map(|d| if a { d.bg(wa(0.1)).text_color(hex(0xffffff)) } else { d.text_color(t3()).hover(|st| st.text_color(wa(0.8))) })
-                .child(corner_icon(c))
+                .when(c == s.corner, |d| d.bg(wa(0.1)).text_color(hex(0xffffff)))
+                .when(c != s.corner, |d| d.text_color(t3()).hover(|st| st.text_color(wa(0.8))))
+                .child(corner_glyph(c))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.ui.settings.corner != c {
                         this.ui.settings.corner = c;
                         if this.ui.toasts.is_empty() {
-                            let t = daisy_app::state::Toast::new(daisy_app::state::ToastKind::Info, "Notifications appear here", c.label());
-                            this.push_toast(t, true, cx);
+                            this.push_toast(Toast::new(ToastKind::Info, "Notifications appear here", c.label()), true, cx);
                         }
                         cx.notify();
                     }
                 }))
         }));
 
-        let hotkey_cap: AnyElement = if capturing && self.ui.hotkey_hint.is_some() {
+        let hotkey_cap = if capturing && self.ui.hotkey_hint.is_some() {
             // Refused a bare typing key: say why, keep listening.
             kb("Add Ctrl, Alt or Win", 20., 11.).bg(hexa(0xE0645A, 0.14)).text_color(hex(0xE0645A)).into_any_element()
         } else if capturing {
@@ -1198,82 +868,48 @@ impl Overlay {
         } else {
             kb(s.hotkey.label(), 20., 11.).into_any_element()
         };
-        let hotkey_row = set_row("hotkey", Icon::Keyboard, "Overlay hotkey")
-            .child(hotkey_cap)
-            .child(
-                btn("rebind", Btn::Ghost)
-                    .h(px(24.))
-                    .px(px(6.))
-                    .text_size(px(12.))
-                    .child(if capturing { "Cancel" } else { "Change" })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.ui.capturing_hotkey {
-                            this.end_hotkey_capture(None, cx);
-                        } else {
-                            this.begin_hotkey_capture(cx);
-                        }
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    })),
-            );
+        let rebind = btn("rebind", Btn::Ghost).h(px(24.)).px(px(6.)).text_size(px(12.));
+        let rebind = rebind.child(if capturing { "Cancel" } else { "Change" }).on_click(cx.listener(|this, _, window, cx| {
+            if this.ui.capturing_hotkey {
+                this.end_hotkey_capture(None, cx);
+            } else {
+                this.begin_hotkey_capture(cx);
+            }
+            window.focus(&this.focus, cx);
+            cx.notify();
+        }));
+        let reset = set_row("reset", Icon::Layers, "Reset panel layout").cursor_pointer().hover(|st| st.bg(wa(0.035)));
+        let reset = reset.on_click(cx.listener(|this, _, _, cx| {
+            this.ui.layout.reset(this.vp);
+            this.ui.hud_pos = None;
+            cx.notify();
+        }));
 
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                Self::column().child(self.header(Panel::Settings, "Settings", vec![], cx)).child(
-                    Self::scroll("se-body")
-                        .child(sec("Overlay").mt(px(2.)))
-                        .child(toggle_row("toasts", Icon::Bell, "Notification toasts", s.toasts).on_click(cx.listener(|this, _, _, cx| {
-                            this.ui.settings.toasts = !this.ui.settings.toasts;
-                            cx.notify();
-                        })))
-                        .child(set_row("corner", Icon::Corner, "Notification corner").child(corners))
-                        .child(toggle_row("fps", Icon::Gauge, "FPS counter", s.fps).on_click(cx.listener(|this, _, _, cx| {
-                            this.ui.settings.fps = !this.ui.settings.fps;
-                            cx.notify();
-                        })))
-                        .child(toggle_row("hud", Icon::Pin, "Pinned challenges HUD", s.hud).on_click(cx.listener(|this, _, _, cx| {
-                            this.ui.settings.hud = !this.ui.settings.hud;
-                            cx.notify();
-                        })))
-                        .child(hotkey_row)
-                        .child(
-                            set_row("reset", Icon::Layers, "Reset panel layout").cursor_pointer().hover(|st| st.bg(wa(0.035))).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let vp = this.vp;
-                                    this.ui.layout.reset(vp);
-                                    this.ui.hud_pos = None;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                ),
-            )
-            .child(
-                div()
-                    .id("store-link")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(44.))
-                    .px(px(20.))
-                    .border_t_1()
-                    .border_color(hair())
-                    .text_size(px(13.))
-                    .text_color(wa(0.75))
-                    .cursor_pointer()
-                    .hover(|st| st.text_color(hex(0xffffff)))
-                    .child(icon(Icon::Bag, 15.))
-                    .child("Open Ubisoft Store in browser")
-                    .child(spacer())
-                    .child(div().text_color(t3()).child(icon(Icon::Ext, 13.)))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_store(cx))),
-            )
-            .into_any_element()
+        let body = scroll("se-body")
+            .child(sec("Overlay").mt(px(2.)))
+            .child(self.toggle_row("toasts", Icon::Bell, "Notification toasts", |s| &mut s.toasts, cx))
+            .child(set_row("corner", Icon::Corner, "Notification corner").child(corners))
+            .child(self.toggle_row("fps", Icon::Gauge, "FPS counter", |s| &mut s.fps, cx))
+            .child(self.toggle_row("hud", Icon::Pin, "Pinned challenges HUD", |s| &mut s.hud, cx))
+            .child(set_row("hotkey", Icon::Keyboard, "Overlay hotkey").child(hotkey_cap).child(rebind))
+            .child(reset);
+        let store_link = hbox(10.)
+            .id("store-link")
+            .flex_none()
+            .h(px(44.))
+            .px(px(20.))
+            .border_t_1()
+            .border_color(hair())
+            .text_size(px(13.))
+            .text_color(wa(0.75))
+            .cursor_pointer()
+            .hover(|st| st.text_color(hex(0xffffff)))
+            .child(icon(Icon::Bag, 15.))
+            .child("Open Ubisoft Store in browser")
+            .child(spacer())
+            .child(div().text_color(t3()).child(icon(Icon::Ext, 13.)))
+            .on_click(cx.listener(|_, _, _, cx| cx.open_url(STORE_URL)));
+        with_foot(column().child(self.header(Panel::Settings, "Settings", None, cx)).child(body), store_link)
     }
 
     // ===================================================================== UNO picker
@@ -1286,139 +922,80 @@ impl Overlay {
         let full = max > 1 && picks.len() >= max;
         let invites = self.ui.picker_invites();
         let sending = self.ui.picker_sending();
-        let title = self.ui.picker_title();
-        let badge = if self.ui.picker.as_ref().is_none_or(|p| p.product_id == daisy_app::state::UNO_PRODUCT_ID) { "UNO" } else { "GO" };
+        let badge = if self.ui.picker.as_ref().is_none_or(|p| p.product_id == UNO_PRODUCT_ID) { "UNO" } else { "GO" };
         let friends: Vec<Friend> =
             self.ui.data.friends.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).cloned().collect();
-        let pickable: std::collections::HashSet<String> =
-            friends.iter().filter(|f| self.ui.can_pick(f)).map(|f| f.id.clone()).collect();
+        let pickable: HashSet<String> = friends.iter().filter(|f| self.ui.can_pick(f)).map(|f| f.id.clone()).collect();
         let pick_row = |f: &Friend, cx: &mut Context<Self>| {
             let sel = picks.contains(&f.id);
             let can = pickable.contains(&f.id);
-            let offline = f.presence == Presence::Offline;
-            let dim = !can || (full && !sel);
             let id = f.id.clone();
-            let sub = match (can, offline && invites) {
+            let sub = match (can, f.presence == Presence::Offline && invites) {
                 (true, _) => f.status.clone(),
                 (false, true) => "Offline · can’t receive invites".to_string(),
                 (false, false) => "Can’t be picked here".to_string(),
             };
+            let check = center().size(px(18.)).flex_none().rounded(px(4.)).map(|d| {
+                if sel {
+                    d.bg(hex(0xEDEDEF)).text_color(hex(0x111111)).child(icon_w(Icon::Check, 12., 2.6))
+                } else {
+                    d.border(px(1.5)).border_color(wa(0.22))
+                }
+            });
             row(sid("pick", &f.id))
                 .flex_none()
                 .when(sel, |d| d.bg(wa(0.04)))
-                .when(dim, |d| d.opacity(0.45))
+                .when(!can || (full && !sel), |d| d.opacity(0.45))
                 .when(can && !sending, |d| {
                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                         this.ui.toggle_pick(&id);
                         cx.notify();
                     }))
                 })
-                .child(
-                    div()
-                        .size(px(18.))
-                        .flex_none()
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .map(|d| {
-                            if sel {
-                                d.bg(hex(0xEDEDEF)).text_color(hex(0x111111)).child(icon_w(Icon::Check, 12., 2.6))
-                            } else {
-                                d.border(px(1.5)).border_color(wa(0.22))
-                            }
-                        }),
-                )
+                .child(check)
                 .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f), self.pic(&f.id)))
                 .child(two_lines(f.name.clone(), sub))
                 .into_any_element()
         };
-        let online: Vec<AnyElement> = friends.iter().filter(|f| pickable.contains(&f.id)).map(|f| pick_row(f, cx)).collect();
-        let offline: Vec<AnyElement> = friends.iter().filter(|f| !pickable.contains(&f.id)).map(|f| pick_row(f, cx)).collect();
-        let unavailable = if invites { "Offline" } else { "Unavailable" };
+        let (online, offline): (Vec<&Friend>, Vec<&Friend>) = friends.iter().partition(|f| pickable.contains(&f.id));
+        let online: Vec<_> = online.into_iter().map(|f| pick_row(f, cx)).collect();
+        let offline: Vec<_> = offline.into_iter().map(|f| pick_row(f, cx)).collect();
         let n = picks.len();
         let send_label = match (sending, invites, n) {
             (true, _, _) => "Sending…".to_string(),
             (false, true, 0) => "Send invites".to_string(),
             (false, true, n) => format!("Send invites ({n})"),
-            (false, false, 0) => "Choose".to_string(),
-            (false, false, n) if max > 1 => format!("Choose ({n})"),
+            (false, false, n) if n > 0 && max > 1 => format!("Choose ({n})"),
             (false, false, _) => "Choose".to_string(),
         };
-        let uno = div()
+        let uno = center()
             .size(px(34.))
             .flex_none()
             .rounded(px(6.))
-            .flex()
-            .items_center()
-            .justify_center()
             .text_size(px(11.))
-            .font_weight(gpui::FontWeight::BOLD)
+            .font_weight(FontWeight::BOLD)
             .text_color(hex(0xffffff))
             .bg(gradient(0x4c3b3b, 0x271d1d))
             .border_1()
             .border_color(wa(0.08))
             .child(badge);
+        let close = self.close_btn(Panel::Picker, cx);
+        let head = self.handle("ch-picker", Panel::Picker, cx).gap(px(12.)).px(px(8.)).pb(px(16.)).min_h(px(30.));
+        let head = head.child(uno).child(title(self.ui.picker_title())).child(spacer()).child(close);
+        let send = if n > 0 && !sending {
+            btn("picker-send", Btn::White).child(send_label).on_click(cx.listener(|this, _, _, cx| this.finish_picker(true, cx)))
+        } else {
+            btn("picker-send", Btn::Disabled).child(send_label)
+        };
+        let cancel = btn("picker-cancel", Btn::Ghost).child("Cancel");
+        let cancel = cancel.on_click(cx.listener(|this, _, _, cx| this.finish_picker(false, cx)));
+        let footer = hbox(8.).flex_none().p(px(12.)).border_t_1().border_color(hair()).bg(hex(CARD));
 
-        let search = self.field(Icon::Search, &self.inputs.picker_search, None, window, cx);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(
-                Self::column()
-                    .child(
-                        div()
-                            .id("ch-picker")
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(12.))
-                            .px(px(8.))
-                            .pb(px(16.))
-                            .min_h(px(30.))
-                            .cursor_grab()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    this.start_drag(DragTarget::Panel(Panel::Picker), ev.position);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(uno)
-                            .child(div().text_size(px(15.)).font_weight(W600).child(title))
-                            .child(spacer())
-                            .child(self.close_btn(Panel::Picker, cx)),
-                    )
-                    .child(search)
-                    .child(
-                        Self::scroll("pk-list")
-                            .when(!online.is_empty(), |d| d.child(sec("Available").mt(px(6.))).children(online))
-                            .when(!offline.is_empty(), |d| d.child(sec(unavailable)).children(offline)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .border_t_1()
-                    .border_color(hair())
-                    .bg(hex(CARD))
-                    .child(spacer())
-                    .child(btn("picker-cancel", Btn::Ghost).child("Cancel").on_click(cx.listener(|this, _, _, cx| this.finish_picker(false, cx))))
-                    .child(if n > 0 && !sending {
-                        btn("picker-send", Btn::White)
-                            .child(send_label)
-                            .on_click(cx.listener(|this, _, _, cx| this.finish_picker(true, cx)))
-                            .into_any_element()
-                    } else {
-                        btn("picker-send", Btn::Disabled).child(send_label).into_any_element()
-                    }),
-            )
-            .into_any_element()
+        let body = column().child(head).child(self.field(Icon::Search, &self.inputs.picker_search, None, window, cx)).child(
+            scroll("pk-list")
+                .children(section(sec("Available").mt(px(6.)), online))
+                .children(section(sec(if invites { "Offline" } else { "Unavailable" }), offline)),
+        );
+        with_foot(body, footer.child(spacer()).child(cancel).child(send))
     }
 }

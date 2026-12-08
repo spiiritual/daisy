@@ -23,8 +23,6 @@ pub mod launcher_registry;
 pub mod library;
 pub mod lifecycle;
 pub mod manifest;
-pub mod overlay;
-pub mod overlay_proto;
 #[cfg(windows)]
 pub mod overlay_spawn;
 pub mod pipes;

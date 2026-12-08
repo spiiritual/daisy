@@ -1,25 +1,23 @@
 //! `uplay_aux_ipc_pipe_`: Ubisoft's `uplay_aux_r1(64).dll` in the game (Denuvo-protected titles, e.g. UNO `3352`)
-//! ↔ the launcher. The game connects as soon as it starts and blocks on `InitReq` until it gets an answer; Denuvo then
-//! asks, through `ActivateReq`, for a game token (`GetCachedOrFreshTokenReq`) or a burn ticket (`GetBurnTicketReq`).
+//! ↔ the launcher. The game blocks on `InitReq` until it gets an answer; Denuvo then asks, through `ActivateReq`, for
+//! a game token (`GetCachedOrFreshTokenReq`) or a burn ticket (`GetBurnTicketReq`).
 //!
-//! Schema: `mg.protocol.uplayauxdll`, from the descriptor embedded in `uplay_aux_r164.dll`
-//! (`proto_uplayauxdll/UplayAuxDll.proto`, launcher build of 2026-11-18); every message, field number, wire type and
-//! `required`/`optional` below is that descriptor's. `required` scalars are plain fields (always encoded, zeros
-//! included), as protoc's proto2 output writes them. Framing is the usual `u32` big-endian length prefix.
-//!
-//! The real launcher answers the token and burn-ticket requests from Ubisoft's demux `denuvo_service`, whose schema is
-//! not in any binary we have (see `docs/protocol.md`, "Denuvo (`uplay_aux_ipc_pipe_`)"). Those answers come from a
-//! [`DenuvoProvider`]; the default, [`NoDenuvo`], reports a connection error.
+//! Schema: `mg.protocol.uplayauxdll`, exactly as the descriptor in `uplay_aux_r164.dll` declares it; `required`
+//! scalars are plain fields (always encoded, zeros included), as protoc's proto2 output writes them. The answers come
+//! from a [`DenuvoProvider`] (demux `denuvo_service` in production, see `docs/protocol.md`); the default, [`NoDenuvo`],
+//! reports a connection error.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::auth::AccountSession;
+use crate::dmx::redacted_debug;
 use crate::framing::{read_frame, write_frame};
+use crate::friends::lock;
 use crate::handler::AppState;
 
 // ───────────────────────────── mg.protocol.uplayauxdll ─────────────────────────────
@@ -198,14 +196,7 @@ pub struct GameToken {
     pub ownership_list: Option<Vec<u8>>,
 }
 
-impl std::fmt::Debug for GameToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GameToken")
-            .field("game_token_len", &self.game_token.len())
-            .field("ownership_list_len", &self.ownership_list.as_ref().map(Vec::len))
-            .finish()
-    }
-}
+redacted_debug!(GameToken { ; game_token, ownership_list });
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct BurnTicket {
@@ -213,14 +204,7 @@ pub struct BurnTicket {
     pub grace_period_sec: Option<u64>,
 }
 
-impl std::fmt::Debug for BurnTicket {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BurnTicket")
-            .field("burn_ticket_len", &self.burn_ticket.len())
-            .field("grace_period_sec", &self.grace_period_sec)
-            .finish()
-    }
-}
+redacted_debug!(BurnTicket { grace_period_sec; burn_ticket });
 
 /// A failed activation, as the DLL is told about it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,6 +219,10 @@ impl ActivationError {
 
     pub fn new(result: OperationResult, error_code: Option<ErrorType>) -> Self {
         Self { result, error_code }
+    }
+
+    fn code(&self) -> Option<u32> {
+        self.error_code.map(|c| c as u32)
     }
 }
 
@@ -294,8 +282,7 @@ impl AuxState {
     }
 
     fn cached(&self, uplay_id: u32, req: &GetCachedOrFreshTokenReq) -> Option<GameToken> {
-        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
-        tokens
+        lock(&self.tokens)
             .get(&uplay_id)
             .filter(|c| c.request_token == req.request_token && c.secure_dlc_enabled == req.secure_dlc_enabled)
             .map(|c| c.token.clone())
@@ -303,11 +290,11 @@ impl AuxState {
 
     fn store(&self, uplay_id: u32, req: &GetCachedOrFreshTokenReq, token: GameToken) {
         let c = CachedToken { request_token: req.request_token.clone(), secure_dlc_enabled: req.secure_dlc_enabled, token };
-        self.tokens.lock().unwrap_or_else(PoisonError::into_inner).insert(uplay_id, c);
+        lock(&self.tokens).insert(uplay_id, c);
     }
 
     fn invalidate(&self, uplay_id: u32) -> bool {
-        self.tokens.lock().unwrap_or_else(PoisonError::into_inner).remove(&uplay_id).is_some()
+        lock(&self.tokens).remove(&uplay_id).is_some()
     }
 }
 
@@ -363,24 +350,15 @@ pub async fn answer(state: &AppState, conn: &mut AuxConn, req: Req) -> Option<Rs
         let rsp = match result {
             Ok(token) => {
                 tracing::info!(?token, "uplay_aux: game token granted");
-                GetCachedOrFreshTokenRsp {
-                    result: OperationResult::Ok as i32,
-                    error_code: None,
-                    game_token: Some(token.game_token),
-                    ownership_list: token.ownership_list,
-                }
+                let GameToken { game_token, ownership_list } = token;
+                GetCachedOrFreshTokenRsp { result: OperationResult::Ok as i32, game_token: Some(game_token), ownership_list, ..Default::default() }
             }
             Err(e) => {
                 tracing::warn!(?e, "uplay_aux: no game token");
-                GetCachedOrFreshTokenRsp {
-                    result: e.result as i32,
-                    error_code: e.error_code.map(|c| c as u32),
-                    game_token: None,
-                    ownership_list: None,
-                }
+                GetCachedOrFreshTokenRsp { result: e.result as i32, error_code: e.code(), ..Default::default() }
             }
         };
-        return Some(Rsp::activate(id, ActivateRsp { get_cached_or_fresh_token_rsp: Some(rsp), get_burn_ticket_rsp: None }));
+        return Some(Rsp::activate(id, ActivateRsp { get_cached_or_fresh_token_rsp: Some(rsp), ..Default::default() }));
     }
     if let Some(b) = a.get_burn_ticket_req {
         tracing::info!(request_id = ?id, uplay_id, request_token_len = b.request_token.len(), "uplay_aux GetBurnTicketReq");
@@ -388,19 +366,15 @@ pub async fn answer(state: &AppState, conn: &mut AuxConn, req: Req) -> Option<Rs
         let rsp = match aux.provider.burn_ticket(&req).await {
             Ok(t) => {
                 tracing::info!(ticket = ?t, "uplay_aux: burn ticket granted");
-                GetBurnTicketRsp {
-                    result: OperationResult::Ok as i32,
-                    error_code: None,
-                    burn_ticket: Some(t.burn_ticket),
-                    grace_period_sec: t.grace_period_sec,
-                }
+                let BurnTicket { burn_ticket, grace_period_sec } = t;
+                GetBurnTicketRsp { result: OperationResult::Ok as i32, burn_ticket: Some(burn_ticket), grace_period_sec, ..Default::default() }
             }
             Err(e) => {
                 tracing::warn!(?e, "uplay_aux: no burn ticket");
-                GetBurnTicketRsp { result: e.result as i32, error_code: e.error_code.map(|c| c as u32), burn_ticket: None, grace_period_sec: None }
+                GetBurnTicketRsp { result: e.result as i32, error_code: e.code(), ..Default::default() }
             }
         };
-        return Some(Rsp::activate(id, ActivateRsp { get_cached_or_fresh_token_rsp: None, get_burn_ticket_rsp: Some(rsp) }));
+        return Some(Rsp::activate(id, ActivateRsp { get_burn_ticket_rsp: Some(rsp), ..Default::default() }));
     }
     None
 }
@@ -459,7 +433,7 @@ mod tests {
     #[test]
     fn failed_token_rsp_keeps_required_result() {
         let e = ActivationError::OFFLINE;
-        let rsp = GetCachedOrFreshTokenRsp { result: e.result as i32, error_code: e.error_code.map(|c| c as u32), game_token: None, ownership_list: None };
+        let rsp = GetCachedOrFreshTokenRsp { result: e.result as i32, error_code: e.code(), ..Default::default() };
         // 2: 3 (connectionError), 3: 3 (NoOnlineConnection)
         assert_eq!(rsp.encode_to_vec(), unhex("10031803"));
     }

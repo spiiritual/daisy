@@ -56,8 +56,8 @@ fn session(profile: &str, ticket: &str) -> AccountSession {
 #[derive(Default)]
 struct FakeDirect {
     two_fa: bool,
-    refresh: Option<Result<DirectLogin, (u16, String)>>,
-    exchange: Option<Result<DirectLogin, (u16, String)>>,
+    refresh: Scripted,
+    exchange: Scripted,
     calls: Mutex<Vec<String>>,
 }
 
@@ -68,30 +68,36 @@ impl DirectAuth for FakeDirect {
         if self.two_fa {
             return Ok(LoginStep::TwoFactorRequired(TwoFactorChallenge::new("2FA")));
         }
-        Ok(LoginStep::Done(DirectLogin { session: session("prof-1", "T1"), remember_me_ticket: Some("RM1".into()) }))
+        Ok(LoginStep::Done(login("prof-1", "T1", Some("RM1"))))
     }
     async fn submit_two_factor(&self, _c: &TwoFactorChallenge, code: &str) -> Result<DirectLogin, AuthError> {
         self.calls.lock().unwrap().push(format!("2fa {code}"));
         if code != "123456" {
             return Err(AuthError::HttpStatus(401, "Invalid 2FA code".into()));
         }
-        Ok(DirectLogin { session: session("prof-1", "T1"), remember_me_ticket: Some("RM1".into()) })
+        Ok(login("prof-1", "T1", Some("RM1")))
     }
     async fn refresh_remember_me(&self, ticket: &str) -> Result<DirectLogin, AuthError> {
         self.calls.lock().unwrap().push(format!("refresh {ticket}"));
-        match self.refresh.clone().expect("no refresh scripted") {
-            Ok(l) => Ok(l),
-            Err((code, msg)) => Err(AuthError::HttpStatus(code, msg)),
-        }
+        scripted(&self.refresh, "refresh")
     }
     async fn exchange_ubi_ticket(&self, ticket: &str, remember_me: bool) -> Result<DirectLogin, AuthError> {
         self.calls.lock().unwrap().push(format!("exchange {ticket} {remember_me}"));
-        match self.exchange.clone().expect("no exchange scripted") {
-            Ok(l) => Ok(l),
-            Err((code, msg)) => Err(AuthError::HttpStatus(code, msg)),
-        }
+        scripted(&self.exchange, "exchange")
     }
 }
+
+type Scripted = Option<Result<DirectLogin, (u16, String)>>;
+
+fn scripted(r: &Scripted, what: &str) -> Result<DirectLogin, AuthError> {
+    r.clone().unwrap_or_else(|| panic!("no {what} scripted")).map_err(|(code, msg)| AuthError::HttpStatus(code, msg))
+}
+
+/// A sign-in for `profile` with launcher ticket `ticket` and optional remember-me ticket.
+fn login(profile: &str, ticket: &str, rm: Option<&str>) -> DirectLogin {
+    DirectLogin { session: session(profile, ticket), remember_me_ticket: rm.map(String::from) }
+}
+
 
 struct FakeTickets {
     fail: bool,
@@ -117,6 +123,11 @@ fn store() -> (tempfile::TempDir, Arc<MemorySecretStore>, AccountStore<Arc<Memor
     (dir, secrets, store)
 }
 
+/// The remember-me ticket stored for `profile`.
+fn remembered(secrets: &MemorySecretStore, profile: &str) -> Option<String> {
+    secrets.get(&remember_me_key(profile)).unwrap()
+}
+
 #[tokio::test]
 async fn login_prompts_and_stores() {
     let (_d, secrets, store) = store();
@@ -127,7 +138,7 @@ async fn login_prompts_and_stores() {
     assert_eq!(p.asked, vec![("Ubisoft account email: ".to_string(), false), ("Password: ".to_string(), true)]);
     // Email trimmed, password exactly as typed.
     assert_eq!(*auth.calls.lock().unwrap(), ["password person@example.com  pass word "]);
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM1"));
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM1"));
 
     // --email skips that prompt.
     let mut p = Script::new(&["pw"]);
@@ -172,8 +183,12 @@ fn install_game(root: &Path) -> (PathBuf, Vec<InstallEntry>) {
     (exe, reg)
 }
 
-fn refreshed(rm: Option<&str>) -> Option<Result<DirectLogin, (u16, String)>> {
-    Some(Ok(DirectLogin { session: session("prof-1", "FRESH_TICKET"), remember_me_ticket: rm.map(String::from) }))
+fn refreshed(rm: Option<&str>) -> Scripted {
+    Some(Ok(login("prof-1", "FRESH_TICKET", rm)))
+}
+
+fn uno() -> RunArgs {
+    RunArgs { product_id: 3352, ..Default::default() }
 }
 
 #[tokio::test]
@@ -181,15 +196,16 @@ async fn prepare_run_refreshes_and_fetches_the_game_ticket() {
     let games = tempfile::tempdir().unwrap();
     let (exe, reg) = install_game(games.path());
     let (_d, secrets, store) = store();
-    store.save_login(&DirectLogin { session: session("prof-1", "OLD"), remember_me_ticket: Some("RM1".into()) }).unwrap();
+    store.save_login(&login("prof-1", "OLD", Some("RM1"))).unwrap();
 
     let auth = FakeDirect { refresh: refreshed(Some("RM2")), ..Default::default() };
-    let tickets = FakeTickets { fail: false, calls: Mutex::new(Vec::new()) };
+    let demux = FakeTickets { fail: false, calls: Mutex::new(Vec::new()) };
     let args = RunArgs { product_id: 3352, game_args: vec!["-x".into()], ..Default::default() };
-    let run = commands::prepare_run(&args, &store, &auth, Some(&tickets), &reg).await.unwrap();
+    let run = commands::prepare_run(&args, &store, &auth, Some(&demux), &reg).await.unwrap();
 
     assert_eq!(run.executable, exe);
     assert_eq!(run.working_dir, exe.parent().unwrap());
+    assert_eq!(run.install_dir, games.path().join("UNO"));
     assert_eq!(run.game_args, ["-x"]);
     assert_eq!(run.product_id, 3352);
     assert_eq!(run.account.profile_id, "prof-1");
@@ -197,8 +213,8 @@ async fn prepare_run_refreshes_and_fetches_the_game_ticket() {
     assert_eq!(run.session.game_ticket.as_deref(), Some("GAME_TICKET"));
     assert_eq!(*auth.calls.lock().unwrap(), ["refresh RM1"]);
     // demux is asked with the fresh session, for this product, with no Steam proof.
-    assert_eq!(*tickets.calls.lock().unwrap(), [("FRESH_TICKET".to_string(), 3352, true)]);
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM2"), "rotated ticket kept");
+    assert_eq!(*demux.calls.lock().unwrap(), [("FRESH_TICKET".to_string(), 3352, true)]);
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM2"), "rotated ticket kept");
 }
 
 #[tokio::test]
@@ -206,18 +222,16 @@ async fn prepare_run_without_demux_or_rotation() {
     let games = tempfile::tempdir().unwrap();
     let (_exe, reg) = install_game(games.path());
     let (_d, secrets, store) = store();
-    store.save_login(&DirectLogin { session: session("prof-1", "OLD"), remember_me_ticket: Some("RM1".into()) }).unwrap();
+    store.save_login(&login("prof-1", "OLD", Some("RM1"))).unwrap();
     let auth = FakeDirect { refresh: refreshed(None), ..Default::default() };
 
-    let run = commands::prepare_run(&RunArgs { product_id: 3352, ..Default::default() }, &store, &auth, None, &reg).await.unwrap();
+    let run = commands::prepare_run(&uno(), &store, &auth, None, &reg).await.unwrap();
     assert_eq!(run.session.game_ticket, None);
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM1"));
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM1"));
 
     // A failing demux falls back to the launcher ticket rather than failing the launch.
-    let tickets = FakeTickets { fail: true, calls: Mutex::new(Vec::new()) };
-    let run = commands::prepare_run(&RunArgs { product_id: 3352, ..Default::default() }, &store, &auth, Some(&tickets), &reg)
-        .await
-        .unwrap();
+    let demux = FakeTickets { fail: true, calls: Mutex::new(Vec::new()) };
+    let run = commands::prepare_run(&uno(), &store, &auth, Some(&demux), &reg).await.unwrap();
     assert_eq!(run.session.game_ticket, None);
 }
 
@@ -226,10 +240,10 @@ async fn prepare_run_picks_the_named_account() {
     let games = tempfile::tempdir().unwrap();
     let (_exe, reg) = install_game(games.path());
     let (_d, _s, store) = store();
-    store.save_login(&DirectLogin { session: session("prof-1", "A"), remember_me_ticket: Some("RM_A".into()) }).unwrap();
-    let mut second = session("prof-2", "B");
-    second.display_name = "Second".into();
-    store.save_login(&DirectLogin { session: second, remember_me_ticket: Some("RM_B".into()) }).unwrap();
+    store.save_login(&login("prof-1", "A", Some("RM_A"))).unwrap();
+    let mut second = login("prof-2", "B", Some("RM_B"));
+    second.session.display_name = "Second".into();
+    store.save_login(&second).unwrap();
 
     let auth = FakeDirect { refresh: refreshed(None), ..Default::default() };
     let args = RunArgs { product_id: 3352, account: Some("second".into()), ..Default::default() };
@@ -252,12 +266,12 @@ async fn prepare_run_errors_before_and_after_the_network() {
     let args = RunArgs { product_id: 3352, exe: Some("nope.exe".into()), ..Default::default() };
     assert!(matches!(commands::prepare_run(&args, &store, &auth, None, &reg).await, Err(CommandError::ExecutableMissing(_))));
     // No account stored.
-    let args = RunArgs { product_id: 3352, ..Default::default() };
+    let args = uno();
     assert!(matches!(commands::prepare_run(&args, &store, &auth, None, &reg).await, Err(CommandError::Account(_))));
     assert!(auth.calls.lock().unwrap().is_empty());
 
     // The stored sign-in was refused.
-    store.save_login(&DirectLogin { session: session("prof-1", "A"), remember_me_ticket: Some("RM_A".into()) }).unwrap();
+    store.save_login(&login("prof-1", "A", Some("RM_A"))).unwrap();
     let err = commands::prepare_run(&args, &store, &auth, None, &reg).await.unwrap_err();
     assert!(matches!(err, CommandError::SignInExpired { .. }), "{err:?}");
     assert!(err.to_string().contains("login"), "{err}");
@@ -299,8 +313,8 @@ fn capture(ticket: Option<&str>, rm: Option<&str>) -> WebLoginCapture {
     WebLoginCapture { ticket: ticket.map(String::from), remember_me_ticket: rm.map(String::from), profile_id: Some("prof-1".into()) }
 }
 
-fn signed_in(rm: Option<&str>) -> Option<Result<DirectLogin, (u16, String)>> {
-    Some(Ok(DirectLogin { session: session("prof-1", "CONNECT_TICKET"), remember_me_ticket: rm.map(String::from) }))
+fn signed_in(rm: Option<&str>) -> Scripted {
+    Some(Ok(login("prof-1", "CONNECT_TICKET", rm)))
 }
 
 #[tokio::test]
@@ -310,7 +324,7 @@ async fn web_login_with_only_a_ticket_exchanges_it() {
     let a = commands::complete_web_login(&auth, &store, &capture(Some("WEB_TICKET"), None)).await.unwrap();
     assert_eq!((a.profile_id.as_str(), a.default), ("prof-1", true));
     assert_eq!(*auth.calls.lock().unwrap(), ["exchange WEB_TICKET true"], "ubi_v1 exchange, asking for a remember-me ticket");
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM_FROM_EXCHANGE"));
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM_FROM_EXCHANGE"));
 }
 
 #[tokio::test]
@@ -320,12 +334,12 @@ async fn web_login_with_a_remember_me_ticket_saves_it() {
     let auth = FakeDirect { refresh: signed_in(None), ..Default::default() };
     commands::complete_web_login(&auth, &store, &capture(Some("WEB_TICKET"), Some("RM_FROM_PAGE"))).await.unwrap();
     assert_eq!(*auth.calls.lock().unwrap(), ["refresh RM_FROM_PAGE"], "no exchange needed");
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM_FROM_PAGE"));
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM_FROM_PAGE"));
 
     let (_d, secrets, store) = self::store();
     let auth = FakeDirect { refresh: signed_in(Some("RM_ROTATED")), ..Default::default() };
     commands::complete_web_login(&auth, &store, &capture(None, Some("RM_FROM_PAGE"))).await.unwrap();
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM_ROTATED"));
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM_ROTATED"));
 }
 
 #[tokio::test]
@@ -334,7 +348,7 @@ async fn web_login_falls_back_to_the_exchange_when_the_page_ticket_is_refused() 
     let auth = FakeDirect { refresh: Some(Err((401, "wrong app".into()))), exchange: signed_in(Some("RM_X")), ..Default::default() };
     commands::complete_web_login(&auth, &store, &capture(Some("WEB_TICKET"), Some("RM_FROM_PAGE"))).await.unwrap();
     assert_eq!(*auth.calls.lock().unwrap(), ["refresh RM_FROM_PAGE", "exchange WEB_TICKET true"]);
-    assert_eq!(secrets.get(&remember_me_key("prof-1")).unwrap().as_deref(), Some("RM_X"));
+    assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM_X"));
 
     // With no ticket to fall back on, the refusal is the answer.
     let (_d, _s, store) = self::store();
@@ -482,16 +496,4 @@ fn finds_the_game_launcher_in_the_first_dir_that_has_it() {
     assert_eq!(commands::find_game_launcher(&dirs), Some(b.path().join("UbisoftGameLauncher.exe")));
     fs::write(a.path().join(commands::GAME_LAUNCHER_EXE), b"MZ").unwrap();
     assert_eq!(commands::find_game_launcher(&dirs), Some(a.path().join("UbisoftGameLauncher.exe")));
-}
-
-#[tokio::test]
-async fn prepare_run_records_the_install_dir() {
-    let games = tempfile::tempdir().unwrap();
-    let (exe, reg) = install_game(games.path());
-    let (_d, _s, store) = store();
-    store.save_login(&DirectLogin { session: session("prof-1", "OLD"), remember_me_ticket: Some("RM1".into()) }).unwrap();
-    let auth = FakeDirect { refresh: refreshed(None), ..Default::default() };
-    let run = commands::prepare_run(&RunArgs { product_id: 3352, ..Default::default() }, &store, &auth, None, &reg).await.unwrap();
-    assert_eq!(run.install_dir, games.path().join("UNO"));
-    assert_eq!(run.working_dir, exe.parent().unwrap());
 }

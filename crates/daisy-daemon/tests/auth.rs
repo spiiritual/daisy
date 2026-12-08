@@ -1,9 +1,15 @@
+//! UbiServices sign-in (Steam and direct) against a local HTTP mock.
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
+use daisy_daemon::auth::{
+    AccountSession, AuthError, AuthProvider, DirectAuth, DirectLogin, LoginStep, SteamTickets, TwoFactorChallenge,
+    UbiServicesAuth, USER_AGENT,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use daisy_daemon::auth::{AccountSession, AuthError, AuthProvider, SteamTickets, UbiServicesAuth};
 
 #[derive(Debug, Clone)]
 struct Seen {
@@ -102,17 +108,18 @@ const SESSION_JSON: &str = r#"{
   "sessionKey": "key"
 }"#;
 
+/// Answers every session request with `session` and `GET /v3/users/user-1` with [`USER_JSON`].
+fn session_then_user(session: String) -> Responder {
+    Arc::new(move |req: &Seen, _| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v3/profiles/sessions") => (200, session.clone()),
+        ("GET", "/v3/users/user-1") => (200, USER_JSON.to_string()),
+        _ => (404, "{}".to_string()),
+    })
+}
+
 #[tokio::test]
 async fn login_steam_parses_session_and_headers() {
-    let (base, seen) = mock(Arc::new(|req: &Seen, _| match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v3/profiles/sessions") => (200, SESSION_JSON.to_string()),
-        ("GET", "/v3/users/user-1") => (
-            200,
-            r#"{"userId":"user-1","username":"acct_name","email":"person@example.com","country":"CA"}"#.to_string(),
-        ),
-        _ => (404, "{}".to_string()),
-    }))
-    .await;
+    let (base, seen) = mock(session_then_user(SESSION_JSON.to_string())).await;
 
     let auth = UbiServicesAuth::new(base, APP_ID);
     let s = auth.login_steam(&tickets()).await.unwrap();
@@ -129,18 +136,9 @@ async fn login_steam_parses_session_and_headers() {
 
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
-    let login = &seen[0];
-    assert_eq!(login.method, "POST");
-    assert_eq!(login.path, "/v3/profiles/sessions");
-    assert_eq!(login.headers["ubi-appid"], APP_ID);
-    // Exactly what the real launcher sent (captured with tools/sniffer/sniff_http.py).
-    assert_eq!(login.headers["authorization"], "steam t=CAIQSECRETB64+/==");
-    assert_eq!(login.headers["ubi-requestedplatformtype"], "uplay");
-    assert_eq!(login.headers["user-agent"], daisy_daemon::auth::USER_AGENT);
-    assert_eq!(login.headers["cache-control"], "private, no-cache, no-transform");
-    assert_eq!(login.headers["pragma"], "no-cache, no-transform");
-    assert!(login.headers["content-type"].starts_with("application/json"));
-    assert_eq!(login.body, r#"{"rememberMe":true}"#);
+    // Exactly what the real launcher sent.
+    assert_launcher_headers(&seen[0], true);
+    assert_eq!(seen[0].headers["authorization"], "steam t=CAIQSECRETB64+/==");
 
     let me = &seen[1];
     assert_eq!(me.headers["authorization"], "Ubi_v1 t=UBI_TICKET_SECRET");
@@ -198,7 +196,7 @@ fn redacts_tokens_in_debug() {
 fn signs_in_as_ubisoft_connect() {
     // The real launcher signs in under its own app id even when starting Siege; Siege's id got 403.
     assert_eq!(daisy_daemon::auth::UBI_APP_ID_CONNECT, "f68a4bb5-608a-4ff2-8123-be8ef797e0a6");
-    assert!(daisy_daemon::auth::USER_AGENT.starts_with("Massgate_"));
+    assert_eq!(USER_AGENT, "Massgate_175.2.0.13423");
 }
 
 #[test]
@@ -226,9 +224,6 @@ fn steam_tickets_from_game_start_block() {
 
 // ---- Direct (email/password, 2FA, remember-me) sign-in ----
 
-use base64::Engine as _;
-use daisy_daemon::auth::{DirectAuth, DirectLogin, LoginStep, TwoFactorChallenge};
-
 const EMAIL: &str = "person@example.com";
 const PASSWORD: &str = "hunter2:SECRET_PW";
 
@@ -244,19 +239,18 @@ fn direct_session_json(ticket: &str, remember_me: &str) -> String {
 const TWO_FA_JSON: &str = r#"{"platformType":"uplay","ticket":null,"twoFactorAuthenticationTicket":"TWOFA_TICKET_SECRET",
   "profileId":null,"userId":null,"sessionId":null,"rememberMeTicket":null}"#;
 
-fn user_json() -> String {
-    r#"{"userId":"user-1","username":"acct_name","email":"person@example.com","country":"CA"}"#.to_string()
-}
+const USER_JSON: &str = r#"{"userId":"user-1","username":"acct_name","email":"person@example.com","country":"CA"}"#;
 
-/// The headers every session request must carry, whatever its Authorization scheme.
-fn assert_launcher_headers(req: &Seen) {
-    assert_eq!(req.method, "POST");
-    assert_eq!(req.path, "/v3/profiles/sessions");
+/// The headers and body every session request must carry, whatever its Authorization scheme.
+fn assert_launcher_headers(req: &Seen, remember_me: bool) {
+    assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/v3/profiles/sessions"));
     assert_eq!(req.headers["ubi-appid"], APP_ID);
     assert_eq!(req.headers["ubi-requestedplatformtype"], "uplay");
-    assert_eq!(req.headers["user-agent"], daisy_daemon::auth::USER_AGENT);
+    assert_eq!(req.headers["user-agent"], USER_AGENT);
+    assert_eq!(req.headers["cache-control"], "private, no-cache, no-transform");
+    assert_eq!(req.headers["pragma"], "no-cache, no-transform");
     assert!(req.headers["content-type"].starts_with("application/json"));
-    assert_eq!(req.body, r#"{"rememberMe":true}"#);
+    assert_eq!(req.body, format!(r#"{{"rememberMe":{remember_me}}}"#));
 }
 
 fn assert_no_secrets(text: &str) {
@@ -267,13 +261,7 @@ fn assert_no_secrets(text: &str) {
 
 #[tokio::test]
 async fn password_login_without_2fa() {
-    let (base, seen) = mock(Arc::new(|req: &Seen, _| match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v3/profiles/sessions") => (200, direct_session_json("UBI_TICKET_SECRET", "RM_SECRET")),
-        ("GET", "/v3/users/user-1") => (200, user_json()),
-        _ => (404, "{}".to_string()),
-    }))
-    .await;
-
+    let (base, seen) = mock(session_then_user(direct_session_json("UBI_TICKET_SECRET", "RM_SECRET"))).await;
     let step = UbiServicesAuth::new(base, APP_ID).login_password(EMAIL, PASSWORD).await.unwrap();
     assert_no_secrets(&format!("{step:?}"));
     let LoginStep::Done(login) = step else { panic!("expected a session, got {step:?}") };
@@ -285,7 +273,7 @@ async fn password_login_without_2fa() {
 
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
-    assert_launcher_headers(&seen[0]);
+    assert_launcher_headers(&seen[0], true);
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{EMAIL}:{PASSWORD}"));
     assert_eq!(seen[0].headers["authorization"], format!("Basic {basic}"));
     assert!(!seen[0].headers.contains_key("ubi-2facode"));
@@ -300,7 +288,7 @@ async fn password_login_with_2fa_challenge() {
             (200, direct_session_json("UBI_TICKET_SECRET", "RM_SECRET"))
         }
         ("POST", "/v3/profiles/sessions") => (401, r#"{"message":"Invalid 2FA code"}"#.to_string()),
-        ("GET", "/v3/users/user-1") => (200, user_json()),
+        ("GET", "/v3/users/user-1") => (200, USER_JSON.to_string()),
         _ => (404, "{}".to_string()),
     }))
     .await;
@@ -321,25 +309,20 @@ async fn password_login_with_2fa_challenge() {
 
     let seen = seen.lock().unwrap().clone();
     let answer = &seen[2];
-    assert_launcher_headers(answer);
+    assert_launcher_headers(answer, true);
     assert_eq!(answer.headers["authorization"], "ubi_2fa_v1 t=TWOFA_TICKET_SECRET");
     assert_eq!(answer.headers["ubi-2facode"], "123456", "the code is sent trimmed");
 }
 
 #[tokio::test]
 async fn refresh_from_remember_me_ticket() {
-    let (base, seen) = mock(Arc::new(|req: &Seen, _| match (req.method.as_str(), req.path.as_str()) {
-        ("POST", "/v3/profiles/sessions") => (200, direct_session_json("UBI_TICKET_SECRET", "RM_ROTATED_SECRET")),
-        ("GET", "/v3/users/user-1") => (200, user_json()),
-        _ => (404, "{}".to_string()),
-    }))
-    .await;
+    let (base, seen) = mock(session_then_user(direct_session_json("UBI_TICKET_SECRET", "RM_ROTATED_SECRET"))).await;
     let login = UbiServicesAuth::new(base, APP_ID).refresh_remember_me("RM_SECRET").await.unwrap();
     assert_eq!(login.session.ticket, "UBI_TICKET_SECRET");
     assert_eq!(login.remember_me_ticket.as_deref(), Some("RM_ROTATED_SECRET"));
     assert_no_secrets(&format!("{login:?}"));
     let seen = seen.lock().unwrap().clone();
-    assert_launcher_headers(&seen[0]);
+    assert_launcher_headers(&seen[0], true);
     assert_eq!(seen[0].headers["authorization"], "rm_v1 t=RM_SECRET");
 }
 
@@ -384,7 +367,7 @@ async fn exchange_ubi_ticket_matches_the_capture() {
     let (base, seen) = mock(Arc::new(|req: &Seen, _| match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v3/profiles/sessions") if req.body.contains("true") => (200, direct_session_json("UBI_TICKET_SECRET", "RM_SECRET")),
         ("POST", "/v3/profiles/sessions") => (200, CAPTURED_UBI_V1_RESPONSE.to_string()),
-        ("GET", "/v3/users/user-1") => (200, user_json()),
+        ("GET", "/v3/users/user-1") => (200, USER_JSON.to_string()),
         _ => (404, "{}".to_string()),
     }))
     .await;
@@ -401,20 +384,11 @@ async fn exchange_ubi_ticket_matches_the_capture() {
     assert_eq!(login.remember_me_ticket.as_deref(), Some("RM_SECRET"));
 
     let seen = seen.lock().unwrap().clone();
-    let first = &seen[0];
-    assert_eq!(first.method, "POST");
-    assert_eq!(first.path, "/v3/profiles/sessions");
-    assert_eq!(first.headers["authorization"], "ubi_v1 t=WEB_TICKET_SECRET");
-    assert_eq!(first.headers["ubi-appid"], APP_ID);
-    assert_eq!(first.headers["ubi-requestedplatformtype"], "uplay");
-    assert_eq!(first.headers["user-agent"], "Massgate_175.2.0.13423");
-    assert_eq!(first.headers["cache-control"], "private, no-cache, no-transform");
-    assert_eq!(first.headers["pragma"], "no-cache, no-transform");
-    assert!(first.headers["content-type"].starts_with("application/json"));
-    assert_eq!(first.body, r#"{"rememberMe":false}"#, "20 bytes, as captured");
-    assert_eq!(first.body.len(), 20);
+    assert_launcher_headers(&seen[0], false);
+    assert_eq!(seen[0].headers["authorization"], "ubi_v1 t=WEB_TICKET_SECRET");
+    assert_eq!(seen[0].body.len(), 20, "as captured");
     let second = seen.iter().filter(|r| r.method == "POST").nth(1).unwrap();
-    assert_eq!(second.body, r#"{"rememberMe":true}"#);
+    assert_launcher_headers(second, true);
     assert_eq!(second.headers["authorization"], "ubi_v1 t=WEB_TICKET_SECRET");
 }
 

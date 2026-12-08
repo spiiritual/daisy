@@ -20,16 +20,17 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use daisy_app::data::OverlayData;
+use daisy_app::data::{GameInvite, OverlayData, Presence};
 use daisy_app::hotkey::{Hotkey, HotkeyReject, HotkeySpec, Mods};
 use daisy_app::model::{self, Intent, OverlayModel, TriggerSource};
 use daisy_app::settings_store::{Persisted, SettingsStore};
 use daisy_app::state::{self, Panel, PendingAction, Rect, Toast, ToastKind, UiState, Vec2};
 use daisy_app::win32::{self, Hwnd};
+use daisy_app::{avatars, live};
 use daisy_ipc::{FriendPicker, GameInviteInfo, UiCommand};
 use gpui::{
-    actions, canvas, div, prelude::*, px, App, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Point, Pixels, ScrollHandle, Subscription, WeakEntity, Window,
+    actions, canvas, div, prelude::*, px, App, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Point, Pixels, ScrollHandle, Subscription, WeakEntity, Window,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -85,8 +86,18 @@ pub struct LaunchOptions {
     pub hotkey: Option<HotkeySpec>,
     /// Started by `daisy-daemon` (`--daemon-pid`): quit when it goes away.
     pub quit_with_daemon: bool,
-    /// Profile ids to the background avatar worker ([`daisy_app::avatars::spawn_worker`]); `None`: initials only.
+    /// Profile ids to the background avatar worker; `None`: initials only.
     pub avatars: Option<UnboundedSender<String>>,
+}
+
+/// `--preview` presets: open panels, the UNO picker, the presence popover, the closed state, the demo toasts.
+#[derive(Clone, Debug, Default)]
+pub struct Preset {
+    pub panels: Option<Vec<Panel>>,
+    pub picker: bool,
+    pub popover: bool,
+    pub closed: bool,
+    pub toasts: bool,
 }
 
 pub struct Overlay {
@@ -113,12 +124,11 @@ pub struct Overlay {
     vp: (f32, f32),
     fps_seed: u32,
     chat_scroll: ScrollHandle,
-    /// The `OverlayModel::friends_rev` last copied into `ui` (live mode only).
+    /// The model's `friends_rev` / `invites_rev` last copied into `ui` (live mode only).
     friends_rev: u64,
+    invites_rev: u64,
     /// The user picked a presence in this run: from then on it is ours, not the daemon's snapshot.
     presence_picked: bool,
-    /// The `OverlayModel::invites_rev` last copied into `ui`.
-    invites_rev: u64,
     /// Where settings are saved, and what was last written (or loaded), so unchanged settings aren't rewritten.
     store: Option<SettingsStore>,
     last_saved: Option<Persisted>,
@@ -137,6 +147,14 @@ pub fn now_hm() -> String {
         st
     };
     format!("{}:{:02}", t.wHour, t.wMinute)
+}
+
+/// Register the global overlay hotkey; each press is sent on `tx`.
+pub fn register_hotkey(spec: &HotkeySpec, tx: &UnboundedSender<()>) -> Result<Hotkey, String> {
+    let tx = tx.clone();
+    Hotkey::register(spec, move || {
+        let _ = tx.send(());
+    })
 }
 
 impl Overlay {
@@ -176,11 +194,15 @@ impl Overlay {
             composer: cx.new(|cx| TextInput::new(format!("Message {first_thread}"), cx)),
             picker_search: cx.new(|cx| TextInput::new("Search friends", cx)),
         };
-        let subs = vec![
-            cx.subscribe_in(&inputs.friend_search, window, |this, _, ev: &InputEvent, window, cx| match ev {
+        let search = |this: &mut Self, _: &Entity<TextInput>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
+            match ev {
                 InputEvent::Cancel => this.escape(window, cx),
                 _ => cx.notify(),
-            }),
+            }
+        };
+        let subs = vec![
+            cx.subscribe_in(&inputs.friend_search, window, search),
+            cx.subscribe_in(&inputs.picker_search, window, search),
             cx.subscribe_in(&inputs.add_friend, window, |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit => this.submit_add_friend(window, cx),
                 // Esc collapses the field, never closes the overlay.
@@ -191,10 +213,6 @@ impl Overlay {
                 InputEvent::Submit => this.send_message(cx),
                 InputEvent::Cancel => this.escape(window, cx),
                 InputEvent::Changed => cx.notify(),
-            }),
-            cx.subscribe_in(&inputs.picker_search, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Cancel => this.escape(window, cx),
-                _ => cx.notify(),
             }),
         ];
 
@@ -227,8 +245,8 @@ impl Overlay {
             fps_seed: 0x2545_f491,
             chat_scroll: ScrollHandle::new(),
             friends_rev: 0,
-            presence_picked: false,
             invites_rev: 0,
+            presence_picked: false,
             store: opts.store.clone(),
             last_saved,
             avatar_tx: opts.avatars.clone(),
@@ -250,21 +268,16 @@ impl Overlay {
 
     /// Our own profile id: the live session's, else the data's stand-in (preview).
     fn self_profile_id(&self) -> Option<&str> {
-        self.model
-            .session
-            .as_ref()
-            .map(|s| s.profile_id.as_str())
-            .filter(|id| !id.is_empty())
-            .or_else(|| Some(self.ui.data.self_id.as_str()).filter(|id| !id.is_empty()))
+        let session = self.model.session.as_ref().map(|s| s.profile_id.as_str());
+        session.filter(|id| !id.is_empty()).or_else(|| Some(self.ui.data.self_id.as_str()).filter(|id| !id.is_empty()))
     }
 
     pub(crate) fn self_pic(&self) -> Option<Arc<Path>> {
         self.self_profile_id().and_then(|id| self.pic(id))
     }
 
-    /// Ask the avatar worker for everyone on screen we haven't asked about yet: us, friends, friend requests, the
-    /// pending invite's sender, and toast senders. Never blocks; the worker answers through
-    /// [`Overlay::avatar_ready`].
+    /// Ask the avatar worker (without blocking) for everyone on screen not asked about yet: us, friends, friend
+    /// requests, the pending invite's sender and toast senders. It answers through [`Overlay::avatar_ready`].
     pub fn request_avatars(&mut self) {
         let Some(tx) = self.avatar_tx.clone() else { return };
         let d = &self.ui.data;
@@ -275,7 +288,7 @@ impl Overlay {
             .chain(d.requests.iter().map(|r| r.id.as_str()))
             .chain(d.invite.iter().map(|i| i.from.as_str()))
             .chain(self.ui.toasts.iter().filter_map(|t| t.friend.as_deref()))
-            .filter(|id| daisy_app::avatars::valid_profile_id(id) && !self.avatars_requested.contains(*id))
+            .filter(|id| avatars::valid_profile_id(id) && !self.avatars_requested.contains(*id))
             .map(str::to_string)
             .collect();
         for id in ids {
@@ -352,8 +365,7 @@ impl Overlay {
             Intent::ShowPicker(picker) => self.show_live_picker(picker, window, cx),
             Intent::PickerClosed(id) => {
                 if self.ui.picker.as_ref().is_some_and(|p| p.picker_id == id) {
-                    self.ui.close_picker(self.vp);
-                    self.close(cx);
+                    self.drop_picker(cx);
                 }
             }
             Intent::InviteReceived(invite) => self.invite_received(&invite, cx),
@@ -364,8 +376,7 @@ impl Overlay {
                 }
                 // The daemon cancels its pickers when its UI goes away.
                 if self.ui.picker.is_some() {
-                    self.ui.close_picker(self.vp);
-                    self.close(cx);
+                    self.drop_picker(cx);
                 }
             }
             Intent::Quit => self.quit(cx),
@@ -446,6 +457,7 @@ impl Overlay {
         self.closed_layer_shown = keep;
         cx.notify();
 
+        // Deferred like in `open`: these Win32 calls re-enter the window procedure.
         let overlay = self.hwnd;
         let restore_to = self.restore_to.take();
         cx.spawn(async move |_this, _cx| {
@@ -472,23 +484,23 @@ impl Overlay {
     /// The closed layer only draws over a running game (or in preview), and only when it has something to show.
     fn closed_layer_has_content(&self) -> bool {
         let game = self.preview || !self.model.active_game_pids.is_empty();
-        game && (!self.ui.toasts.is_empty()
-            || self.ui.hud_visible()
-            || (self.ui.settings.fps && self.ui.data.fps.is_some()))
+        game && (!self.ui.toasts.is_empty() || self.ui.hud_visible() || self.fps_shown())
+    }
+
+    fn fps_shown(&self) -> bool {
+        self.ui.settings.fps && self.ui.data.fps.is_some()
     }
 
     /// While closed: show the click-through layer when it has content, hide the window when it does not.
     fn sync_closed_layer(&mut self, cx: &mut Context<Self>) {
-        if self.model.open {
-            return;
-        }
         let want = self.closed_layer_has_content();
-        if want == self.closed_layer_shown {
+        if self.model.open || want == self.closed_layer_shown {
             return;
         }
         self.closed_layer_shown = want;
         let overlay = self.hwnd;
         let rect = want.then(|| self.target(None).0);
+        // Deferred like in `open`: these Win32 calls re-enter the window procedure.
         cx.spawn(async move |_this, _cx| match rect {
             Some(rect) => {
                 win32::set_click_through(overlay, true);
@@ -524,21 +536,10 @@ impl Overlay {
         cx.notify();
     }
 
-    fn close_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
-        self.ui.layout.close_panel(p);
-        cx.notify();
-    }
-
     /// The game's "invite friends" flow: the UNO picker takes over the panel area.
-    pub fn show_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ui.open_picker(self.vp);
-        self.bump_panel(Panel::Picker);
-        self.inputs.picker_search.update(cx, |i, cx| i.clear(cx));
-        if self.model.open {
-            cx.notify();
-        } else {
-            self.open(TriggerSource::Hotkey, None, window, cx);
-        }
+        self.present_picker(TriggerSource::Hotkey, None, window, cx);
     }
 
     /// The daemon relayed a game's picker request: show it over the game (only live; the preview has no daemon).
@@ -548,13 +549,23 @@ impl Overlay {
         }
         let game_pid = picker.game_pid;
         self.ui.open_live_picker(picker, self.vp);
+        self.present_picker(TriggerSource::InGame { section: 5 }, game_pid, window, cx);
+    }
+
+    fn present_picker(&mut self, source: TriggerSource, game_pid: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
         self.bump_panel(Panel::Picker);
         self.inputs.picker_search.update(cx, |i, cx| i.clear(cx));
         if self.model.open {
             cx.notify();
         } else {
-            self.open(TriggerSource::InGame { section: 5 }, game_pid, window, cx);
+            self.open(source, game_pid, window, cx);
         }
+    }
+
+    /// The daemon's picker went away: take it (and the overlay) down.
+    fn drop_picker(&mut self, cx: &mut Context<Self>) {
+        self.ui.close_picker(self.vp);
+        self.close(cx);
     }
 
     fn finish_picker(&mut self, send: bool, cx: &mut Context<Self>) {
@@ -598,12 +609,10 @@ impl Overlay {
 
     /// Settings → Overlay hotkey is listening: the next non-modifier key becomes the hotkey.
     fn capture_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        if !self.ui.capturing_hotkey {
-            return;
-        }
         let k = &ev.keystroke;
-        if k.key == "escape" {
-            return; // handled by the CloseOverlay action
+        // Escape is handled by the CloseOverlay action.
+        if !self.ui.capturing_hotkey || k.key == "escape" {
+            return;
         }
         cx.stop_propagation();
         let m = k.modifiers;
@@ -640,15 +649,8 @@ impl Overlay {
         }
         self.ui.capturing_hotkey = false;
         self.ui.hotkey_hint = None;
-        let tx = self.hotkey_tx.clone();
-        let register = |spec: &HotkeySpec| {
-            let tx = tx.clone();
-            Hotkey::register(spec, move || {
-                let _ = tx.send(());
-            })
-        };
         if let Some(spec) = new {
-            match register(&spec) {
+            match register_hotkey(&spec, &self.hotkey_tx) {
                 Ok(h) => {
                     tracing::info!(hotkey = %spec.label(), "overlay hotkey changed");
                     self.hotkey = Some(h);
@@ -663,16 +665,12 @@ impl Overlay {
         }
         if self.hotkey.is_none() {
             let old = self.ui.settings.hotkey.clone();
-            match register(&old) {
+            match register_hotkey(&old, &self.hotkey_tx) {
                 Ok(h) => self.hotkey = Some(h),
                 Err(e) => {
                     tracing::error!("restoring the overlay hotkey failed: {e}");
-                    let t = Toast::new(
-                        ToastKind::Info,
-                        "Overlay hotkey is off",
-                        format!("{} could not be re-registered · pick another in Settings", old.label()),
-                    );
-                    self.push_toast(t, true, cx);
+                    let sub = format!("{} could not be re-registered · pick another in Settings", old.label());
+                    self.push_toast(Toast::new(ToastKind::Info, "Overlay hotkey is off", sub), true, cx);
                 }
             }
         }
@@ -692,29 +690,25 @@ impl Overlay {
     }
 
     fn click_toast(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(t) = self.ui.dismiss_toast(id) {
-            if let Some(p) = t.opens {
-                self.show_panel(p);
-            }
+        if let Some(p) = self.ui.dismiss_toast(id).and_then(|t| t.opens) {
+            self.show_panel(p);
         }
         cx.notify();
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         let mut changed = self.ui.expire_toasts(Instant::now());
-        if self.preview && self.ui.settings.fps {
-            if let Some(fps) = self.ui.data.fps {
-                // xorshift jitter around 144 (141 while the overlay is up, like the prototype).
-                self.fps_seed ^= self.fps_seed << 13;
-                self.fps_seed ^= self.fps_seed >> 17;
-                self.fps_seed ^= self.fps_seed << 5;
-                let target: i32 = if self.model.open { 141 } else { 144 };
-                let next = target + (self.fps_seed % 5) as i32 - 2;
-                let next = ((fps as i32 + next) / 2).max(1) as u32;
-                if next != fps {
-                    self.ui.data.fps = Some(next);
-                    changed = true;
-                }
+        if let Some(fps) = self.ui.data.fps.filter(|_| self.preview && self.ui.settings.fps) {
+            // xorshift jitter around 144 (141 while the overlay is up, like the prototype).
+            self.fps_seed ^= self.fps_seed << 13;
+            self.fps_seed ^= self.fps_seed >> 17;
+            self.fps_seed ^= self.fps_seed << 5;
+            let target: i32 = if self.model.open { 141 } else { 144 };
+            let next = target + (self.fps_seed % 5) as i32 - 2;
+            let next = ((fps as i32 + next) / 2).max(1) as u32;
+            if next != fps {
+                self.ui.data.fps = Some(next);
+                changed = true;
             }
         }
         if changed {
@@ -725,22 +719,19 @@ impl Overlay {
 
     // ----- friends / chat / misc actions -----
 
-    /// Copy the daemon's friends, requests and presence (from the control pipe) into what the panels show. Not in
-    /// preview: that keeps its placeholder friends.
-    ///
-    /// Then asks for the profile pictures of anyone new (friends, requests, invite senders, and us once the
-    /// session is known), so `Snapshot` / `FriendsUpdated` / `SessionUpdated` all start avatar loads.
+    /// Copy the daemon's friends, requests and presence (from the control pipe) into what the panels show (not in
+    /// preview: that keeps its placeholder friends), then ask for the profile pictures of anyone new.
     pub fn sync_live(&mut self) {
         if !self.preview {
             if self.model.invites_rev != self.invites_rev {
                 self.invites_rev = self.model.invites_rev;
-                daisy_app::live::apply_invites(&mut self.ui, &self.model.invites);
+                live::apply_invites(&mut self.ui, &self.model.invites);
             }
             if self.model.friends_rev != self.friends_rev {
                 self.friends_rev = self.model.friends_rev;
-                daisy_app::live::apply_friends(&mut self.ui, &self.model.friends, &self.model.requests);
+                live::apply_friends(&mut self.ui, &self.model.friends, &self.model.requests);
                 if let Some(p) = self.model.presence.filter(|_| !self.presence_picked) {
-                    self.ui.presence = daisy_app::live::presence_from_ipc(p);
+                    self.ui.presence = live::presence_from_ipc(p);
                 }
             }
         }
@@ -771,11 +762,11 @@ impl Overlay {
     }
 
     /// The presence popover: show it at once, and have the daemon tell Ubisoft.
-    fn set_presence(&mut self, p: daisy_app::data::Presence, cx: &mut Context<Self>) {
+    fn set_presence(&mut self, p: Presence, cx: &mut Context<Self>) {
         self.ui.presence = p;
         self.ui.popover = false;
         self.presence_picked = true;
-        self.send(UiCommand::SetPresence { status: daisy_app::live::presence_to_ipc(p) });
+        self.send(UiCommand::SetPresence { status: live::presence_to_ipc(p) });
         cx.notify();
     }
 
@@ -791,27 +782,12 @@ impl Overlay {
         cx.notify();
     }
 
-    /// Send a live action's command (the preview's actions are done locally and return none).
-    fn send_action(&mut self, cmd: Option<UiCommand>, cx: &mut Context<Self>) {
-        if let Some(cmd) = cmd {
+    /// Do a friends action: live, it returns the command for the daemon; the preview does it locally.
+    fn act(&mut self, action: impl FnOnce(&mut UiState) -> Option<UiCommand>, cx: &mut Context<Self>) {
+        if let Some(cmd) = action(&mut self.ui) {
             self.send(cmd);
         }
         cx.notify();
-    }
-
-    fn accept_request(&mut self, id: &str, cx: &mut Context<Self>) {
-        let cmd = self.ui.accept_request(id);
-        self.send_action(cmd, cx);
-    }
-
-    fn decline_request(&mut self, id: &str, cx: &mut Context<Self>) {
-        let cmd = self.ui.decline_request(id);
-        self.send_action(cmd, cx);
-    }
-
-    fn invite_friend(&mut self, id: &str, cx: &mut Context<Self>) {
-        let cmd = self.ui.invite_friend(id);
-        self.send_action(cmd, cx);
     }
 
     fn submit_add_friend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -819,7 +795,7 @@ impl Overlay {
         match self.ui.add_friend(&name) {
             Ok(cmd) => {
                 self.set_add_open(false, window, cx);
-                self.send_action(cmd, cx);
+                self.act(|_| cmd, cx);
             }
             Err(e) => {
                 tracing::debug!(?e, "add friend rejected");
@@ -859,11 +835,14 @@ impl Overlay {
         cx.notify();
     }
 
-    /// Decline the invite on show: live, Ubisoft hears about it; in the preview it just goes away.
+    /// Whether the invite on show is a live one (Ubisoft hears about the answer) rather than the preview's.
+    fn live_invite(&self) -> bool {
+        self.ui.data.invite.as_ref().is_some_and(|i| i.invite_id.is_some())
+    }
+
     fn decline_invite(&mut self, cx: &mut Context<Self>) {
-        if self.ui.data.invite.as_ref().is_some_and(|i| i.invite_id.is_some()) {
-            let cmd = self.ui.respond_invite(false);
-            self.send_action(cmd, cx);
+        if self.live_invite() {
+            self.act(|ui| ui.respond_invite(false), cx);
         } else {
             self.ui.data.invite = None;
             cx.notify();
@@ -871,17 +850,15 @@ impl Overlay {
     }
 
     fn accept_invite(&mut self, cx: &mut Context<Self>) {
-        if self.ui.data.invite.as_ref().is_some_and(|i| i.invite_id.is_some()) {
-            // Live: the daemon hands the session to the game; the result closes the overlay.
-            let cmd = self.ui.respond_invite(true);
-            self.send_action(cmd, cx);
+        if self.live_invite() {
+            // The daemon hands the session to the game; the result closes the overlay.
+            self.act(|ui| ui.respond_invite(true), cx);
             return;
         }
         // The preview: pretend to join.
-        let Some(from) = self.ui.data.invite.as_ref().filter(|i| !i.joining).map(|i| i.from.clone()) else { return };
-        if let Some(inv) = self.ui.data.invite.as_mut() {
-            inv.joining = true;
-        }
+        let Some(inv) = self.ui.data.invite.as_mut().filter(|i| !i.joining) else { return };
+        inv.joining = true;
+        let from = inv.from.clone();
         let who = self.ui.data.friend(&from).map(|f| f.name.clone()).unwrap_or_default();
         let game = self.ui.data.game_title.clone().unwrap_or_else(|| "Squad".into());
         // The overlay session this accept belongs to: if the user closes and reopens within the delay, the new
@@ -902,55 +879,49 @@ impl Overlay {
         .detach();
     }
 
-    fn open_store(&self, cx: &mut App) {
-        cx.open_url(STORE_URL);
-    }
+    // ----- `--preview` presets -----
 
-    // ----- preview presets (`--preview --panels/--picker/--popover/--toasts`) -----
-
-    pub fn preview_set_panels(&mut self, panels: &[Panel], cx: &mut Context<Self>) {
-        self.ui.layout.set_open(panels, self.vp);
-        self.ui.layout.reset(self.vp);
-        for p in panels {
-            self.bump_panel(*p);
+    /// Open the preview demo in `preset`'s state, like the prototype's screenshot URL params.
+    pub fn preview(&mut self, preset: &Preset, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(TriggerSource::Hotkey, None, window, cx);
+        if let Some(panels) = &preset.panels {
+            self.ui.layout.set_open(panels, self.vp);
+            self.ui.layout.reset(self.vp);
+            for p in panels {
+                self.bump_panel(*p);
+            }
         }
-        cx.notify();
-    }
-
-    pub fn preview_pick(&mut self, ids: &[&str], cx: &mut Context<Self>) {
-        for id in ids {
-            self.ui.toggle_pick(id);
+        if preset.picker {
+            self.show_picker(window, cx);
+            self.ui.toggle_pick("v");
+            self.ui.toggle_pick("l");
         }
-        cx.notify();
-    }
-
-    pub fn preview_popover(&mut self, cx: &mut Context<Self>) {
-        self.ui.popover = true;
+        self.ui.popover |= preset.popover;
+        if preset.closed {
+            self.close(cx);
+        }
+        if preset.toasts {
+            self.preview_toasts(cx);
+        }
         cx.notify();
     }
 
     /// The prototype's demo strip: a squad invite, an achievement, and a friend coming online.
-    pub fn preview_toasts(&mut self, cx: &mut Context<Self>) {
-        let hold = Duration::from_secs(3600); // keep them up for screenshots
-        self.ui.data.invite = Some(daisy_app::data::GameInvite {
-            from: "v".into(),
-            detail: "Rainbow Six Siege · casual squad · 1 of 5".into(),
-            joining: false,
-            invite_id: None,
-        });
-        let mut t = Toast::new(ToastKind::Invite, "Vireo invited you", "Rainbow Six Siege · casual squad · 1 of 5").with_friend("v");
-        t.life = hold;
-        self.push_toast(t, false, cx);
-        let mut t = Toast::new(ToastKind::Achievement, "Achievement unlocked", "Untouchable · Win a round without taking damage");
-        t.life = hold;
-        self.push_toast(t, false, cx);
+    fn preview_toasts(&mut self, cx: &mut Context<Self>) {
+        let detail = "Rainbow Six Siege · casual squad · 1 of 5";
+        self.ui.data.invite = Some(GameInvite { from: "v".into(), detail: detail.into(), joining: false, invite_id: None });
         if let Some(f) = self.ui.data.friend_mut("n") {
-            f.presence = daisy_app::data::Presence::Online;
+            f.presence = Presence::Online;
             f.status = "Online · just now".into();
         }
-        let mut t = Toast::new(ToastKind::FriendOnline, "nullbyte", "is online").with_friend("n");
-        t.life = hold;
-        self.push_toast(t, false, cx);
+        for mut t in [
+            Toast::new(ToastKind::Invite, "Vireo invited you", detail).with_friend("v"),
+            Toast::new(ToastKind::Achievement, "Achievement unlocked", "Untouchable · Win a round without taking damage"),
+            Toast::new(ToastKind::FriendOnline, "nullbyte", "is online").with_friend("n"),
+        ] {
+            t.life = Duration::from_secs(3600); // keep them up for screenshots
+            self.push_toast(t, false, cx);
+        }
     }
 
     // ----- dragging -----
@@ -1005,13 +976,13 @@ impl Overlay {
             move |_, _, window, _| {
                 let w = weak.clone();
                 window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
-                    if phase == gpui::DispatchPhase::Capture {
+                    if phase == DispatchPhase::Capture {
                         let _ = w.update(cx, |this, cx| this.drag_move(ev, cx));
                     }
                 });
                 let w = weak.clone();
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _window, cx| {
-                    if phase == gpui::DispatchPhase::Capture {
+                    if phase == DispatchPhase::Capture {
                         let _ = w.update(cx, |this, cx| this.drag_end(cx));
                     }
                 });
@@ -1040,17 +1011,13 @@ impl Overlay {
             let p = self.ui.hud_position(self.vp);
             obs.push(Rect::new(p.x, p.y, self.ui.hud_size.0, self.ui.hud_size.1));
         }
-        if self.ui.settings.fps && self.ui.data.fps.is_some() {
+        if self.fps_shown() {
             obs.push(m.fps.unwrap_or(Rect::new(20.0, 20.0, 84.0, 28.0)));
         }
         if self.model.open {
-            if let Some(bar) = m.bar {
-                obs.push(bar);
-            }
-            if self.ui.popover {
-                if let Some(me) = m.me_button {
-                    obs.push(Rect::new(me.x, me.bottom() + 14.0, 236.0, 4.0 * 34.0 + 12.0));
-                }
+            obs.extend(m.bar);
+            if let Some(me) = m.me_button.filter(|_| self.ui.popover) {
+                obs.push(Rect::new(me.x, me.bottom() + 14.0, 236.0, 4.0 * 34.0 + 12.0));
             }
         }
         obs
@@ -1066,15 +1033,9 @@ pub fn measure(
 ) -> impl IntoElement {
     let cell = cell.clone();
     canvas(
-        move |bounds, _window, cx| {
-            let r = Rect::new(
-                f32::from(bounds.origin.x),
-                f32::from(bounds.origin.y),
-                f32::from(bounds.size.width),
-                f32::from(bounds.size.height),
-            );
-            let changed = store(&mut cell.borrow_mut(), r);
-            if changed {
+        move |b, _window, cx| {
+            let r = Rect::new(f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height));
+            if store(&mut cell.borrow_mut(), r) {
                 cx.defer(move |cx| {
                     let _ = view.update(cx, |_, cx| cx.notify());
                 });
@@ -1086,10 +1047,6 @@ pub fn measure(
     .top_0()
     .left_0()
     .size_full()
-}
-
-fn same(a: Option<Rect>, b: Rect) -> bool {
-    a.is_some_and(|a| (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5 && (a.w - b.w).abs() < 0.5 && (a.h - b.h).abs() < 0.5)
 }
 
 impl Render for Overlay {
@@ -1118,12 +1075,8 @@ impl Render for Overlay {
             .line_height(gpui::relative(1.35))
             .text_color(theme::fg())
             .when(self.preview, |d| d.child(chrome::backdrop()))
-            .when(open, |d| {
-                d.child(self.render_shade(cx))
-                    .children(self.render_panels(window, cx))
-                    .child(self.render_bar(cx))
-            })
-            .when(self.ui.settings.fps && self.ui.data.fps.is_some(), |d| d.child(self.render_fps(cx)))
+            .when(open, |d| d.child(self.render_shade(cx)).children(self.render_panels(window, cx)).child(self.render_bar(cx)))
+            .when(self.fps_shown(), |d| d.child(self.render_fps(cx)))
             .when(self.ui.hud_visible(), |d| d.child(self.render_hud(cx)))
             .when(open && self.ui.popover, |d| d.child(self.render_popover(cx)))
             .child(self.render_toasts(cx))
@@ -1137,33 +1090,31 @@ pub fn bind_keys(cx: &mut App) {
     input::bind_keys(cx);
 }
 
-/// Measurement stores for [`measure`].
+/// Measurement stores for [`measure`]: each records its slot and says whether it changed (by half a pixel or more).
 pub mod store {
     use super::*;
 
-    pub fn panel(p: Panel) -> impl Fn(&mut Measured, Rect) -> bool {
-        move |m, r| {
-            let prev = m.panels.insert(p, (r.w, r.h));
-            prev.is_none_or(|(w, h)| (w - r.w).abs() >= 0.5 || (h - r.h).abs() >= 0.5)
-        }
-    }
-    pub fn hud(m: &mut Measured, r: Rect) -> bool {
-        let prev = m.hud.replace((r.w, r.h));
+    fn resized(prev: Option<(f32, f32)>, r: Rect) -> bool {
         prev.is_none_or(|(w, h)| (w - r.w).abs() >= 0.5 || (h - r.h).abs() >= 0.5)
     }
+    fn rect(slot: &mut Option<Rect>, r: Rect) -> bool {
+        let same = |a: Rect| (a.x - r.x).abs() < 0.5 && (a.y - r.y).abs() < 0.5 && (a.w - r.w).abs() < 0.5 && (a.h - r.h).abs() < 0.5;
+        !slot.replace(r).is_some_and(same)
+    }
+
+    pub fn panel(p: Panel) -> impl Fn(&mut Measured, Rect) -> bool {
+        move |m, r| resized(m.panels.insert(p, (r.w, r.h)), r)
+    }
+    pub fn hud(m: &mut Measured, r: Rect) -> bool {
+        resized(m.hud.replace((r.w, r.h)), r)
+    }
     pub fn me_button(m: &mut Measured, r: Rect) -> bool {
-        let changed = !same(m.me_button, r);
-        m.me_button = Some(r);
-        changed
+        rect(&mut m.me_button, r)
     }
     pub fn bar(m: &mut Measured, r: Rect) -> bool {
-        let changed = !same(m.bar, r);
-        m.bar = Some(r);
-        changed
+        rect(&mut m.bar, r)
     }
     pub fn fps(m: &mut Measured, r: Rect) -> bool {
-        let changed = !same(m.fps, r);
-        m.fps = Some(r);
-        changed
+        rect(&mut m.fps, r)
     }
 }

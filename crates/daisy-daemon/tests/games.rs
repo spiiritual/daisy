@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 
 use daisy_daemon::games::{self, discover, find, parse_installs, resolve_executable, InstallEntry};
 
-fn touch(root: &Path, rel: &str) {
-    let p = root.join(rel);
-    fs::create_dir_all(p.parent().unwrap()).unwrap();
-    fs::write(p, b"MZ").unwrap();
+fn touch(root: &Path, files: &[&str]) {
+    for rel in files {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b"MZ").unwrap();
+    }
 }
 
 fn entry(key: &str, dir: Option<&str>) -> InstallEntry {
@@ -17,7 +19,7 @@ fn entry(key: &str, dir: Option<&str>) -> InstallEntry {
 /// beside both, and redistributable installers under `Support`.
 fn uno_like(root: &Path) -> PathBuf {
     let dir = root.join("games").join("UNO");
-    for f in [
+    touch(&dir, &[
         r"Executables\Exe\crashUploader.exe",
         r"Executables\Exe\UNO.exe",
         r"Executables\ExePlus\crashUploader.exe",
@@ -26,9 +28,7 @@ fn uno_like(root: &Path) -> PathBuf {
         r"Support\redist\directX\DXSETUP.exe",
         r"Support\redist\vsredist\VC_redist.x64.exe",
         "uplay_install.manifest",
-    ] {
-        touch(&dir, f);
-    }
+    ]);
     dir
 }
 
@@ -73,23 +73,17 @@ fn root_layout_skips_helpers_and_prefers_the_install_name() {
     let root = tempfile::tempdir().unwrap();
     // Siege-like: the game at the root beside its BattlEye and Vulkan variants.
     let siege = root.path().join("Tom Clancy's Rainbow Six Siege");
-    for f in ["RainbowSix_BE.exe", "RainbowSix_Vulkan.exe", "RainbowSix.exe", "BattlEye\\BEService_x64.exe"] {
-        touch(&siege, f);
-    }
+    touch(&siege, &["RainbowSix_BE.exe", "RainbowSix_Vulkan.exe", "RainbowSix.exe", "BattlEye\\BEService_x64.exe"]);
     assert_eq!(resolve_executable(&siege), Some(siege.join("RainbowSix.exe")));
 
     // The install directory's name wins even over an alphabetically earlier exe, and across directories.
     let fc = root.path().join("Far Cry 5");
-    for f in ["AAA_Tool.exe", r"bin\FarCry5.exe", r"bin\uninstall.exe"] {
-        touch(&fc, f);
-    }
+    touch(&fc, &["AAA_Tool.exe", r"bin\FarCry5.exe", r"bin\uninstall.exe"]);
     assert_eq!(resolve_executable(&fc), Some(fc.join(r"bin\FarCry5.exe")));
 
     // Nothing but helpers: no executable.
     let empty = root.path().join("Helpers");
-    for f in ["crashUploader.exe", "UbisoftConnectInstaller.exe", "readme.txt"] {
-        touch(&empty, f);
-    }
+    touch(&empty, &["crashUploader.exe", "UbisoftConnectInstaller.exe", "readme.txt"]);
     assert_eq!(resolve_executable(&empty), None);
     assert_eq!(resolve_executable(&root.path().join("missing")), None);
 }

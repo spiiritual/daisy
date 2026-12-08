@@ -1,9 +1,6 @@
 //! Finding a Ubisoft player by name, for "Add friend": UbiServices `GET /v3/profiles?nameOnPlatform=<name>&platformType=uplay`
-//! (`Authorization: Ubi_v1 t=<ticket>`, `Ubi-SessionId`, `Ubi-AppId`), answered with
-//! `{"profiles": [{"profileId", "userId", "platformType", "idOnPlatform", "nameOnPlatform"}, …]}`.
-//!
-//! Behind [`ProfileLookup`] so the control pipe's `AddFriend` can be tested without the network; production is
-//! [`crate::auth::UbiServicesAuth`].
+//! → `{"profiles": [{"profileId", "platformType", "nameOnPlatform", …}, …]}`. Production is
+//! [`crate::auth::UbiServicesAuth`]; [`ProfileLookup`] lets `AddFriend` be tested without the network.
 
 use async_trait::async_trait;
 use serde::Deserialize;

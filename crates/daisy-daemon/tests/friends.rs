@@ -58,13 +58,8 @@ fn status(id: &str, online: OnlineStatus, activity: ActivityStatus, game: Option
 }
 
 fn status_push(s: Status) -> FriendsDownstream {
-    FriendsDownstream {
-        response: None,
-        push: Some(FriendsPush {
-            updated_status: Some(PushUpdatedStatus { status: Some(s), is_initial_status: Some(true) }),
-            ..Default::default()
-        }),
-    }
+    let push = FriendsPush { updated_status: Some(PushUpdatedStatus { status: Some(s), is_initial_status: Some(true) }), ..Default::default() };
+    FriendsDownstream { response: None, push: Some(push) }
 }
 
 fn be32(m: &[u8]) -> Vec<u8> {
@@ -79,6 +74,11 @@ fn data_push(conn: u32, data: Vec<u8>) -> Downstream {
 
 async fn send<S: AsyncWrite + Unpin, M: Message>(s: &mut S, m: &M) {
     write_frame(s, &m.encode_to_vec()).await.unwrap();
+}
+
+/// `d` as one service frame on [`CONN`].
+async fn reply<S: AsyncWrite + Unpin>(s: &mut S, d: FriendsDownstream) {
+    send(s, &data_push(CONN, be32(&d.encode_to_vec()))).await;
 }
 
 /// What the peer saw from the client.
@@ -147,24 +147,27 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, seen: Arc<Mutex<Seen>
             }
             // Noise for another connection.
             send(&mut s, &data_push(99, be32(b"\x08\x01"))).await;
-        } else if req.set_game.is_some() {
-            let rsp = FriendsRsp { request_id: req.request_id, set_game: Some(SuccessRsp { success: Some(true) }), ..Default::default() };
-            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
-            let later = status_push(status("f-vir", OnlineStatus::Online, ActivityStatus::Away, None));
-            send(&mut s, &data_push(CONN, be32(&later.encode_to_vec()))).await;
+            continue;
+        }
+        let ok = |v| Some(SuccessRsp { success: Some(v) });
+        let mut rsp = FriendsRsp { request_id: req.request_id, ..Default::default() };
+        if req.set_game.is_some() {
+            rsp.set_game = ok(true);
         } else if req.set_activity_status.is_some() {
-            let rsp = FriendsRsp { request_id: req.request_id, set_activity_status: Some(SuccessRsp { success: Some(true) }), ..Default::default() };
-            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+            rsp.set_activity_status = ok(true);
         } else if req.accept_friendship.is_some() {
-            let rsp = FriendsRsp { request_id: req.request_id, accept_friendship: Some(SuccessRsp { success: Some(true) }), ..Default::default() };
-            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+            rsp.accept_friendship = ok(true);
         } else if req.decline_friendship.is_some() {
-            // Refused.
-            let rsp = FriendsRsp { request_id: req.request_id, decline_friendship: Some(SuccessRsp { success: Some(false) }), ..Default::default() };
-            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+            rsp.decline_friendship = ok(false); // refused
         } else if req.request_friendships.is_some() {
-            let rsp = FriendsRsp { request_id: req.request_id, request_friendships: Some(RequestFriendshipsRsp { ok: vec![true] }), ..Default::default() };
-            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: Some(rsp), push: None }.encode_to_vec()))).await;
+            rsp.request_friendships = Some(RequestFriendshipsRsp { ok: vec![true] });
+        } else {
+            continue; // Any other request (e.g. JoinGameInvitationReq) goes unanswered: the action times out.
+        }
+        reply(&mut s, FriendsDownstream { response: Some(rsp), push: None }).await;
+        if req.set_game.is_some() {
+            reply(&mut s, status_push(status("f-vir", OnlineStatus::Online, ActivityStatus::Away, None))).await;
+        } else if req.request_friendships.is_some() {
             // And a friend invites us to a game.
             let invite = JoinGameInvite {
                 account_id_from: Some("f-kes".into()),
@@ -172,9 +175,8 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, seen: Arc<Mutex<Seen>
                 game: Some(Game { uplay_id: Some(3352), game_session: Some(vec![0x08, 0x07]), product_name: Some(b"UNO".to_vec()) }),
             };
             let push = FriendsPush { join_game_invitation: Some(PushJoinGameInvitation { invite: Some(invite) }), ..Default::default() };
-            send(&mut s, &data_push(CONN, be32(&FriendsDownstream { response: None, push: Some(push) }.encode_to_vec()))).await;
+            reply(&mut s, FriendsDownstream { response: None, push: Some(push) }).await;
         }
-        // Any other request (e.g. JoinGameInvitationReq) goes unanswered: the action times out.
     }
 }
 
@@ -192,14 +194,23 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<FriendsEvent>) -> FriendsEvent {
     timeout(WAIT, rx.recv()).await.expect("event timed out").expect("events closed")
 }
 
-#[tokio::test]
-async fn friends_service_initializes_streams_statuses_and_sets_presence() {
+type Run = tokio::task::JoinHandle<Result<(), DmxError>>;
+
+/// `DmxFriendsProvider::run` as `activity` against a fresh [`peer`]: what it saw, its events, its commands, its task.
+async fn start(
+    activity: ActivityStatus,
+) -> (Arc<Mutex<Seen>>, mpsc::UnboundedReceiver<FriendsEvent>, mpsc::UnboundedSender<FriendsCommand>, Run) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let provider = DmxFriendsProvider::new(listen(seen.clone(), None).await);
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let s = session("me");
-    let run = tokio::spawn(async move { provider.run(&s, ActivityStatus::Away, ev_tx, &mut cmd_rx).await });
+    let run = tokio::spawn(async move { provider.run(&session("me"), activity, ev_tx, &mut cmd_rx).await });
+    (seen, ev_rx, cmd_tx, run)
+}
+
+#[tokio::test]
+async fn friends_service_initializes_streams_statuses_and_sets_presence() {
+    let (seen, mut ev_rx, cmd_tx, run) = start(ActivityStatus::Away).await;
 
     let mut book = FriendsBook::default();
     let first = next(&mut ev_rx).await;
@@ -226,12 +237,7 @@ async fn friends_service_initializes_streams_statuses_and_sets_presence() {
     assert_eq!(requests, [FriendRequestInfo { profile_id: "r-cor".into(), display_name: "Corvid".into() }]);
 
     cmd_tx.send(FriendsCommand::SetActivity(ActivityStatus::Busy)).unwrap();
-    for _ in 0..200 {
-        if seen.lock().unwrap().requests.len() >= 3 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_until("SetActivityStatusReq", || seen.lock().unwrap().requests.len() >= 3).await;
     cmd_tx.send(FriendsCommand::Refresh).unwrap();
     timeout(WAIT, run).await.expect("run ends on Refresh").unwrap().expect("clean end");
 
@@ -259,12 +265,7 @@ async fn next_other(rx: &mut mpsc::UnboundedReceiver<FriendsEvent>) -> FriendsEv
 
 #[tokio::test]
 async fn actions_go_out_as_friends_requests_and_their_answers_come_back() {
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let provider = DmxFriendsProvider::new(listen(seen.clone(), None).await);
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-    let s = session("me");
-    let run = tokio::spawn(async move { provider.run(&s, ActivityStatus::Normal, ev_tx, &mut cmd_rx).await });
+    let (seen, mut ev_rx, cmd_tx, run) = start(ActivityStatus::Normal).await;
     assert!(matches!(next(&mut ev_rx).await, FriendsEvent::Relationships(_)));
 
     let action = |id, action| FriendsCommand::Action { id, action };
