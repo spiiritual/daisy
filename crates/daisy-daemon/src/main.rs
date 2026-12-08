@@ -186,11 +186,17 @@ fn machine_root() -> Option<PathBuf> {
     runtime::machine_root(|k| std::env::var_os(k))
 }
 
-/// The Ubisoft Connect folder, even after `setup` pointed `InstallDir` at the runtime (from the backup). Read-only.
+/// The Ubisoft Connect folder, even after `setup` pointed `InstallDir` at the runtime: from the machine backup, else
+/// (no machine backup) a per-user backup's original or the standard folder if it has `savegames`. Read-only.
 fn original_ubisoft_dir() -> Option<PathBuf> {
-    let backup = machine_root().and_then(|d| runtime::Backup::load(&d.join(runtime::BACKUP_FILE)).ok().flatten());
+    let load = |dir: PathBuf| runtime::Backup::load(&dir.join(runtime::BACKUP_FILE)).ok().flatten();
+    let backup = machine_root().and_then(load);
     let current = runtime::WindowsLauncherKey.read_install_dir().ok().flatten();
-    runtime::original_launcher_dir(current.as_deref(), backup.as_ref())
+    let fallbacks = match backup {
+        Some(_) => Vec::new(),
+        None => runtime::launcher_dir_fallbacks(daisy_daemon::data_dir().and_then(load).as_ref(), |k| std::env::var_os(k)),
+    };
+    runtime::original_launcher_dir_or_fallback(current.as_deref(), backup.as_ref(), &fallbacks)
 }
 
 /// The shared pipe state for `product_id`: avatars as configured, saves under `launcher_dir/savegames/`.

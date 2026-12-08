@@ -257,29 +257,45 @@ impl CtlCommand {
 }
 
 /// Send `cmd` to the listener at `path` and return its reply; `Ok(None)` if no listener is running.
+///
+/// The listener answers every request it reads, so a connection closed with no answer means it was going away (or
+/// its control server restarting) as we connected: ask again until the pipe is gone (`Ok(None)`) or a new instance
+/// answers. Repeating a request the listener did act on is harmless: stop, pause and resume are idempotent, and a
+/// second prewarm is answered `busy` without starting anything.
 pub async fn send_ctl(path: &str, cmd: &CtlCommand, limit: Duration) -> io::Result<Option<String>> {
     const ERROR_PIPE_BUSY: i32 = 231;
+    const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
     let deadline = tokio::time::Instant::now() + limit;
-    let mut client = loop {
-        match ClientOptions::new().open(path) {
-            Ok(c) => break c,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+    loop {
+        let mut client = loop {
+            match ClientOptions::new().open(path) {
+                Ok(c) => break c,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        };
+        let exchange = async {
+            client.write_all(format!("{}\n", cmd.to_line()).as_bytes()).await?;
+            client.flush().await?;
+            let mut line = String::new();
+            let n = BufReader::new(&mut client).read_line(&mut line).await?;
+            io::Result::Ok((n > 0).then(|| line.trim().to_string()))
+        };
+        match tokio::time::timeout_at(deadline, exchange).await {
+            Ok(Ok(Some(reply))) => return Ok(Some(reply)),
+            // Closed with no answer (ERROR_NO_DATA and ERROR_BROKEN_PIPE are `BrokenPipe`): ask again.
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the listener did not answer")),
         }
-    };
-    let exchange = async {
-        client.write_all(format!("{}\n", cmd.to_line()).as_bytes()).await?;
-        client.flush().await?;
-        let mut line = String::new();
-        BufReader::new(&mut client).read_line(&mut line).await?;
-        io::Result::Ok(line.trim().to_string())
-    };
-    match tokio::time::timeout_at(deadline, exchange).await {
-        Ok(r) => r.map(Some),
-        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "the listener did not answer")),
+        if tokio::time::Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the listener kept closing the control pipe without answering"));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 

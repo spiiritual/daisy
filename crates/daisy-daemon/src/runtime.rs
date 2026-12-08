@@ -869,6 +869,36 @@ pub fn original_launcher_dir(current: Option<&str>, backup: Option<&Backup>) -> 
     current.and_then(crate::games::normalize_install_dir).filter(|d| !is_runtime_dir(d))
 }
 
+/// Ubisoft Connect's default folder, under `%ProgramFiles(x86)%`.
+pub const STANDARD_LAUNCHER_SUBDIR: &str = r"Ubisoft\Ubisoft Game Launcher";
+
+/// Where Ubisoft Connect may still be when `InstallDir` names a Daisy runtime and no machine backup records the
+/// original: the original in a per-user backup (an older `setup` wrote `%LOCALAPPDATA%\daisy\runtime-backup.json`),
+/// then the standard install folder. In that order, duplicates removed.
+pub fn launcher_dir_fallbacks(user_backup: Option<&Backup>, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let from_backup = user_backup.and_then(|b| b.original.as_deref()).and_then(crate::games::normalize_install_dir);
+    let standard = var("ProgramFiles(x86)").map(|p| PathBuf::from(p).join(STANDARD_LAUNCHER_SUBDIR));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in from_backup.into_iter().chain(standard) {
+        if !dirs.iter().any(|seen| same_dir(&seen.to_string_lossy(), &d.to_string_lossy())) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// The Ubisoft Connect folder that holds existing saves: [`original_launcher_dir`], except that when `InstallDir`
+/// names a Daisy runtime and there is no machine backup, the first of `fallbacks` (see [`launcher_dir_fallbacks`])
+/// that has a `savegames` folder. `None` without one: a fresh install with no Ubisoft Connect keeps its saves in
+/// Daisy's data directory.
+pub fn original_launcher_dir_or_fallback(current: Option<&str>, backup: Option<&Backup>, fallbacks: &[PathBuf]) -> Option<PathBuf> {
+    let current_is_runtime = current.and_then(crate::games::normalize_install_dir).is_some_and(|d| is_runtime_dir(&d));
+    if backup.is_some() || !current_is_runtime {
+        return original_launcher_dir(current, backup);
+    }
+    fallbacks.iter().find(|d| !is_runtime_dir(d) && d.join("savegames").is_dir()).cloned()
+}
+
 /// Where launcher mode (`upc.exe` launched by a game) keeps `savegames/`: `DAISY_LAUNCHER_DIR` if set; else, running
 /// from a runtime folder, the original Ubisoft Connect folder if it has `savegames` (progress carries on), else
 /// Daisy's per-user data directory (games never write the admin-only runtime); otherwise next to the executable.
@@ -1421,5 +1451,118 @@ mod tests {
         // DAISY_LAUNCHER_DIR wins.
         let env = t.path().join("env");
         assert_eq!(launcher_mode_save_root(Some(env.clone()), Some(runtime.clone()), None, None), Some(env));
+    }
+
+    fn backup_of(original: Option<&Path>) -> Backup {
+        Backup {
+            format: 1,
+            key: r"SOFTWARE\WOW6432Node\Ubisoft\Launcher".into(),
+            value: "InstallDir".into(),
+            original: original.map(launcher_install_dir),
+            runtime_install_dir: String::new(),
+            created_unix: 0,
+        }
+    }
+
+    /// A temp tree: a Daisy runtime (with its manifest), Daisy's data dir, and Ubisoft Connect folders (no saves yet).
+    struct Tree {
+        _t: tempfile::TempDir,
+        runtime: PathBuf,
+        data: PathBuf,
+        standard: PathBuf,
+        moved: PathBuf,
+    }
+
+    fn tree() -> Tree {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("daisy");
+        let runtime = data.join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join(RUNTIME_MANIFEST), "{}").unwrap();
+        let standard = t.path().join("Program Files (x86)").join(STANDARD_LAUNCHER_SUBDIR);
+        let moved = t.path().join("Games").join("Ubisoft Game Launcher");
+        fs::create_dir_all(&standard).unwrap();
+        fs::create_dir_all(&moved).unwrap();
+        Tree { _t: t, runtime, data, standard, moved }
+    }
+
+    #[test]
+    fn launcher_dir_from_a_real_install_dir() {
+        let tr = tree();
+        fs::create_dir_all(tr.standard.join("savegames")).unwrap();
+        // InstallDir is Ubisoft Connect itself: that, whatever the fallbacks (saves or not).
+        let real = launcher_install_dir(&tr.moved);
+        assert_eq!(original_launcher_dir_or_fallback(Some(&real), None, std::slice::from_ref(&tr.standard)), Some(tr.moved.clone()));
+        assert_eq!(original_launcher_dir_or_fallback(Some(&real), None, &[]), Some(tr.moved));
+    }
+
+    #[test]
+    fn launcher_dir_from_the_machine_backup() {
+        let tr = tree();
+        fs::create_dir_all(tr.standard.join("savegames")).unwrap();
+        let rt = launcher_install_dir(&tr.runtime);
+        let fallbacks = std::slice::from_ref(&tr.standard);
+        // The machine backup's original wins over any fallback, saves or not.
+        let b = backup_of(Some(&tr.moved));
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), Some(&b), fallbacks), Some(tr.moved.clone()));
+        // A machine backup that records no original (there was no InstallDir): no Ubisoft Connect, no fallback.
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), Some(&backup_of(None)), fallbacks), None);
+    }
+
+    #[test]
+    fn launcher_dir_falls_back_to_the_standard_folder_when_it_has_saves() {
+        let tr = tree();
+        let rt = launcher_install_dir(&tr.runtime);
+        let var = |p: PathBuf| move |k: &str| (k == "ProgramFiles(x86)").then(|| p.clone().into_os_string());
+        let pf86 = tr.standard.parent().unwrap().parent().unwrap().to_path_buf();
+        // No per-user backup: just the standard folder, from %ProgramFiles(x86)%.
+        let fallbacks = launcher_dir_fallbacks(None, var(pf86.clone()));
+        assert_eq!(fallbacks, vec![tr.standard.clone()]);
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), None, &fallbacks), None, "no savegames yet");
+        fs::create_dir_all(tr.standard.join("savegames")).unwrap();
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), None, &fallbacks), Some(tr.standard.clone()));
+
+        // A per-user backup comes first, but only once its folder has saves.
+        let user = backup_of(Some(&tr.moved));
+        let fallbacks = launcher_dir_fallbacks(Some(&user), var(pf86.clone()));
+        assert_eq!(fallbacks, vec![tr.moved.clone(), tr.standard.clone()]);
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), None, &fallbacks), Some(tr.standard.clone()));
+        fs::create_dir_all(tr.moved.join("savegames")).unwrap();
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), None, &fallbacks), Some(tr.moved.clone()));
+
+        // The same folder twice (the per-user backup names the standard one) is listed once.
+        let same = backup_of(Some(&tr.standard));
+        assert_eq!(launcher_dir_fallbacks(Some(&same), var(pf86)), vec![tr.standard.clone()]);
+        // A fallback that is itself a Daisy runtime never counts, even with a `savegames` folder in it.
+        fs::create_dir_all(tr.runtime.join("savegames")).unwrap();
+        assert_eq!(original_launcher_dir_or_fallback(Some(&rt), None, std::slice::from_ref(&tr.runtime)), None);
+    }
+
+    #[test]
+    fn saves_go_to_the_data_dir_without_ubisoft_connect_saves() {
+        let tr = tree();
+        let rt = launcher_install_dir(&tr.runtime);
+        // Fresh Zero-Connect install: InstallDir is the runtime, no backups, no Ubisoft Connect saves anywhere.
+        let fallbacks = vec![tr.moved.clone(), tr.standard.clone()];
+        let original = original_launcher_dir_or_fallback(Some(&rt), None, &fallbacks);
+        assert_eq!(original, None);
+        let profile = "1946d051-30a5-4323-821f-72c3e3b3e528";
+        assert_eq!(
+            crate::commands::run_launcher_dir(None, original.clone(), Some(tr.data.clone()), profile, 1843),
+            Some(tr.data.clone())
+        );
+        assert_eq!(
+            launcher_mode_save_root(None, Some(tr.runtime.clone()), original, Some(tr.data.clone())),
+            Some(tr.data.clone())
+        );
+        // Once Ubisoft Connect has this game's saves, `run` and launcher mode both carry on with them.
+        fs::create_dir_all(tr.standard.join("savegames").join(profile).join("1843")).unwrap();
+        let original = original_launcher_dir_or_fallback(Some(&rt), None, &fallbacks);
+        assert_eq!(original, Some(tr.standard.clone()));
+        assert_eq!(
+            crate::commands::run_launcher_dir(None, original.clone(), Some(tr.data.clone()), profile, 1843),
+            Some(tr.standard.clone())
+        );
+        assert_eq!(launcher_mode_save_root(None, Some(tr.runtime.clone()), original, Some(tr.data)), Some(tr.standard));
     }
 }
