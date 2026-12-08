@@ -262,6 +262,8 @@ pub struct OverlayData {
     pub game_title: Option<String>,
     /// Our own name when there is no live session yet.
     pub self_name: String,
+    /// Our own profile id (for our avatar) when there is no live session; the preview's stand-in.
+    pub self_id: String,
     pub friends: Vec<Friend>,
     pub invite: Option<GameInvite>,
     pub requests: Vec<FriendRequest>,
@@ -322,6 +324,7 @@ impl OverlayData {
         OverlayData {
             game_title: Some("Rainbow Six Siege".into()),
             self_name: "spiiritual".into(),
+            self_id: "me".into(),
             friends: vec![
                 f("k", "Kestrel_9", Moss, Online, "In Siege · lobby 2/5"),
                 f("m", "Moth.exe", Plum, Online, "In Siege · in match"),

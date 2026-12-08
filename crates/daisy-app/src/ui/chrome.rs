@@ -186,7 +186,7 @@ impl Overlay {
                     .bg(wa(if popover { 0.1 } else { 0.05 }))
                     .hover(|s| s.bg(wa(0.1)))
                     .child(measure(&self.measured, view, store::me_button))
-                    .child(avatar(&me_name, AvatarTint::Me, 28., Some(self.ui.presence), hex(0x1a1b1e)))
+                    .child(avatar(&me_name, AvatarTint::Me, 28., Some(self.ui.presence), hex(0x1a1b1e), self.self_pic()))
                     .child(me_name)
                     .child(div().text_color(wa(0.6)).child(icon(Icon::Down, 13.)))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -412,6 +412,8 @@ impl Overlay {
 
     fn toast_body(&self, t: &Toast) -> AnyElement {
         let friend = t.friend.as_deref().and_then(|id| self.ui.data.friend(id));
+        // The toast's profile picture even if they aren't (yet) in our friends list (e.g. an invite).
+        let pic = t.friend.as_deref().and_then(|id| self.pic(id));
         let ring = hex(0x131416);
         if t.mini {
             let (name, tint, pres) = friend.map_or((t.title.as_str(), AvatarTint::Steel, Presence::Online), |f| (f.name.as_str(), f.tint, f.presence));
@@ -420,13 +422,17 @@ impl Overlay {
                 .items_center()
                 .gap(px(9.))
                 .text_size(px(12.5))
-                .child(avatar(name, tint, 28., Some(pres), ring))
+                .child(avatar(name, tint, 28., Some(pres), ring, pic))
                 .child(div().font_weight(W550).child(name.to_string()))
                 .child(div().text_color(t2()).child(t.sub.clone()))
                 .into_any_element();
         }
         let lead: AnyElement = match (t.kind, friend) {
-            (ToastKind::Invite | ToastKind::Chat, Some(f)) => avatar(&f.name, f.tint, 32., None, ring).into_any_element(),
+            (ToastKind::Invite | ToastKind::Chat, Some(f)) => avatar(&f.name, f.tint, 32., None, ring, pic).into_any_element(),
+            // An invite from someone not in our list: their picture if we have it, else their initial.
+            (ToastKind::Invite | ToastKind::Chat, None) if t.friend.is_some() => {
+                avatar(&t.title, AvatarTint::for_name(t.friend.as_deref().unwrap_or_default()), 32., None, ring, pic).into_any_element()
+            }
             (ToastKind::Achievement, _) => thumb(Icon::Trophy, 15., true, false).size(px(32.)).into_any_element(),
             _ => thumb(Icon::Check, 15., true, false).size(px(32.)).into_any_element(),
         };

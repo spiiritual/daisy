@@ -21,14 +21,19 @@
 //! Settings (toasts, corner, HUD, FPS, hotkey, open panels and where they were dragged) are kept in
 //! `%LOCALAPPDATA%\daisy\overlay-settings.json` (not in preview); see [`daisy_app::settings_store`].
 //!
-//! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `DAISY_DATA_DIR` the settings directory; `RUST_LOG`
-//! the log filter (default `daisy_app=info`).
+//! Profile pictures are downloaded in the background into `%LOCALAPPDATA%\daisy\avatars\` (see
+//! [`daisy_app::avatars`]). The preview never touches the network: it only shows avatars already in that folder (use
+//! `DAISY_DATA_DIR` to point it at a demo cache).
+//!
+//! Env: `DAISY_CONTROL_PIPE` overrides the control pipe path; `DAISY_DATA_DIR` the settings and avatar cache
+//! directory; `RUST_LOG` the log filter (default `daisy_app=info`).
 
 mod ui;
 
 use std::path::PathBuf;
 use std::time::Duration;
 
+use daisy_app::avatars;
 use daisy_app::capture;
 use daisy_app::control::{self, ControlMsg};
 use daisy_app::hotkey::{Hotkey, HotkeySpec};
@@ -42,7 +47,7 @@ use gpui::{
     WindowOptions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use ui::{LaunchOptions, Overlay};
 
 #[derive(Debug, Default)]
@@ -90,6 +95,37 @@ fn parse_args() -> Args {
         }
     }
     a
+}
+
+/// The avatar cache + background worker. Live: HTTPS from Ubisoft's CDN. Preview: offline (disk cache only).
+/// `None` (initials only) without a cache directory or if the worker can't start.
+fn start_avatars(preview: bool, ready: UnboundedSender<(String, PathBuf)>) -> Option<UnboundedSender<String>> {
+    let Some(dir) = avatars::default_cache_dir() else {
+        tracing::warn!("no LOCALAPPDATA / DAISY_DATA_DIR: avatars disabled");
+        return None;
+    };
+    let cache = avatars::DiskCache::new(&dir);
+    let service = if preview {
+        avatars::Avatars::new(cache, avatars::OfflineFetcher, avatars::AVATAR_CDN_URL, avatars::Policy::default())
+    } else {
+        match avatars::HttpFetcher::new() {
+            Ok(http) => avatars::Avatars::new(cache, http, avatars::AVATAR_CDN_URL, avatars::Policy::default()),
+            Err(e) => {
+                tracing::warn!("avatar downloads disabled ({e}); showing cached ones only");
+                avatars::Avatars::new(cache, avatars::OfflineFetcher, avatars::AVATAR_CDN_URL, avatars::Policy::default())
+            }
+        }
+    };
+    match avatars::spawn_worker(service, ready) {
+        Ok(tx) => {
+            tracing::info!(offline = preview, "avatar cache: {}", dir.display());
+            Some(tx)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot start the avatar worker; showing initials");
+            None
+        }
+    }
 }
 
 fn hwnd_of(window: &Window) -> Option<Hwnd> {
@@ -183,7 +219,18 @@ fn main() {
         drop(quit_tx);
     }
 
-    let opts = LaunchOptions { preview: args.preview, store, saved, hotkey: hotkey_spec, quit_with_daemon: daemon_pid.is_some() };
+    // Profile pictures on their own thread + tokio runtime; ready files come back on `avatar_ready_rx`.
+    let (avatar_ready_tx, avatar_ready_rx) = unbounded_channel::<(String, PathBuf)>();
+    let avatars = start_avatars(args.preview, avatar_ready_tx);
+
+    let opts = LaunchOptions {
+        preview: args.preview,
+        store,
+        saved,
+        hotkey: hotkey_spec,
+        quit_with_daemon: daemon_pid.is_some(),
+        avatars,
+    };
 
     gpui_platform::application().run(move |cx: &mut App| {
         ui::bind_keys(cx);
@@ -224,6 +271,17 @@ fn main() {
                             cx.notify();
                         });
                         if alive.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+
+                // Avatar worker → the picture shows wherever that profile appears.
+                cx.spawn_in(window, async move |this, cx| {
+                    let mut rx: UnboundedReceiver<(String, PathBuf)> = avatar_ready_rx;
+                    while let Some((id, path)) = rx.recv().await {
+                        if this.update_in(cx, |this, _window, cx| this.avatar_ready(id, path, cx)).is_err() {
                             break;
                         }
                     }

@@ -235,7 +235,7 @@ impl Overlay {
         let fid = f.id.clone();
         row(sid("fr", &f.id))
             .when(!reachable, |d| d.opacity(0.45))
-            .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f)))
+            .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f), self.pic(&f.id)))
             .child(two_lines(highlighted(&f.name, query), f.status.clone()))
             .child(spacer())
             .when(reachable, |d| {
@@ -323,7 +323,7 @@ impl Overlay {
                             .flex()
                             .items_center()
                             .gap(px(11.))
-                            .child(avatar(&f.name, f.tint, 32., None, hex(CARD)))
+                            .child(avatar(&f.name, f.tint, 32., None, hex(CARD), self.pic(&f.id)))
                             .child(two_lines(
                                 div()
                                     .flex()
@@ -369,7 +369,7 @@ impl Overlay {
                     .flex_none()
                     // Waiting for Ubisoft: dimmed (a second click is ignored).
                     .when(busy, |d| d.opacity(0.5))
-                    .child(avatar(&r.name, r.tint, 30., None, hex(CARD)))
+                    .child(avatar(&r.name, r.tint, 30., None, hex(CARD), self.pic(&r.id)))
                     .child(two_lines(r.name.clone(), r.sub.clone()))
                     .child(spacer())
                     .child(
@@ -455,14 +455,14 @@ impl Overlay {
     fn thread_avatar(&self, kind: &ThreadKind, size: f32, ring: gpui::Hsla) -> AnyElement {
         match kind {
             ThreadKind::Direct(fid) => match self.ui.data.friend(fid) {
-                Some(f) => avatar(&f.name, f.tint, size, Some(f.presence), ring).into_any_element(),
-                None => avatar("?", AvatarTint::Steel, size, None, ring).into_any_element(),
+                Some(f) => avatar(&f.name, f.tint, size, Some(f.presence), ring, self.pic(&f.id)).into_any_element(),
+                None => avatar("?", AvatarTint::Steel, size, None, ring, self.pic(fid)).into_any_element(),
             },
             ThreadKind::Group(ids) => {
                 let a = ids.first().and_then(|i| self.ui.data.friend(i));
                 let b = ids.get(1).and_then(|i| self.ui.data.friend(i));
                 let mini = |f: Option<&Friend>| {
-                    f.map_or_else(|| avatar("?", AvatarTint::Steel, 22., None, ring), |f| avatar(&f.name, f.tint, 22., None, ring))
+                    f.map_or_else(|| avatar("?", AvatarTint::Steel, 22., None, ring, None), |f| avatar(&f.name, f.tint, 22., None, ring, self.pic(&f.id)))
                 };
                 div()
                     .relative()
@@ -651,7 +651,7 @@ impl Overlay {
                             .bg(wa(0.035))
                             .border_1()
                             .border_color(hair())
-                            .child(avatar(&f.name, f.tint, 28., None, hex(CARD)))
+                            .child(avatar(&f.name, f.tint, 28., None, hex(CARD), self.pic(&f.id)))
                             .child(div().flex_1().child(two_lines("Squad invite", detail.clone())))
                             .child(if live {
                                 btn(sid("ev-accept", i), Btn::White)
@@ -668,9 +668,12 @@ impl Overlay {
                 }
                 ChatEntry::Message { from, time, text } => {
                     let cont = prev.as_ref().is_some_and(|(s, t)| s == from && t == time);
-                    let (name, tint) = match from {
-                        Sender::Me => (me_name.clone(), AvatarTint::Me),
-                        Sender::Friend(id) => self.ui.data.friend(id).map_or(("?".into(), AvatarTint::Steel), |f| (f.name.clone(), f.tint)),
+                    let (name, tint, pic) = match from {
+                        Sender::Me => (me_name.clone(), AvatarTint::Me, self.self_pic()),
+                        Sender::Friend(id) => {
+                            let (name, tint) = self.ui.data.friend(id).map_or(("?".into(), AvatarTint::Steel), |f| (f.name.clone(), f.tint));
+                            (name, tint, self.pic(id))
+                        }
                     };
                     msgs.push(
                         div()
@@ -680,7 +683,7 @@ impl Overlay {
                             .child(if cont {
                                 div().w(px(28.)).flex_none()
                             } else {
-                                avatar(&name, tint, 28., None, hex(CARD)).mt(px(2.))
+                                avatar(&name, tint, 28., None, hex(CARD), pic).mt(px(2.))
                             })
                             .child(
                                 div()
@@ -1326,7 +1329,7 @@ impl Overlay {
                             }
                         }),
                 )
-                .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f)))
+                .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f), self.pic(&f.id)))
                 .child(two_lines(f.name.clone(), sub))
                 .into_any_element()
         };

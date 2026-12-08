@@ -11,7 +11,9 @@
 //! - [`settings_store`]: the overlay settings and panel layout saved across restarts.
 //! - [`win32`]: HWND plumbing (session id, game window lookup, topmost placement, focus handoff, click-through).
 //! - [`capture`]: screenshotting the overlay to PNG (`--preview --screenshot`).
+//! - [`avatars`]: Ubisoft profile pictures, downloaded in the background and cached on disk.
 
+pub mod avatars;
 pub mod capture;
 pub mod control;
 pub mod data;

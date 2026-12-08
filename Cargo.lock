@@ -873,6 +873,7 @@ dependencies = [
  "gpui_platform",
  "prost",
  "raw-window-handle",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,9 +1,12 @@
 //! Design tokens, icons and small building blocks, transcribed from the approved overlay prototype.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use daisy_app::data::{AvatarTint, Presence};
 use gpui::{
-    canvas, div, hsla, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, Background, BoxShadow, Canvas,
-    Div, FontWeight, Hsla, SharedString, Stateful, TransformationMatrix,
+    canvas, div, hsla, img, linear_color_stop, linear_gradient, prelude::*, px, rgb, svg, Background, BoxShadow, Canvas,
+    Div, FontWeight, Hsla, ObjectFit, SharedString, Stateful, StyledImage, TransformationMatrix,
 };
 
 /// Inter is not shipped with Windows; Segoe UI Variable is the closest system face.
@@ -137,12 +140,18 @@ pub fn presence_dot(p: Presence, size: f32, ring: Hsla, ring_w: f32) -> Div {
 /// Corner radius of the crisp-square avatars (`.av`).
 pub const AVATAR_RADIUS: f32 = 4.0;
 
-/// A crisp 4px-rounded square initial avatar with an optional round presence dot, ringed in `ring` (the surface
-/// behind it), nestled over the bottom-right corner.
-pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence>, ring: Hsla) -> Div {
+/// A crisp 4px-rounded square avatar with an optional round presence dot, ringed in `ring` (the surface behind it),
+/// nestled over the bottom-right corner.
+///
+/// `pic` is the profile picture's cached file ([`daisy_app::avatars`]). It fills the frame (cover, 4px corners) under
+/// the frame's hairline and the dot. The tinted initial tile underneath shows whenever there is no picture: none
+/// cached, still decoding, or undecodable.
+pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence>, ring: Hsla, pic: Option<Arc<Path>>) -> Div {
     let initial: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
     let dot = if size >= 30.0 { 9.0 } else { 8.0 };
     let ring_w = if size >= 30.0 { 2.5 } else { 2.0 };
+    // Layers inside the 1px border are laid out from the padding box; -1px puts them on the frame's outer edge.
+    let frame = || div().absolute().top(px(-1.)).left(px(-1.)).size(px(size)).rounded(px(AVATAR_RADIUS));
     div()
         .relative()
         .flex_none()
@@ -158,6 +167,23 @@ pub fn avatar(name: &str, tint: AvatarTint, size: f32, presence: Option<Presence
         .text_size(px((size * 0.38).round()))
         .font_weight(W550)
         .child(initial)
+        .when_some(pic, |d, path| {
+            d.child(
+                img(path)
+                    .absolute()
+                    .top(px(-1.))
+                    .left(px(-1.))
+                    .size(px(size))
+                    .rounded(px(AVATAR_RADIUS))
+                    .overflow_hidden()
+                    .object_fit(ObjectFit::Cover)
+                    // Nothing while decoding or on error: the initial tile shows through.
+                    .with_loading(|| div().into_any_element())
+                    .with_fallback(|| div().into_any_element()),
+            )
+            // The `.av` inset hairline, back on top of the photo.
+            .child(frame().border_1().border_color(wa(0.08)))
+        })
         .when_some(presence, |d, p| {
             // `.av .p { right: -2px; bottom: -2px }` from the avatar's outer edge; insets here are measured from
             // inside the 1px border, and the ring is drawn outside the dot.

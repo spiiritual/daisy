@@ -14,8 +14,10 @@ pub mod panels;
 pub mod theme;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use daisy_app::data::OverlayData;
@@ -83,6 +85,8 @@ pub struct LaunchOptions {
     pub hotkey: Option<HotkeySpec>,
     /// Started by `daisy-daemon` (`--daemon-pid`): quit when it goes away.
     pub quit_with_daemon: bool,
+    /// Profile ids to the background avatar worker ([`daisy_app::avatars::spawn_worker`]); `None`: initials only.
+    pub avatars: Option<UnboundedSender<String>>,
 }
 
 pub struct Overlay {
@@ -118,6 +122,10 @@ pub struct Overlay {
     /// Where settings are saved, and what was last written (or loaded), so unchanged settings aren't rewritten.
     store: Option<SettingsStore>,
     last_saved: Option<Persisted>,
+    /// Profile pictures: requests go to the avatar worker; files it reports ready are shown by profile id.
+    avatar_tx: Option<UnboundedSender<String>>,
+    avatars_requested: HashSet<String>,
+    pics: HashMap<String, Arc<Path>>,
     _subs: Vec<Subscription>,
 }
 
@@ -199,7 +207,7 @@ impl Overlay {
         })
         .detach();
 
-        Overlay {
+        let mut overlay = Overlay {
             model: OverlayModel { quit_with_daemon: opts.quit_with_daemon, ..Default::default() },
             ui,
             hwnd,
@@ -223,7 +231,66 @@ impl Overlay {
             invites_rev: 0,
             store: opts.store.clone(),
             last_saved,
+            avatar_tx: opts.avatars.clone(),
+            avatars_requested: HashSet::new(),
+            pics: HashMap::new(),
             _subs: subs,
+        };
+        // The preview's placeholder people (live data asks once the daemon's snapshot arrives).
+        overlay.request_avatars();
+        overlay
+    }
+
+    // ----- profile pictures -----
+
+    /// `profile_id`'s cached picture, once the avatar worker has it.
+    pub(crate) fn pic(&self, profile_id: &str) -> Option<Arc<Path>> {
+        self.pics.get(profile_id).cloned()
+    }
+
+    /// Our own profile id: the live session's, else the data's stand-in (preview).
+    fn self_profile_id(&self) -> Option<&str> {
+        self.model
+            .session
+            .as_ref()
+            .map(|s| s.profile_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or_else(|| Some(self.ui.data.self_id.as_str()).filter(|id| !id.is_empty()))
+    }
+
+    pub(crate) fn self_pic(&self) -> Option<Arc<Path>> {
+        self.self_profile_id().and_then(|id| self.pic(id))
+    }
+
+    /// Ask the avatar worker for everyone on screen we haven't asked about yet: us, friends, friend requests, the
+    /// pending invite's sender, and toast senders. Never blocks; the worker answers through
+    /// [`Overlay::avatar_ready`].
+    pub fn request_avatars(&mut self) {
+        let Some(tx) = self.avatar_tx.clone() else { return };
+        let d = &self.ui.data;
+        let ids: Vec<String> = self
+            .self_profile_id()
+            .into_iter()
+            .chain(d.friends.iter().map(|f| f.id.as_str()))
+            .chain(d.requests.iter().map(|r| r.id.as_str()))
+            .chain(d.invite.iter().map(|i| i.from.as_str()))
+            .chain(self.ui.toasts.iter().filter_map(|t| t.friend.as_deref()))
+            .filter(|id| daisy_app::avatars::valid_profile_id(id) && !self.avatars_requested.contains(*id))
+            .map(str::to_string)
+            .collect();
+        for id in ids {
+            if self.avatars_requested.insert(id.clone()) {
+                let _ = tx.send(id);
+            }
+        }
+    }
+
+    /// The avatar worker has `profile_id`'s picture (downloaded, or from the disk cache).
+    pub fn avatar_ready(&mut self, profile_id: String, path: PathBuf, cx: &mut Context<Self>) {
+        let path: Arc<Path> = path.into();
+        if self.pics.get(&profile_id) != Some(&path) {
+            self.pics.insert(profile_id, path);
+            cx.notify();
         }
     }
 
@@ -337,6 +404,10 @@ impl Overlay {
             self.bump_panel(p);
         }
         self.closed_layer_shown = false;
+        // Ask again for everyone shown: answered from the worker's memory (no network) unless a failed download's
+        // retry backoff has run out.
+        self.avatars_requested.clear();
+        self.request_avatars();
         cx.notify();
 
         // Win32 calls that synchronously re-enter GPUI's window procedure (WM_SIZE, WM_ACTIVATE, ...) must not run
@@ -614,6 +685,8 @@ impl Overlay {
         if self.ui.push_toast(toast, force).is_none() {
             tracing::debug!("toast suppressed (muted or do not disturb)");
         }
+        // e.g. an invite from someone we hadn't asked about yet.
+        self.request_avatars();
         cx.notify();
         self.sync_closed_layer(cx);
     }
@@ -654,22 +727,24 @@ impl Overlay {
 
     /// Copy the daemon's friends, requests and presence (from the control pipe) into what the panels show. Not in
     /// preview: that keeps its placeholder friends.
+    ///
+    /// Then asks for the profile pictures of anyone new (friends, requests, invite senders, and us once the
+    /// session is known), so `Snapshot` / `FriendsUpdated` / `SessionUpdated` all start avatar loads.
     pub fn sync_live(&mut self) {
-        if self.preview {
-            return;
+        if !self.preview {
+            if self.model.invites_rev != self.invites_rev {
+                self.invites_rev = self.model.invites_rev;
+                daisy_app::live::apply_invites(&mut self.ui, &self.model.invites);
+            }
+            if self.model.friends_rev != self.friends_rev {
+                self.friends_rev = self.model.friends_rev;
+                daisy_app::live::apply_friends(&mut self.ui, &self.model.friends, &self.model.requests);
+                if let Some(p) = self.model.presence.filter(|_| !self.presence_picked) {
+                    self.ui.presence = daisy_app::live::presence_from_ipc(p);
+                }
+            }
         }
-        if self.model.invites_rev != self.invites_rev {
-            self.invites_rev = self.model.invites_rev;
-            daisy_app::live::apply_invites(&mut self.ui, &self.model.invites);
-        }
-        if self.model.friends_rev == self.friends_rev {
-            return;
-        }
-        self.friends_rev = self.model.friends_rev;
-        daisy_app::live::apply_friends(&mut self.ui, &self.model.friends, &self.model.requests);
-        if let Some(p) = self.model.presence.filter(|_| !self.presence_picked) {
-            self.ui.presence = daisy_app::live::presence_from_ipc(p);
-        }
+        self.request_avatars();
     }
 
     /// A friend invited us to a game (the invite card itself comes from [`Overlay::sync_live`]).

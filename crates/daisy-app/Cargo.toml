@@ -20,6 +20,8 @@ gpui = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe
 # (gpui_windows here) and turns on gpui's `windows-manifest` (per-monitor DPI awareness).
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4" }
 raw-window-handle = "0.6"
+# Profile pictures from Ubisoft's avatar CDN (`avatars`); same build as daisy-daemon's (rustls, no default features).
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 # Overlay settings file (`settings_store`).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
