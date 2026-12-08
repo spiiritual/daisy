@@ -20,8 +20,18 @@ irm https://raw.githubusercontent.com/spiiritual/daisy/main/install.ps1 | iex
 The repo-root `install.ps1` needs Millennium (https://steambrew.app). It reads the GitHub release, then checks the
 download's SHA256 and the zip's entries the same way the self-updater does; a test keeps the shared functions identical.
 It installs into `<Steam>\millennium\plugins\daisy` and keeps `backend\data\`. With Steam closed it enables Daisy in
-Millennium's `config\config.json`. Options: `-Version X.Y.Z`, `-Uninstall`, `-Force`, `-SteamDir`. `-Uninstall`
-stops the listener, and refuses while Replace Ubisoft Connect is on unless you pass `-Force`.
+Millennium's `config\config.json`. Options: `-Version X.Y.Z`, `-Uninstall`, `-Force`, `-SteamDir`,
+`-InstallMillennium`. `-Uninstall` stops the listener, and refuses while Replace Ubisoft Connect is on unless you pass
+`-Force`.
+
+Without Millennium, it asks `Install Millennium now? [Y/n]` (or doesn't ask, with `-InstallMillennium`). On yes, it
+installs Millennium the way Millennium's own installer does: it takes the latest `SteamClientHomebrew/Millennium` release
+(github.com over HTTPS only), checks `millennium-v<X.Y.Z>-windows-x86_64.zip` against its `.sha256` and GitHub's
+digest, and unpacks `wsock32.dll` plus `millennium\bin\` and `millennium\lib\` into `<Steam>\`. It only adds files: if
+Steam's folder already has one of them, it refuses, and if any step fails it removes everything it added. It then
+creates `config.json` with just Daisy enabled, and Millennium fills in its defaults on first start. If you answer no,
+or nobody can answer (redirected input, `-NonInteractive`), it exits 2 without downloading or changing anything.
+Millennium can be removed with Millennium's own uninstaller.
 
 ## Install from source and test
 

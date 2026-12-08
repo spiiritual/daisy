@@ -2568,6 +2568,50 @@ class ReleaseServer:
         self.routes[API_PATH] = body
         self.routes[f"/repos/spiiritual/daisy/releases/tags/v{version}"] = body
 
+    def millennium(self, version, zip_bytes, sha_text=None, digest=None, zip_url=None, prerelease=False):
+        """Publish Millennium `version` as SteamClientHomebrew/Millennium's latest release, named and laid out like the
+        real one (millennium-v<ver>-windows-x86_64.zip + .sha256, GitHub's sha256: digest), at <api>/millennium."""
+        import hashlib
+        name = f"millennium-v{version}-windows-x86_64"
+        dl = f"/SteamClientHomebrew/Millennium/releases/download/v{version}"
+        hexsha = hashlib.sha256(zip_bytes).hexdigest()
+        sha = sha_text if sha_text is not None else f"{hexsha}  {name}.zip\n"
+        self.routes[f"{dl}/{name}.zip"] = (302, {"Location": f"/cdn/{name}.zip"}, b"")
+        self.routes[f"/cdn/{name}.zip"] = (200, {"Content-Type": "application/zip"}, zip_bytes)
+        self.routes[f"{dl}/{name}.sha256"] = (200, {}, sha.encode())
+        self.routes[MILLENNIUM_API_PATH] = (200, {"Content-Type": "application/json"}, json.dumps({
+            "tag_name": f"v{version}", "draft": False, "prerelease": prerelease,
+            "assets": [
+                {"name": f"{name}.installsize", "browser_download_url": f"{self.base}{dl}/{name}.installsize"},
+                {"name": f"{name}.sha256", "browser_download_url": f"{self.base}{dl}/{name}.sha256",
+                 "digest": "sha256:" + hashlib.sha256(sha.encode()).hexdigest()},
+                {"name": f"{name}.zip", "size": len(zip_bytes), "digest": digest or f"sha256:{hexsha}",
+                 "browser_download_url": zip_url or f"{self.base}{dl}/{name}.zip"},
+            ]}).encode())
+
+
+MILLENNIUM_API_PATH = "/repos/spiiritual/daisy/millennium/releases/latest"  # install.ps1's test stand-in: <api>/millennium
+# The real millennium-v3.7.0-windows-x86_64.zip's entries (directories included), with small stand-in contents.
+MILLENNIUM_FILES = {"wsock32.dll": b"MZ wsock32 proxy", "millennium/bin/millennium.luavm64.exe": b"MZ luavm",
+                    "millennium/bin/millennium.crashhandler64.exe": b"MZ crashhandler",
+                    "millennium/lib/millennium.hhx64.dll": b"MZ hhx64", "millennium/lib/millennium.dll": b"MZ millennium"}
+
+
+def millennium_zip(drop=(), extra=None):
+    """A zip laid out like Millennium's Windows release, without the `drop` entries, plus `extra` {entry name: data}."""
+    import io, zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("wsock32.dll", MILLENNIUM_FILES["wsock32.dll"])
+        for d in ("millennium/", "millennium/bin/", "millennium/lib/"):
+            z.writestr(zipfile.ZipInfo(d), b"")
+        for name, data in MILLENNIUM_FILES.items():
+            if name != "wsock32.dll" and name not in drop:
+                z.writestr(name, data)
+        for name, data in (extra or {}).items():
+            z.writestr(zipfile.ZipInfo(name), data)
+    return buf.getvalue()
+
 
 class SelfUpdateLibrary(unittest.TestCase):
     """updater.ps1's version, URL and zip-entry rules (its functions, dot-sourced)."""
@@ -3042,8 +3086,190 @@ class PublicInstaller(unittest.TestCase):
 
     def install(self, *args, env=None, steam=None):
         p = subprocess.run(PS + ["-File", str(INSTALLER), "-SteamDir", str(steam or self.steam), *args],
-                           capture_output=True, text=True, timeout=180, env=env or self.env())
+                           capture_output=True, text=True, timeout=180, env=env or self.env(), stdin=subprocess.DEVNULL)
         return p.returncode, p.stdout + p.stderr
+
+    def bare_steam(self, name="Bare Steam it's & (x86)"):
+        """A Steam folder without Millennium: just steam.exe."""
+        s = Path(self.tmp.name) / name
+        s.mkdir()
+        (s / "steam.exe").write_bytes(b"not really steam")
+        return s
+
+    @staticmethod
+    def tree(root):
+        """Every file and folder under `root`: {relative path: bytes, or None for a folder}."""
+        return {p.relative_to(root).as_posix(): (None if p.is_dir() else p.read_bytes()) for p in root.rglob("*")}
+
+    def millennium_hits(self):
+        return [h for h in self.server.hits if "illennium" in h]
+
+    def daisy_hits(self):
+        return [h for h in self.server.hits if "illennium" not in h]
+
+    def test_installs_millennium_first_then_daisy(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        for how, args, env in (("-InstallMillennium", ["-InstallMillennium"], self.env()),
+                               ("Enter at the question", [], self.env(DAISY_INSTALLER_TEST_ANSWER=">")),
+                               ("y at the question", [], self.env(DAISY_INSTALLER_TEST_ANSWER=">y"))):
+            with self.subTest(how):
+                s = self.bare_steam(how)
+                self.server.hits.clear()
+                code, out = self.install(*args, env=env, steam=s)
+                self.assertEqual(code, 0, out)
+                self.assertIn("Installed Millennium v3.7.0", out)
+                self.assertIn("Installed Daisy v0.2.0", out)
+                if args:
+                    self.assertNotIn("[Y/n]", out, "-InstallMillennium doesn't ask")
+                else:
+                    self.assertIn(f"Millennium isn't installed in {s}. Install Millennium now? [Y/n]", out)
+                for rel, data in MILLENNIUM_FILES.items():
+                    self.assertEqual((s / rel).read_bytes(), data, rel)
+                self.assertEqual(json.loads((s / "millennium/plugins/daisy/plugin.json").read_text())["version"], "0.2.0")
+                cfg = s / "millennium" / "config" / "config.json"
+                self.assertEqual(json.loads(cfg.read_text(encoding="utf-8-sig")), {"plugins": {"enabledPlugins": ["daisy"]}},
+                                 "only Daisy enabled; Millennium fills in its own defaults on first start")
+                self.assertIn("Next: start Steam,", out)
+                self.assertIn("/cdn/millennium-v3.7.0-windows-x86_64.zip", self.server.hits, "through the 302, like GitHub's CDN")
+                self.assertLess(max(self.server.hits.index(h) for h in self.millennium_hits()),
+                                self.server.hits.index(API_PATH), "Millennium first, then Daisy")
+                leftovers = [p.name for p in Path(tempfile.gettempdir()).glob("daisy-millennium-*")]
+                self.assertEqual(leftovers, [], "its download folder is removed")
+                # Now Millennium is there: the next run doesn't ask or download it again.
+                self.server.hits.clear()
+                code, out = self.install(steam=s)
+                self.assertEqual(code, 0, out)
+                self.assertIn("Reinstalled Daisy v0.2.0", out)
+                self.assertEqual(self.millennium_hits(), [])
+
+    def test_a_broken_millennium_keeps_its_config_and_plugins(self):
+        # millennium\ is there (config, other plugins), its DLL isn't: Millennium is installed around them.
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        s = self.bare_steam()
+        (s / "millennium/config").mkdir(parents=True)
+        (s / "millennium/config/config.json").write_text(json.dumps({"plugins": {"enabledPlugins": ["luatools"]}, "x": 1}))
+        (s / "millennium/plugins/luatools").mkdir(parents=True)
+        (s / "millennium/plugins/luatools/plugin.json").write_text("{}")
+        code, out = self.install("-InstallMillennium", steam=s)
+        self.assertEqual(code, 0, out)
+        cfg = json.loads((s / "millennium/config/config.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(cfg, {"plugins": {"enabledPlugins": ["luatools", "daisy"]}, "x": 1})
+        self.assertTrue((s / "millennium/config/config.json.daisy-backup").exists())
+        self.assertEqual((s / "millennium/plugins/luatools/plugin.json").read_text(), "{}")
+
+    def test_with_steam_running_millennium_waits_for_a_restart(self):
+        import shutil
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        s = self.bare_steam()
+        shutil.copy(self.fake_exe, s / "steam.exe")
+        self.procs.append(subprocess.Popen([str(s / "steam.exe"), "run"]))  # this folder's "Steam", running
+        code, out = self.install("-InstallMillennium", steam=s)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Installed Millennium v3.7.0", out)
+        self.assertIn("restart Steam (Steam > Exit, then start it again) to load Millennium and Daisy", out)
+        self.assertEqual(json.loads((s / "millennium/config/config.json").read_text(encoding="utf-8-sig")),
+                         {"plugins": {"enabledPlugins": ["daisy"]}}, "no Millennium running yet to overwrite it")
+
+    def test_a_bad_millennium_download_changes_nothing(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        s = self.bare_steam()
+        good = millennium_zip()
+        cases = [
+            ("bad checksum", dict(zip_bytes=good, sha_text="0" * 64 + "  millennium-v3.7.0-windows-x86_64.zip\n",
+                                  digest="sha256:" + "0" * 64), "checksum mismatch"),  # .sha256 and digest agree, the zip doesn't
+            ("not a checksum", dict(zip_bytes=good, sha_text="not a checksum\n"), "isn't a SHA256"),
+            ("checksum of another file", dict(zip_bytes=good, sha_text="a" * 64 + "  other.zip\n"), "is for 'other.zip'"),
+            ("GitHub's digest disagrees", dict(zip_bytes=good, digest="sha256:" + "b" * 64), "disagree"),
+            ("foreign URL", dict(zip_bytes=good, zip_url="https://evil.example/SteamClientHomebrew/Millennium/releases/download/v3.7.0/x.zip"),
+             "refusing a Millennium asset"),
+            ("pre-release", dict(zip_bytes=good, prerelease=True), "isn't a final release"),
+            ("not Millennium", dict(zip_bytes=millennium_zip(drop=["millennium/lib/millennium.dll"])), "isn't a Millennium build"),
+        ]
+        for entry in ("../evil.dll", "millennium/../../evil.dll", "millennium/lib/CON", "C:/evil.dll", "millennium/MILLEN~1.DLL"):
+            cases.append((entry, dict(zip_bytes=millennium_zip(extra={entry: b"x"})), "unsafe path"))
+        for entry in ("steam.exe", "steamui/index.html", "millennium/plugins/evil/plugin.json", "millennium/config/config.json", "evil.txt"):
+            cases.append((entry, dict(zip_bytes=millennium_zip(extra={entry: b"x"})), "a file Millennium doesn't install"))
+        before = self.tree(s)
+        for case, kw, why in cases:
+            with self.subTest(case):
+                self.server.millennium("3.7.0", **kw)
+                self.server.hits.clear()
+                code, out = self.install("-InstallMillennium", steam=s)
+                self.assertEqual(code, 1, out)
+                self.assertIn(why, out)
+                self.assertEqual(self.tree(s), before, "Steam's folder untouched")
+                self.assertEqual(self.daisy_hits(), [], "Daisy isn't even looked up")
+                self.assertNotIn("Millennium itself was installed", out)
+
+    def test_millennium_files_already_there_are_never_replaced(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        s = self.bare_steam()
+        (s / "wsock32.dll").write_bytes(b"another Steam mod's")
+        before = self.tree(s)
+        code, out = self.install("-InstallMillennium", steam=s)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"{s} already has wsock32.dll", out)
+        self.assertIn("https://steambrew.app", out)
+        self.assertEqual(self.tree(s), before)
+        self.assertEqual(self.daisy_hits(), [])
+
+    def test_a_failure_halfway_takes_every_millennium_file_out_again(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        s = self.bare_steam()
+        (s / "millennium").mkdir()
+        (s / "millennium" / "lib").write_bytes(b"a file where Millennium needs a folder")  # bin\ goes in, lib\ can't
+        before = self.tree(s)
+        code, out = self.install("-InstallMillennium", steam=s)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.tree(s), before, "bin\\ and its files removed again; wsock32.dll (last) never written")
+        self.assertEqual(self.daisy_hits(), [])
+
+    def test_no_millennium_and_no_one_to_ask_changes_nothing(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        s = self.bare_steam()
+        before = self.tree(s)
+        # n at the question; no console at all (stdin piped, even with a "y" in it); -NonInteractive; -Uninstall.
+        runs = [("n", lambda: self.install(env=self.env(DAISY_INSTALLER_TEST_ANSWER=">n"), steam=s)),
+                ("piped stdin", lambda: (lambda p: (p.returncode, p.stdout + p.stderr))(subprocess.run(
+                    [x for x in PS if x != "-NonInteractive"] + ["-File", str(INSTALLER), "-SteamDir", str(s)],
+                    input="y\n", capture_output=True, text=True, timeout=180, env=self.env()))),
+                ("-NonInteractive", lambda: self.install(steam=s)),
+                ("-Uninstall", lambda: self.install("-Uninstall", "-InstallMillennium", steam=s))]
+        for case, run in runs:
+            with self.subTest(case):
+                code, out = run()
+                self.assertEqual(code, 2, out)
+                self.assertIn("https://steambrew.app", out)
+                self.assertIn("-InstallMillennium", out)
+                self.assertEqual(self.tree(s), before)
+        self.assertEqual(self.server.hits, [], "GitHub isn't even asked")
+
+    def test_irm_iex_installs_millennium_and_daisy_from_scratch(self):
+        # The real one-liner in Windows PowerShell 5.1, the script itself fetched with irm, into an empty Steam folder.
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.server.millennium("3.7.0", millennium_zip())
+        self.server.routes["/install.ps1"] = (200, {"Content-Type": "text/plain"}, INSTALLER.read_bytes())
+        s = self.bare_steam()
+        script = (f"$ErrorActionPreference = 'Continue'; irm {self.server.base}/install.ps1 | iex; "
+                  "'still here'; $ErrorActionPreference; [bool](Get-Command Install-DaisyMillennium -ErrorAction SilentlyContinue)")
+        env = self.env(DAISY_INSTALLER_TEST_STEAM=str(s), DAISY_INSTALLER_TEST_ANSWER=">")
+        p = subprocess.run(PS + ["-Command", script], capture_output=True, text=True, timeout=180, env=env, stdin=subprocess.DEVNULL)
+        out = p.stdout
+        self.assertIn("Install Millennium now? [Y/n]", out, out + p.stderr)
+        self.assertIn("Installed Millennium v3.7.0", out, out + p.stderr)
+        self.assertIn("Installed Daisy v0.2.0", out, out + p.stderr)
+        self.assertEqual(out.strip().splitlines()[-3:], ["still here", "Continue", "False"], "no exit, nothing leaked")
+        for rel, data in MILLENNIUM_FILES.items():
+            self.assertEqual((s / rel).read_bytes(), data, rel)
+        self.assertTrue((s / "millennium/plugins/daisy/plugin.json").exists())
+        self.assertEqual(json.loads((s / "millennium/config/config.json").read_text(encoding="utf-8-sig")),
+                         {"plugins": {"enabledPlugins": ["daisy"]}})
 
     def enabled(self):
         return json.loads(self.config.read_text(encoding="utf-8-sig"))["plugins"]["enabledPlugins"]

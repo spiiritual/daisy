@@ -54,7 +54,7 @@ Daisy eliminates Ubisoft Connect: **Steam** (via a Millennium 3.x plugin) is the
   - Bare single keys are never allowed as global hotkeys (require Ctrl/Alt/Win for non-F-keys).
 
 ### Security & Distribution
-- Self-updater (`plugins/millennium/backend/updater.ps1`) and public installer (`install.ps1`) are hardcoded to `spiiritual/daisy` with strict HTTPS + GitHub host allow-lists, SHA256 verification, zip-slip/device-name guards, and atomic/recoverable `.old` swaps (never delete `.old` if its primary file is missing).
+- Self-updater (`plugins/millennium/backend/updater.ps1`) and public installer (`install.ps1`) are hardcoded to `spiiritual/daisy` (plus `SteamClientHomebrew/Millennium` for `install.ps1`'s create-only Millennium install) with strict HTTPS + GitHub host allow-lists, SHA256 verification, zip-slip/device-name guards, and atomic/recoverable `.old` swaps (never delete `.old` if its primary file is missing).
 - Runtime binaries live in admin-only `C:\Program Files\Daisy\runtime\` (never point `HKLM\...\InstallDir` at a user-writable folder).
 - `install.ps1 -Uninstall` must refuse while Replace Ubisoft Connect is ON or its status is unknown (unless `-Force`).
 

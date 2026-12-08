@@ -74,14 +74,14 @@ function Test-DaisySameOrigin([Uri]$U) {
     return $null -ne $t -and $U.Scheme -eq $t.Scheme -and $U.Host -eq $t.Host -and $U.Port -eq $t.Port
 }
 
-# A release asset's browser_download_url: https://github.com/spiiritual/daisy/releases/download/... GitHub never
-# percent-encodes these, so any % is refused (no %2e%2e or %2f tricks past the path prefix check).
-function Test-DaisyAssetUrl([string]$Url) {
+# A release asset's browser_download_url: https://github.com/<$Repo>/releases/download/... (default: Daisy's own
+# repo). GitHub never percent-encodes these, so any % is refused (no %2e%2e or %2f tricks past the path prefix check).
+function Test-DaisyAssetUrl([string]$Url, [string]$Repo = $UpdateRepo) {
     $u = Get-DaisyUri $Url
     if ($null -eq $u -or $u.UserInfo -or $Url.Contains('%') -or $u.AbsolutePath.Contains('%')) { return $false }
     if ($TestApiUrl) { return (Test-DaisySameOrigin $u) }
     return $u.Scheme -eq 'https' -and $u.Host -eq 'github.com' -and $u.IsDefaultPort -and
-        $u.AbsolutePath.StartsWith("/$UpdateRepo/releases/download/", [StringComparison]::Ordinal)
+        $u.AbsolutePath.StartsWith("/$Repo/releases/download/", [StringComparison]::Ordinal)
 }
 
 # Where GitHub may redirect a download: github.com or its release-asset CDN hosts, HTTPS on the default port only.

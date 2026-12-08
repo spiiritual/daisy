@@ -12,8 +12,16 @@
   file is put back. With Steam closed it also enables Daisy in Millennium's config; with Steam running it says what to
   click instead (Millennium rewrites its config when Steam exits).
 
+  Without Millennium it offers to install it first (or does with -InstallMillennium): the latest release of
+  SteamClientHomebrew/Millennium (only from github.com over HTTPS, like Daisy's), its
+  millennium-v<X.Y.Z>-windows-x86_64.zip checked against its .sha256 (and GitHub's digest), unpacked into Steam's
+  folder the way Millennium's own installer does. It only adds files: a Steam folder that already has one of them is
+  refused, and on any failure every file added is removed again. Declined (or not asked: no console, and no
+  -InstallMillennium), nothing is downloaded or changed.
+
   With arguments (or as a file):
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/spiiritual/daisy/main/install.ps1))) -Uninstall
+    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/spiiritual/daisy/main/install.ps1))) -InstallMillennium
     .\install.ps1 -Version 0.2.0
 
   Nothing here needs administrator rights. Plain ASCII on purpose: Windows PowerShell 5.1 reads a BOM-less file as
@@ -28,13 +36,15 @@ param(
     # With -Uninstall: remove the plugin even while Replace Ubisoft Connect is on, or when that can't be checked.
     [switch]$Force,
     # Steam's folder. Default: HKCU\Software\Valve\Steam SteamPath, then Program Files (x86)\Steam.
-    [string]$SteamDir
+    [string]$SteamDir,
+    # When Millennium isn't installed: install it without asking.
+    [switch]$InstallMillennium
 )
 
 # Everything runs in this script block, so nothing (functions, $ErrorActionPreference, strict mode) leaks into the
 # session of someone who piped the script to iex, and `exit` is only used when run as a file.
 & {
-param([string]$Version, [bool]$Uninstall, [bool]$Force, [string]$SteamDir, [bool]$AsFile)
+param([string]$Version, [bool]$Uninstall, [bool]$Force, [string]$SteamDir, [bool]$InstallMillennium, [bool]$AsFile)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
@@ -48,12 +58,22 @@ $MaxShaBytes = 4KB
 $MaxZipBytes = 300MB
 $MaxEntries = 5000
 $MaxUnpackedBytes = 1GB
-# Tests only: a local stand-in for the GitHub API (downloads must then come from the same origin) and a stand-in
-# Steam folder, honoured only with DAISY_INSTALLER_TEST=1.
+$MillenniumRepo = 'SteamClientHomebrew/Millennium'
+$MillenniumApiRoot = "https://api.github.com/repos/$MillenniumRepo"
+# Tests only: a local stand-in for the GitHub API (downloads must then come from the same origin; Millennium's
+# releases under <it>/millennium), a stand-in Steam folder, and the answer typed at the install-Millennium question,
+# honoured only with DAISY_INSTALLER_TEST=1.
 $TestApiUrl = $null
+$TestAnswer = $null
 if ($env:DAISY_INSTALLER_TEST -ceq '1') {
-    if ($env:DAISY_INSTALLER_TEST_API) { $TestApiUrl = $env:DAISY_INSTALLER_TEST_API; $ApiRoot = $TestApiUrl.TrimEnd('/') }
+    if ($env:DAISY_INSTALLER_TEST_API) {
+        $TestApiUrl = $env:DAISY_INSTALLER_TEST_API
+        $ApiRoot = $TestApiUrl.TrimEnd('/')
+        $MillenniumApiRoot = "$ApiRoot/millennium"
+    }
     if (-not $SteamDir -and $env:DAISY_INSTALLER_TEST_STEAM) { $SteamDir = $env:DAISY_INSTALLER_TEST_STEAM }
+    # ">" + what is typed (">" alone: just Enter), as Windows can't pass an empty environment variable.
+    if ([string]$env:DAISY_INSTALLER_TEST_ANSWER -like '>*') { $TestAnswer = $env:DAISY_INSTALLER_TEST_ANSWER.Substring(1) }
 }
 
 # ---- Shared with plugins\millennium\backend\updater.ps1 (a test keeps these copies identical) ----------------------
@@ -77,14 +97,14 @@ function Test-DaisySameOrigin([Uri]$U) {
     return $null -ne $t -and $U.Scheme -eq $t.Scheme -and $U.Host -eq $t.Host -and $U.Port -eq $t.Port
 }
 
-# A release asset's browser_download_url: https://github.com/spiiritual/daisy/releases/download/... GitHub never
-# percent-encodes these, so any % is refused (no %2e%2e or %2f tricks past the path prefix check).
-function Test-DaisyAssetUrl([string]$Url) {
+# A release asset's browser_download_url: https://github.com/<$Repo>/releases/download/... (default: Daisy's own
+# repo). GitHub never percent-encodes these, so any % is refused (no %2e%2e or %2f tricks past the path prefix check).
+function Test-DaisyAssetUrl([string]$Url, [string]$Repo = $UpdateRepo) {
     $u = Get-DaisyUri $Url
     if ($null -eq $u -or $u.UserInfo -or $Url.Contains('%') -or $u.AbsolutePath.Contains('%')) { return $false }
     if ($TestApiUrl) { return (Test-DaisySameOrigin $u) }
     return $u.Scheme -eq 'https' -and $u.Host -eq 'github.com' -and $u.IsDefaultPort -and
-        $u.AbsolutePath.StartsWith("/$UpdateRepo/releases/download/", [StringComparison]::Ordinal)
+        $u.AbsolutePath.StartsWith("/$Repo/releases/download/", [StringComparison]::Ordinal)
 }
 
 # Where GitHub may redirect a download: github.com or its release-asset CDN hosts, HTTPS on the default port only.
@@ -394,9 +414,19 @@ function Get-DaisyEnabled([string]$ConfigPath) {
 }
 
 # Add Daisy to (or take it out of) enabledPlugins, keeping everything else; a backup goes next to it first. Only while
-# Steam is closed: Millennium writes the file back when Steam exits. Returns whether it was written.
-function Set-DaisyEnabled([string]$ConfigPath, [bool]$On) {
-    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { return $false }
+# Millennium isn't running (Steam closed, or Millennium just installed): Millennium writes the file back when Steam
+# exits. With $Create (a Millennium installed just now, never started) a missing config is created holding only that:
+# Millennium fills in its other defaults on its first start. Returns whether it was written.
+function Set-DaisyEnabled([string]$ConfigPath, [bool]$On, [bool]$Create = $false) {
+    if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+        if (-not ($On -and $Create)) { return $false }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ConfigPath))
+        $tmp = "$ConfigPath.daisy-tmp"
+        $cfg = @{ plugins = @{ enabledPlugins = @($PluginName) } }
+        [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $ConfigPath
+        return $true
+    }
     $cfg = [IO.File]::ReadAllText($ConfigPath) | ConvertFrom-Json
     if ($null -eq $cfg) { return $false }
     $plugins = Get-DaisyProp $cfg 'plugins'
@@ -416,6 +446,126 @@ function Set-DaisyEnabled([string]$ConfigPath, [bool]$On) {
     [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $ConfigPath -Force
     return $true
+}
+
+# Whether to install Millennium into $Steam: -InstallMillennium says yes; otherwise the person is asked, if there is
+# someone to ask (a console that isn't redirected, PowerShell not -NonInteractive); Enter means yes.
+function Confirm-DaisyMillennium([string]$Steam, [bool]$Given) {
+    if ($Given) { return $true }
+    $question = "Millennium isn't installed in $Steam. Install Millennium now? [Y/n]"
+    if ($null -ne $TestAnswer) {
+        Write-Host "$question`: $TestAnswer"
+        $answer = $TestAnswer
+    } else {
+        try { if ([Console]::IsInputRedirected) { return $false } } catch { return $false }
+        try { $answer = Read-Host $question } catch { return $false } # -NonInteractive: no one to ask
+    }
+    return ([string]$answer).Trim() -match '^(|y|yes)$'
+}
+
+# Copy every file of $Staging into $Dir, where none of them may exist yet (files in folders first, so the files at the
+# top, the ones Steam loads, come last). All or nothing: on any failure the files and folders made so far are removed.
+function Install-DaisyNewFiles([string]$Staging, [string]$Dir) {
+    $root = [IO.Path]::GetFullPath($Staging).TrimEnd('\') + '\'
+    $rels = @(Get-ChildItem -LiteralPath $Staging -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($root.Length) })
+    $rels = @($rels | Where-Object { $_.Contains('\') }) + @($rels | Where-Object { -not $_.Contains('\') })
+    $made = New-Object System.Collections.ArrayList
+    try {
+        foreach ($rel in $rels) {
+            $dest = Join-Path $Dir $rel
+            $dirs = @()
+            for ($d = [IO.Path]::GetDirectoryName($dest); -not (Test-Path -LiteralPath $d); $d = [IO.Path]::GetDirectoryName($d)) { $dirs = @($d) + $dirs }
+            foreach ($d in $dirs) {
+                [void][IO.Directory]::CreateDirectory($d)
+                [void]$made.Add(@{ Path = $d; Dir = $true })
+            }
+            if (Test-Path -LiteralPath $dest) { throw "$dest already exists" }
+            [void]$made.Add(@{ Path = $dest; Dir = $false })
+            [IO.File]::Copy((Join-Path $root $rel), $dest, $false) # never overwrites
+        }
+    } catch {
+        $err = $_
+        for ($i = $made.Count - 1; $i -ge 0; $i--) {
+            $m = $made[$i]
+            try {
+                if ($m.Dir) { [IO.Directory]::Delete($m.Path, $false) }
+                elseif (Test-Path -LiteralPath $m.Path) { Remove-Item -LiteralPath $m.Path -Force }
+            } catch {
+                "rollback: could not remove $($m.Path): $($_.Exception.Message)"
+            }
+        }
+        throw $err
+    }
+}
+
+# Install the latest Millennium (github.com/SteamClientHomebrew/Millennium) into $Steam, the way its own installer
+# does: the release's millennium-v<X.Y.Z>-windows-x86_64.zip, checked against its .sha256 (and against GitHub's
+# digest of it, when the API gives one), unpacked into Steam's folder. Only Steam's top-level DLLs and millennium\ (not
+# its config\ or plugins\) may be in the zip, and only new files are written: a Steam folder that already has one (a
+# broken Millennium, or another Steam mod) is refused. Steam may be running: none of the files is in use yet.
+function Install-DaisyMillennium([string]$Steam) {
+    $work = Join-Path ([IO.Path]::GetTempPath()) ('daisy-millennium-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($work)
+    try {
+        Write-DaisyStep 'Looking up the latest Millennium release...'
+        $releaseFile = Join-Path $work 'release.json'
+        Invoke-DaisyGet -Url "$MillenniumApiRoot/releases/latest" -OutFile $releaseFile -MaxBytes $MaxApiBytes -TimeoutSec 15 -DeadlineSec 45 -FirstUrlOk { $true } -Accept 'application/vnd.github+json'
+        $release = [IO.File]::ReadAllText($releaseFile) | ConvertFrom-Json
+        $tag = [string](Get-DaisyProp $release 'tag_name')
+        $parsed = ConvertTo-DaisyVersion $tag
+        if ($null -eq $parsed) { throw "Millennium's latest release tag '$tag' isn't vX.Y.Z" }
+        $ver = $parsed -join '.'
+        if ((Get-DaisyProp $release 'draft') -or (Get-DaisyProp $release 'prerelease')) { throw "Millennium v$ver isn't a final release" }
+
+        $zipName = "millennium-v$ver-windows-x86_64.zip"
+        $shaName = "millennium-v$ver-windows-x86_64.sha256"
+        $assets = @(Get-DaisyProp $release 'assets')
+        $zipAsset = @($assets | Where-Object { [string](Get-DaisyProp $_ 'name') -ceq $zipName }) | Select-Object -First 1
+        $shaAsset = @($assets | Where-Object { [string](Get-DaisyProp $_ 'name') -ceq $shaName }) | Select-Object -First 1
+        if ($null -eq $zipAsset -or $null -eq $shaAsset) { throw "Millennium v$ver has no $zipName with its .sha256" }
+        $zipUrl = [string](Get-DaisyProp $zipAsset 'browser_download_url')
+        $shaUrl = [string](Get-DaisyProp $shaAsset 'browser_download_url')
+        foreach ($u in $zipUrl, $shaUrl) {
+            if (-not (Test-DaisyAssetUrl $u $MillenniumRepo)) { throw "refusing a Millennium asset that isn't on github.com/$MillenniumRepo over HTTPS: $u" }
+        }
+
+        Write-DaisyStep "Downloading $zipName..."
+        $zipFile = Join-Path $work $zipName
+        $shaFile = Join-Path $work $shaName
+        Invoke-DaisyGet -Url $shaUrl -OutFile $shaFile -MaxBytes $MaxShaBytes -TimeoutSec 30 -DeadlineSec 60 -FirstUrlOk { param($u) Test-DaisyAssetUrl $u $MillenniumRepo }
+        Invoke-DaisyGet -Url $zipUrl -OutFile $zipFile -MaxBytes $MaxZipBytes -TimeoutSec 60 -DeadlineSec 1800 -FirstUrlOk { param($u) Test-DaisyAssetUrl $u $MillenniumRepo }
+        $expected = Read-DaisySha256 $shaFile $zipName
+        $digest = [string](Get-DaisyProp $zipAsset 'digest')
+        if ($digest -and $digest -cne "sha256:$($expected.ToLowerInvariant())") { throw "$shaName and GitHub's digest of $zipName ($digest) disagree" }
+        $actual = (Get-FileHash -LiteralPath $zipFile -Algorithm SHA256).Hash.ToUpperInvariant()
+        if ($actual -cne $expected) { throw "checksum mismatch for ${zipName}: expected $expected, got $actual" }
+        Write-DaisyStep "SHA256 verified ($actual)"
+
+        $staging = Join-Path $work 'staging'
+        Expand-DaisyZip $zipFile $staging
+        $root = [IO.Path]::GetFullPath($staging).TrimEnd('\') + '\'
+        $rels = @(Get-ChildItem -LiteralPath $staging -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($root.Length) })
+        foreach ($rel in $rels) {
+            $lower = $rel.ToLowerInvariant()
+            $ok = if ($lower.Contains('\')) {
+                $lower.StartsWith('millennium\') -and -not $lower.StartsWith('millennium\config\') -and -not $lower.StartsWith('millennium\plugins\')
+            } else { $lower.EndsWith('.dll') }
+            if (-not $ok) { throw "$zipName has a file Millennium doesn't install: $rel" }
+        }
+        if (-not (Test-DaisyMillennium $staging)) { throw "$zipName isn't a Millennium build (no millennium\lib\millennium.dll)" }
+        $there = @($rels | Where-Object { Test-Path -LiteralPath (Join-Path $Steam $_) })
+        if ($there.Count -gt 0) {
+            throw ("$Steam already has $($there -join ', ') (another Steam mod, or what's left of an earlier Millennium). " +
+                'Install Millennium with its own installer from https://steambrew.app instead, then run this again.')
+        }
+
+        Write-DaisyStep "Installing Millennium v$ver into $Steam..."
+        Install-DaisyNewFiles $staging $Steam | ForEach-Object { Write-DaisyNote $_ }
+        if (-not (Test-DaisyMillennium $Steam)) { throw "Millennium v$ver didn't end up in $Steam" }
+        return $ver
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Install-Daisy([string]$Steam, [string]$Version) {
@@ -538,10 +688,12 @@ function Uninstall-Daisy([string]$Steam, [bool]$Force) {
 
 # ---- Main ------------------------------------------------------------------------------------------------------
 
-# 0 done, 1 failed (nothing changed: every step before the move is read-only, and the move rolls back), 2 no Millennium.
+# 0 done, 1 failed (nothing changed: every step before a move is read-only, and each move rolls back; a Millennium
+# installed just before is kept, and said so), 2 no Millennium (and none installed).
 function Invoke-DaisyMain {
     $mutex = $null
     $owned = $false
+    $freshMillennium = $false
     try {
         if ($Version) {
             $v = ConvertTo-DaisyVersion $Version
@@ -551,9 +703,16 @@ function Invoke-DaisyMain {
         $steam = Find-DaisySteam $SteamDir
         if (-not $steam) { throw "Steam wasn't found. Install Steam (https://store.steampowered.com), or pass -SteamDir <folder>." }
         if (-not (Test-DaisyMillennium $steam)) {
-            Write-DaisyNote ("Millennium isn't installed in $steam. Daisy is a Millennium plugin: install Millennium " +
-                'first from https://steambrew.app, start Steam once, then run this again. Nothing was changed.')
-            return 2
+            if ($Uninstall -or -not (Confirm-DaisyMillennium $steam $InstallMillennium)) {
+                Write-DaisyNote ("Millennium isn't installed in $steam. Daisy is a Millennium plugin: install Millennium " +
+                    'first from https://steambrew.app (or run this again with -InstallMillennium), then run this again. ' +
+                    'Nothing was changed.')
+                return 2
+            }
+            Write-Host "Installing Millennium into Steam ($steam)"
+            $mver = @(Install-DaisyMillennium $steam)[-1]
+            Write-DaisyDone "Installed Millennium v$mver"
+            $freshMillennium = $true
         }
         # One install / self-update at a time (the plugin's updater takes the same lock).
         $mutex = New-Object Threading.Mutex($false, 'Local\DaisyPluginUpdater')
@@ -569,7 +728,15 @@ function Invoke-DaisyMain {
         $r = @(Install-Daisy $steam $Version)[-1]
         $verb = if (-not $r.From) { 'Installed' } elseif ($r.From -ceq $r.Version) { 'Reinstalled' } else { "Updated v$($r.From) ->" }
         Write-DaisyDone "$verb Daisy v$($r.Version)"
-        if (Test-DaisySteamRunning $steam) {
+        $steamRunning = Test-DaisySteamRunning $steam
+        if ($freshMillennium) {
+            # The running Steam (if any) hasn't loaded Millennium yet, so its config is safe to write.
+            $on = Set-DaisyEnabled $r.Config $true $true
+            if ($on) { Write-DaisyStep 'Enabled Daisy in Millennium' }
+            $start = if ($steamRunning) { 'restart Steam (Steam > Exit, then start it again) to load Millennium and Daisy' } else { 'start Steam' }
+            $enable = if ($on) { '' } else { 'enable Daisy in Steam > Millennium > Plugins, ' }
+            Write-DaisyNote "Next: $start, ${enable}open Steam > Millennium > Plugins > Daisy to sign in, and turn Replace Ubisoft Connect ON."
+        } elseif ($steamRunning) {
             if ((Get-DaisyEnabled $r.Config) -eq $true) {
                 Write-DaisyNote 'Next: restart Steam to load this version.'
             } else {
@@ -588,6 +755,7 @@ function Invoke-DaisyMain {
     } catch {
         $msg = ($_.Exception.Message -replace '\s+', ' ').Trim()
         Write-Host "Daisy: $msg" -ForegroundColor Red
+        if ($freshMillennium) { Write-DaisyNote 'Millennium itself was installed: run this again to install Daisy.' }
         return 1
     } finally {
         if ($owned) { $mutex.ReleaseMutex() }
@@ -597,4 +765,4 @@ function Invoke-DaisyMain {
 
 $exitCode = @(Invoke-DaisyMain)[-1]
 if ($AsFile) { exit $exitCode } # (never under iex: that would close the person's PowerShell window)
-} $Version ([bool]$Uninstall) ([bool]$Force) $SteamDir ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript')
+} $Version ([bool]$Uninstall) ([bool]$Force) $SteamDir ([bool]$InstallMillennium) ($MyInvocation.MyCommand.CommandType -eq 'ExternalScript')
