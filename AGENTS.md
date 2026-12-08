@@ -17,7 +17,7 @@ Daisy eliminates Ubisoft Connect: **Steam** (via a Millennium 3.x plugin) is the
      - Real game launches when testing launch/IPC/savegame changes.
    - Never declare a feature "working" if it was only exercised through a mocked harness.
 3. **Architecture & anti-goals.**
-   - **Never** inject DLLs into games, replace signed Ubisoft DLLs (`uplay_r264.dll`, `uplay_aux_r164.dll`), or modify game files.
+   - **Never** inject Daisy's own DLLs or code into games, replace signed Ubisoft DLLs (`uplay_r264.dll`, `uplay_aux_r164.dll`, `overlay64.dll`), or modify game files. Letting Ubisoft's own signed `UbisoftGameLauncher.exe` load Ubisoft's own signed `overlay64.dll` via `OverlayInjectionMethod::Default` (matching real Ubisoft Connect) is allowed.
    - Everything touching the OS or registry must be **100% reversible**.
    - Keep user-facing copy free of internal jargon (say **Replace Ubisoft Connect**, never "Zero-Connect").
 4. **Confirm design & product tradeoffs with the user first.**
