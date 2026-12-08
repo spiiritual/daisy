@@ -90,6 +90,8 @@ pub struct AppState {
     social: SocialState,
     /// Finds players by name for "Add friend".
     profiles: Option<Arc<dyn ProfileLookup>>,
+    /// The session is over ([`AppState::close`]): tasks started with [`AppState::spawn`] stop.
+    closed: watch::Sender<bool>,
 }
 
 /// One open `uplay_ipc` connection.
@@ -154,7 +156,34 @@ impl AppState {
             friends: FriendsState::default(),
             social: SocialState::default(),
             profiles: None,
+            closed: watch::channel(false).0,
         }
+    }
+
+    /// End this session: every task started with [`Self::spawn`] stops at its next await point, so nothing keeps the
+    /// state (or a connection) alive after the game is gone.
+    pub fn close(&self) {
+        self.closed.send_replace(true);
+    }
+
+    /// Whether [`Self::close`] was called.
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// Run `fut` until it finishes or the session is [closed](Self::close). Background work that belongs to the
+    /// session goes through here rather than a bare `tokio::spawn`.
+    pub fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut closed = self.closed.subscribe();
+        drop(tokio::spawn(async move {
+            tokio::select! {
+                () = fut => {}
+                _ = closed.wait_for(|c| *c) => {}
+            }
+        }));
     }
 
     pub fn product_id(&self) -> u32 {
@@ -613,7 +642,7 @@ where
                     }
                     Some(steam) => {
                         let (st, tickets) = (state.clone(), SteamTickets::from(steam));
-                        tokio::spawn(async move { st.login(tickets).await });
+                        state.spawn(async move { st.login(tickets).await });
                     }
                     // A direct `run` launch: the game's own exe hands off to UbisoftGameLauncher.exe, which asks
                     // without Steam. The session is already there; the handshake below lets the launch go on.
@@ -720,7 +749,7 @@ where
     let conn = IpcConnGuard { state: state.clone(), id: conn_id };
     {
         let w = w.clone();
-        tokio::spawn(async move {
+        state.spawn(async move {
             while let Some(m) = pushes.recv().await {
                 if let Err(e) = reply(&w, &m).await {
                     tracing::debug!(error = %e, "push not delivered");
@@ -807,7 +836,7 @@ where
         } else if let Some(a) = req.avatar {
             let body = a.body.unwrap_or_default();
             let (st, w) = (state.clone(), w.clone());
-            tokio::spawn(async move {
+            state.spawn(async move {
                 let pixels = st.avatars.get_avatar(&body.profile_id, body.size).await.map(|a| a.pixels).unwrap_or_default();
                 tracing::debug!(req_id = body.req_id, profile = %body.profile_id, size = body.size, bytes = pixels.len(), "AvatarReq");
                 if let Err(e) = reply(&w, &IpcRsp::avatar(body.req_id, pixels)).await {
@@ -932,7 +961,7 @@ where
                 Some(line) => match daisy_ipc::from_line::<UiCommand>(&line) {
                     Ok(cmd) if cmd.action_id().is_some() => {
                         let (st, tx) = (state.clone(), results_tx.clone());
-                        tokio::spawn(async move {
+                        state.spawn(async move {
                             let _ = tx.send(st.run_action(cmd).await);
                         });
                     }

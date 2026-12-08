@@ -64,8 +64,8 @@ impl PipeNames {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
     GameStart,
     ApiProcess,
     Ipc,
@@ -74,7 +74,10 @@ enum Kind {
     Stub,
 }
 
-async fn serve_connection(kind: Kind, path: Arc<str>, pipe: NamedPipeServer, state: Arc<AppState>) {
+pub(crate) async fn serve_connection<S>(kind: Kind, path: Arc<str>, pipe: S, state: Arc<AppState>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
     tracing::debug!(pipe = %path, "client connected");
     let r = match kind {
         Kind::GameStart => handler::handle_game_start(pipe, state).await,
@@ -90,33 +93,41 @@ async fn serve_connection(kind: Kind, path: Arc<str>, pipe: NamedPipeServer, sta
     }
 }
 
-type CreatePipe = Arc<dyn Fn(&str) -> io::Result<NamedPipeServer> + Send + Sync>;
+pub(crate) type CreatePipe = Arc<dyn Fn(&str) -> io::Result<NamedPipeServer> + Send + Sync>;
 
-fn create_instance(path: &str) -> io::Result<NamedPipeServer> {
+pub(crate) fn create_instance(path: &str) -> io::Result<NamedPipeServer> {
     ServerOptions::new().create(path)
 }
 
-/// Accept clients forever. A fresh instance is created the moment one is taken, so a client arriving during a stage
-/// handoff never sees `ERROR_PIPE_BUSY`.
-async fn accept_loop(
+/// Accept clients until dropped. A fresh instance is created the moment one is taken, so a client arriving during a
+/// stage handoff never sees `ERROR_PIPE_BUSY`. The connections it serves are its own tasks: they end with the loop
+/// (aborted with it), so stopping the pipes also closes every open connection (daisy-app then quits on its own).
+pub(crate) async fn accept_loop(
     kind: Kind,
     path: Arc<str>,
     mut server: NamedPipeServer,
     state: Arc<AppState>,
     create: CreatePipe,
 ) -> io::Result<()> {
+    let mut conns = JoinSet::new();
     loop {
-        match server.connect().await {
-            // Serve the accepted client before anything else can fail.
-            Ok(()) => drop(tokio::spawn(serve_connection(kind, path.clone(), server, state.clone()))),
-            Err(e) => tracing::warn!(pipe = %path, error = %e, "accept failed; recreating pipe instance"),
+        tokio::select! {
+            r = server.connect() => {
+                match r {
+                    // Serve the accepted client before anything else can fail.
+                    Ok(()) => drop(conns.spawn(serve_connection(kind, path.clone(), server, state.clone()))),
+                    Err(e) => tracing::warn!(pipe = %path, error = %e, "accept failed; recreating pipe instance"),
+                }
+                server = create_with_retry(&create, &path).await?;
+            }
+            // Reap finished connections so a long session doesn't accumulate them.
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
-        server = create_with_retry(&create, &path).await?;
     }
 }
 
 /// A transient `CreateNamedPipe` failure must not take the pipes down mid-game: retry with back-off for ~30 s.
-async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedPipeServer> {
+pub(crate) async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Result<NamedPipeServer> {
     let mut delay = Duration::from_millis(50);
     let mut waited = Duration::ZERO;
     loop {

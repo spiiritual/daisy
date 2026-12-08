@@ -520,7 +520,7 @@ fn open_picker(state: &Arc<AppState>, conn: u64, allowed: Vec<String>, max_picks
     tracing::info!(picker_id = id, ?purpose, max_picks = picker.max_picks, allowed = picker.allowed.len(), ui_clients = state.control_clients(), "friend picker requested");
     state.emit(DaemonEvent::FriendPickerRequested { picker });
     let st = state.clone();
-    tokio::spawn(async move {
+    state.spawn(async move {
         tokio::time::sleep(PICKER_NO_UI_GRACE).await;
         if st.control_clients() == 0 && st.social().picker(id).is_some() {
             tracing::warn!(picker_id = id, "no overlay answered the friend picker; cancelling it");
@@ -542,7 +542,7 @@ impl AppState {
             open_picker(self, conn, allowed, 1, PickerPurpose::Select, PickerReply::FriendSelection { request_id: r.request_id });
         } else if let Some(r) = req.invite_friend_to_game {
             let st = self.clone();
-            tokio::spawn(async move {
+            self.spawn(async move {
                 let code = op_result(st.invite_to_game(r.account_id.as_deref().unwrap_or_default()).await);
                 tracing::info!(request_id = ?r.request_id, result = code, "InviteFriendToGameRsp");
                 let rsp = IpcFriendsRsp { invite_friend_to_game: result(r.request_id, code), ..Default::default() };
@@ -558,7 +558,7 @@ impl AppState {
             let Some(id) = r.invite_id else { return };
             let st = self.clone();
             let accept = r.is_accepted.unwrap_or(false);
-            tokio::spawn(async move {
+            self.spawn(async move {
                 if let Err(e) = st.respond_game_invite(id, accept).await {
                     tracing::warn!(invite_id = id, accept, error = %e, "the game's invite answer failed");
                 }
@@ -587,13 +587,13 @@ impl AppState {
             self.push_to(conn, IpcRsp::multiplayer(MultiplayerRsp { session_set: result(r.request_id, op::OK), ..Default::default() }));
         } else if let Some(r) = req.invite {
             let st = self.clone();
-            tokio::spawn(async move {
+            self.spawn(async move {
                 let code = op_result(st.invite_to_game(r.user_id.as_deref().unwrap_or_default()).await);
                 st.push_to(conn, IpcRsp::multiplayer(MultiplayerRsp { invite: result(r.request_id, code), ..Default::default() }));
             });
         } else if let Some(r) = req.invite_answer {
             let st = self.clone();
-            tokio::spawn(async move {
+            self.spawn(async move {
                 let code = match st.social().invite_from(r.sender_id.as_deref().unwrap_or_default()) {
                     None => op::NOT_FOUND,
                     Some(id) => match st.respond_game_invite(id, r.is_accepted.unwrap_or(false)).await {

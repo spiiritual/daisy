@@ -174,7 +174,7 @@ end
 -- once. Every spawn prints "<pid> <start>": the PID and StartTime.ToFileTimeUtc(), which together tell our process
 -- apart from a later one that reuses the PID (see process_is).
 
-local function start_process(file_expr, args, exe, visible)
+local function start_process(file_expr, args, exe, visible, after)
     local quoted = {}
     for i, a in ipairs(args) do quoted[i] = M.ps_quote(a) end
     local dir = M.dirname(exe)
@@ -182,7 +182,25 @@ local function start_process(file_expr, args, exe, visible)
         .. (#quoted > 0 and (" -ArgumentList " .. table.concat(quoted, ",")) or "")
         .. " -WorkingDirectory " .. M.ps_quote(dir ~= "" and dir or ".")
         .. (visible and "" or " -WindowStyle Hidden")
-        .. " -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()")
+        .. " -PassThru; " .. (after or "[string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()"))
+end
+
+--- Run `exe args...` hidden and wait at most `timeout_ms`: prints "exit <code>", or "timeout <pid>" (left running).
+--- (win32.run without the FFI; PowerShell's own start-up comes on top.)
+function M.run_wait_command(exe, args, timeout_ms)
+    local ms = math.floor(tonumber(timeout_ms))
+    assert(ms >= 0, "bad timeout")
+    return start_process(M.ps_quote(exe), args or {}, exe, false, "$null = $p.Handle; if ($p.WaitForExit(" .. ms
+        .. ")) { 'exit ' + $p.ExitCode } else { 'timeout ' + $p.Id }")
+end
+
+--- run_wait_command's answer: the exit code, or nil.
+function M.run_wait_exit_code(text)
+    for _, line in ipairs(lines(text or "")) do
+        local code = line:match("^%s*exit%s+(%-?%d+)%s*$")
+        if code then return tonumber(code) end
+    end
+    return nil
 end
 
 --- Start `exe args...` detached, in exe's folder, hidden unless `visible`; prints "<pid> <start>".
@@ -212,9 +230,17 @@ function M.ps_file_command(script, args, out_file, err_file)
 end
 
 --- runtime_setup.ps1 running daisy-daemon `exe` elevated: `setup` (action "enable") or `setup --restore` ("restore").
-function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file)
+--- With `listen_pid` (restore only), the script starts `listen --watch-pid <listen_pid>` again if the restore doesn't
+--- happen (UAC declined, a failure): main.lua stops the listener first, and nobody may be watching the outcome.
+function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file, listen_pid)
     assert(action == "enable" or action == "restore", "bad action")
-    return M.ps_file_command(script, { "-Daemon", exe, "-Action", action, "-JobFile", job_file }, out_file, err_file)
+    local args = { "-Daemon", exe, "-Action", action, "-JobFile", job_file }
+    if listen_pid ~= nil then
+        assert(action == "restore", "only a restore restarts the listener")
+        args[#args + 1] = "-ListenWatchPid"
+        args[#args + 1] = M.listen_args(listen_pid)[3]
+    end
+    return M.ps_file_command(script, args, out_file, err_file)
 end
 
 --- The "<pid> <start>" a spawn printed: the PID (a number) and the start time (a string: a FILETIME is past what a
@@ -252,6 +278,49 @@ function M.process_is(text, name, start)
 end
 
 function M.taskkill_command(pid) return "taskkill /PID " .. math.floor(tonumber(pid)) .. " /T /F" end
+
+--- A command printing the PID of the nearest process named `image` (e.g. "steam.exe") among PowerShell itself and its
+--- ancestors (PowerShell → cmd.exe → this Lua VM → …), or nothing. Each parent must be older than its child, else its
+--- PID was reused. The FFI's win32.ancestor does the same without PowerShell.
+function M.ancestor_command(image)
+    image = tostring(image)
+    assert(image:match("^[%w][%w._-]*$"), "bad image name")
+    return M.encoded_powershell("$p = $PID; $t = $null; for ($i = 0; $i -lt 16; $i++) { "
+        .. "$w = Get-CimInstance Win32_Process -Filter \"ProcessId=$p\"; "
+        .. "if (-not $w -or ($t -and $w.CreationDate -gt $t)) { break }; "
+        .. "if ($w.Name -ieq " .. M.ps_quote(image) .. ") { [string]$p; break }; "
+        .. "$t = $w.CreationDate; $p = $w.ParentProcessId }")
+end
+
+-- ── The dormant listener (`daisy-daemon listen`) ────────────────────────────────────────────────────────────────
+
+--- `listen --watch-pid <steam_pid>`: start the listener, which exits by itself with that process.
+function M.listen_args(steam_pid)
+    local pid = tonumber(steam_pid)
+    assert(pid and pid > 0 and pid <= 0xFFFFFFFF and pid == math.floor(pid), "bad Steam PID")
+    return { "listen", "--watch-pid", ("%d"):format(pid) }
+end
+
+--- `listen --stop` (exits 0 when none runs).
+function M.listen_stop_args() return { "listen", "--stop" } end
+
+--- What `listen --status` printed: "dormant", "active" (`active <id>`), "paused" (`paused <pid>`) or "not running";
+--- nil for anything else (no daemon, one without --status). Callers treat nil as not running: starting one more is
+--- harmless (single-instance).
+function M.listen_state(text)
+    for _, line in ipairs(lines(text or "")) do
+        local l = line:lower():match("^%s*(.-)%s*$")
+        if l == "dormant" or l == "not running" then return l end
+        local s = l:match("^(active)%s+%S+$") or l:match("^(paused)%s+%d+$")
+        if s then return s end
+    end
+    return nil
+end
+
+--- Whether the listener should run: Replace Ubisoft Connect is on and at least one account is signed in.
+function M.listener_wanted(runtime_active, account_count)
+    return runtime_active == true and (tonumber(account_count) or 0) > 0
+end
 
 -- ── Validation ───────────────────────────────────────────────────────────────────────────────────────────────────
 

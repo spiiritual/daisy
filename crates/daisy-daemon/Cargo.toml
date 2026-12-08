@@ -53,6 +53,8 @@ version = "0.59"
 features = [
     "Win32_Foundation",
     "Win32_Security",
+    # `listen`: the control pipe's current-user DACL (SDDL).
+    "Win32_Security_Authorization",
     "Win32_Security_Credentials",
     # `setup`: Authenticode check (WinVerifyTrust + signer name) of the Ubisoft runtime files.
     "Win32_Security_Cryptography",

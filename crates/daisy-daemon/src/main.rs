@@ -18,7 +18,8 @@ use tracing_subscriber::{fmt, EnvFilter};
 use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager, StoredAccount};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use daisy_daemon::cdn::CdnClient;
-use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, RunArgs, SetupAction, SetupArgs, USAGE};
+use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, ListenArgs, RunArgs, SetupAction, SetupArgs, USAGE};
+use daisy_daemon::listen;
 use daisy_daemon::commands::{self, CommandError, InstallOutcome};
 use daisy_daemon::console::{ensure_console, StdioPrompter};
 use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider, WarmDemux};
@@ -141,18 +142,25 @@ fn with_demux(mut state: AppState, demux: Option<&Arc<WarmDemux>>) -> AppState {
 /// game-ticket connection, is over. A game that never sends `InitReq` still gets friends after
 /// [`FRIENDS_START_FALLBACK`].
 fn spawn_friends(state: &Arc<AppState>) {
+    if let Some(f) = friends_after_init(state) {
+        drop(tokio::spawn(f));
+    }
+}
+
+/// [`spawn_friends`]'s work as a future (the listener owns it per game session); `None` when friends are off.
+fn friends_after_init(state: &Arc<AppState>) -> Option<impl Future<Output = ()> + Send + 'static> {
     if env_var("FRIENDS").as_deref() == Some("off") {
         tracing::warn!("friends disabled (DAISY_FRIENDS / UPC_LITE_FRIENDS = off): the overlay shows no friends");
-        return;
+        return None;
     }
-    let Some(dmx) = dmx_from_env() else { return };
+    let dmx = dmx_from_env()?;
     let state = state.clone();
-    tokio::spawn(async move {
+    Some(async move {
         let waited = std::time::Instant::now();
         let initialized = tokio::time::timeout(FRIENDS_START_FALLBACK, state.wait_for_game_init()).await.is_ok();
         tracing::info!(initialized, waited_ms = waited.elapsed().as_millis() as u64, "friends: starting after the game's InitReq");
-        friends::spawn(state, Arc::new(DmxFriendsProvider::new(dmx)));
-    });
+        friends::run(state, Arc::new(DmxFriendsProvider::new(dmx))).await;
+    })
 }
 
 /// Friends start this long after the pipes even if no game sends `InitReq`.
@@ -214,6 +222,12 @@ fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<P
 /// Start the overlay UI (`daisy-app`) whenever a game is connected and no UI is, until `stop`. `None` when
 /// `DAISY_OVERLAY=off` or there's no `daisy-app.exe` to start.
 fn spawn_overlay(state: &Arc<AppState>, stop: watch::Receiver<bool>) -> Option<JoinHandle<()>> {
+    let launcher = overlay_launcher()?;
+    Some(tokio::spawn(overlay_spawn::supervise(state.clone(), launcher, stop, overlay_spawn::SuperviseOptions::default())))
+}
+
+/// What starts `daisy-app`; `None` when `DAISY_OVERLAY=off` or there's no `daisy-app.exe` to start.
+fn overlay_launcher() -> Option<Arc<dyn overlay_spawn::OverlayLauncher>> {
     if !overlay_spawn::overlay_enabled(env_var("OVERLAY").as_deref()) {
         tracing::warn!("overlay UI disabled (DAISY_OVERLAY = off): daisy-app is not started");
         return None;
@@ -222,8 +236,7 @@ fn spawn_overlay(state: &Arc<AppState>, stop: watch::Receiver<bool>) -> Option<J
         tracing::warn!("no daisy-app.exe next to daisy-daemon (or DAISY_APP_EXE); the overlay UI won't start by itself");
         return None;
     };
-    let launcher = Arc::new(overlay_spawn::ProcessLauncher::daisy_app(exe));
-    Some(tokio::spawn(overlay_spawn::supervise(state.clone(), launcher, stop, overlay_spawn::SuperviseOptions::default())))
+    Some(Arc::new(overlay_spawn::ProcessLauncher::daisy_app(exe)))
 }
 
 /// The pipe server and overlay supervisor for one launch.
@@ -327,6 +340,11 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
         &profile_id,
         target.product_id,
     );
+    if let Err(e) = pause_listener(sid).await {
+        tracing::error!(error = %e, "run: cannot start the game");
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     let auth = ubiservices(target.product_id);
     let demux = warm_demux();
     // A slow refresh plus a demux retry must not time `InitReq` out into an empty account.
@@ -456,6 +474,179 @@ impl Drop for SignInGuard {
             self.state.fail_login();
         }
     }
+}
+
+/// The listener's game sessions: what `run` does for a game started elsewhere (Steam, a shortcut). With a stored
+/// account (the one `prewarm` named, else the default), it signs in at once (the DPAPI session cache, else the
+/// remember-me ticket) and fetches the demux ticket while the game's `InitReq` waits. Without one it serves like
+/// launcher mode: a `game_start` signs in with its Steam ticket; a game that connects directly is answered at once,
+/// signed out, rather than left waiting.
+struct ListenSessions;
+
+impl listen::SessionFactory for ListenSessions {
+    fn start(&self, req: &listen::SessionRequest) -> listen::SessionParts {
+        let t0 = std::time::Instant::now();
+        let product_id = req.product_id;
+        let auth = ubiservices(product_id);
+        let demux = warm_demux();
+        let mut tasks = tokio::task::JoinSet::new();
+        let store = default_index_path().map(|p| AccountStore::new(p, CredentialManager));
+        let account = store.as_ref().map(|s| s.resolve(req.account.as_deref()));
+        let state = match (store, account) {
+            (Some(store), Some(Ok(account))) => {
+                let profile_id = account.profile_id.clone();
+                let save_root = commands::run_launcher_dir(
+                    env_var_os("LAUNCHER_DIR").map(PathBuf::from),
+                    original_ubisoft_dir(),
+                    daisy_daemon::data_dir(),
+                    &profile_id,
+                    product_id,
+                );
+                let state = with_demux(app_state(auth.clone(), product_id, save_root), demux.as_ref())
+                    .with_init_timeout(RUN_INIT_TIMEOUT)
+                    .expect_session(profile_id.clone());
+                let state = Arc::new(state);
+                tracing::info!(product_id, account = %profile_id, trigger = ?req.trigger, "listen: signing in");
+                // Reports the sign-in as failed (releasing `InitReq`) unless it set a session, however the task ends.
+                let guard = SignInGuard { state: state.clone(), result: watch::channel(None).0 };
+                tasks.spawn(async move {
+                    let cache = launch_cache::default_dir("sessions").map(SessionCache::new);
+                    let tickets = demux.as_ref().map(|d| d.as_ref() as &dyn GameTicketProvider);
+                    match commands::authenticate_run(&store, auth.as_ref(), &account, product_id, tickets, cache.as_ref()).await {
+                        Ok((session, source)) => {
+                            let ms = t0.elapsed().as_millis() as u64;
+                            tracing::info!(?source, has_game_ticket = session.game_ticket.is_some(), ms, "listen: signed in");
+                            guard.state.set_session(session);
+                            guard.result.send_replace(Some(true));
+                        }
+                        Err(e) => tracing::error!(error = %e, "listen: sign-in failed; the game is answered signed out"),
+                    }
+                });
+                state
+            }
+            (store, account) => {
+                match account {
+                    Some(Err(e)) => tracing::warn!(error = %e, "listen: no stored account to sign in with"),
+                    _ if store.is_none() => tracing::warn!("listen: cannot locate the account index"),
+                    _ => {}
+                }
+                let state = Arc::new(with_demux(app_state(auth, product_id, launcher_mode_dir()), demux.as_ref()));
+                if req.trigger != listen::Trigger::GameStart {
+                    state.fail_login();
+                }
+                state
+            }
+        };
+        if let Some(f) = friends_after_init(&state) {
+            tasks.spawn(f);
+        }
+        listen::SessionParts { state, tasks, overlay: overlay_launcher() }
+    }
+}
+
+/// `listen`: serve, or send one control request to the running listener.
+fn listen_command(args: ListenArgs) -> ExitCode {
+    let Some(sid) = session_id() else { return ExitCode::FAILURE };
+    let ctl = listen::ctl_pipe_name(sid);
+    let request = match args {
+        ListenArgs::Serve { watch_pid } => return serve_listener(sid, watch_pid),
+        ListenArgs::Stop { now: false } => listen::CtlCommand::Stop,
+        ListenArgs::Stop { now: true } => listen::CtlCommand::StopNow,
+        ListenArgs::Status => listen::CtlCommand::Status,
+        ListenArgs::Prewarm { product_id, account } => listen::CtlCommand::Prewarm { product_id, account },
+    };
+    let is_stop = matches!(request, listen::CtlCommand::Stop | listen::CtlCommand::StopNow);
+    let Some(r) = block_on(listen::send_ctl(&ctl, &request, Duration::from_secs(60))) else { return ExitCode::FAILURE };
+    match r {
+        Ok(None) => {
+            println!("not running");
+            // `--stop` with nothing to stop has done its job.
+            exit(is_stop)
+        }
+        Ok(Some(reply)) => {
+            println!("{reply}");
+            exit(!reply.starts_with("err") && !reply.starts_with("busy"))
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve_listener(sid: u32, watch_pid: Option<u32>) -> ExitCode {
+    let _instance = match listen::claim_instance() {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            tracing::info!("listen: a listener is already running in this session; exiting");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "listen: cannot create the single-instance mutex");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = listen::ListenConfig::new(PipeNames::for_session(sid), listen::ctl_pipe_name(sid));
+    let r = block_on(async move {
+        tokio::select! {
+            r = listen::listen(cfg, Arc::new(ListenSessions), watch_pid) => r,
+            Ok(()) = tokio::signal::ctrl_c() => Ok(listen::ListenExit::Stopped),
+        }
+    });
+    match r {
+        Some(Ok(exit)) => {
+            tracing::info!(?exit, "listen: exiting");
+            ExitCode::SUCCESS
+        }
+        Some(Err(e)) => {
+            tracing::error!(error = %e, "listen: stopped on an error");
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+        None => ExitCode::FAILURE,
+    }
+}
+
+/// How long `run` waits for a busy listener (a game session in its post-game grace, or taking its pipes back).
+const PAUSE_WAIT: Duration = Duration::from_secs(90);
+
+/// A dormant listener holds the game pipes: ask it to let go of them for this process (`run`); it takes them back
+/// when this process exits, crash or not. A busy listener (a game session, which ends at most `DEFAULT_GRACE` after
+/// its game) is asked again every second for up to [`PAUSE_WAIT`]. `Err` when it still can't.
+async fn pause_listener(sid: u32) -> Result<(), String> {
+    let pause = listen::CtlCommand::Pause { pid: std::process::id() };
+    let deadline = tokio::time::Instant::now() + PAUSE_WAIT;
+    let mut waiting = false;
+    loop {
+        match listen::send_ctl(&listen::ctl_pipe_name(sid), &pause, Duration::from_secs(10)).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(reply)) if reply.starts_with("ok") => {
+                tracing::info!(waited = waiting, "run: the listener let go of the game pipes until this process exits");
+                return Ok(());
+            }
+            Ok(Some(reply)) if reply.starts_with("busy") && tokio::time::Instant::now() < deadline => {
+                if !waiting {
+                    tracing::info!(%reply, wait_s = PAUSE_WAIT.as_secs(), "run: the Daisy listener is busy; waiting for it to give up the game pipes");
+                    eprintln!("Waiting for the Daisy listener to finish its game session…");
+                    waiting = true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(Some(reply)) => return Err(format!("the Daisy listener can't give up the game pipes: {reply}")),
+            Err(e) => {
+                // Binding will say whether the pipes are really taken.
+                tracing::warn!(error = %e, "run: the listener did not answer a pause request");
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Launcher mode while a listener holds the pipes: if it is dormant or already serving this product, it serves the
+/// game, so this `upc.exe` has nothing to do.
+fn listener_serving(sid: u32, product_id: u32) -> bool {
+    let status = block_on(listen::send_ctl(&listen::ctl_pipe_name(sid), &listen::CtlCommand::Status, Duration::from_secs(2)));
+    matches!(status, Some(Ok(Some(s))) if listen::serves_product(&s, product_id))
 }
 
 /// Resolves once `run`'s sign-in has failed; never if it succeeds.
@@ -840,7 +1031,8 @@ fn format_status(st: &runtime::Status) -> String {
 /// passwords or tickets.
 fn direct(cmd: Command) -> ExitCode {
     match &cmd {
-        Command::Run(_) => {}
+        // The listener runs in the background: no console window.
+        Command::Run(_) | Command::Listen(ListenArgs::Serve { .. }) => {}
         // A console of our own: a shell that doesn't wait for a GUI program would read the same keystrokes.
         Command::Login { cli: true, .. } => ensure_console(true),
         _ => ensure_console(false),
@@ -989,6 +1181,7 @@ fn direct(cmd: Command) -> ExitCode {
             }
             block_on(run_game(args, sid)).unwrap_or(ExitCode::FAILURE)
         }
+        Command::Listen(args) => listen_command(args),
         Command::Serve(_) => unreachable!("launcher mode is handled by main"),
     }
 }
@@ -1025,6 +1218,10 @@ fn main() -> ExitCode {
         tracing::info!(sid, "daisy-daemon is already running in this session; exiting");
         return ExitCode::SUCCESS;
     }
+    if listener_serving(sid, cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID)) {
+        tracing::info!(sid, "the Daisy listener holds the game pipes and serves the game; exiting");
+        return ExitCode::SUCCESS;
+    }
     block_on(run(cli, sid)).unwrap_or(ExitCode::FAILURE)
 }
 
@@ -1049,6 +1246,10 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Update(a) => write!(f, "update {}", a.product_id),
             Command::Uninstall { product_id, .. } => write!(f, "uninstall {product_id}"),
             Command::Setup(a) => write!(f, "setup {:?} {:?}", a.action, a.source),
+            Command::Listen(ListenArgs::Serve { watch_pid }) => write!(f, "listen (watch pid {watch_pid:?})"),
+            Command::Listen(ListenArgs::Stop { now }) => write!(f, "listen --stop{}", if *now { " --now" } else { "" }),
+            Command::Listen(ListenArgs::Status) => write!(f, "listen --status"),
+            Command::Listen(ListenArgs::Prewarm { product_id, .. }) => write!(f, "listen --prewarm {product_id}"),
             Command::Help => write!(f, "help"),
         }
     }

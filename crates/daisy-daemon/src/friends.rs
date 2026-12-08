@@ -1056,8 +1056,13 @@ enum Ended {
 /// change to UI clients ([`AppState::publish_friends`]); reconnect when it drops (back-off [`RETRY_MIN`] …
 /// [`RETRY_MAX`]), at once on [`FriendsCommand::Refresh`], and with the new session when it changes.
 pub fn spawn(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(run(state, provider))
+}
+
+/// [`spawn`]'s work as a future, for a caller that owns the task (`listen` aborts it with the game session).
+pub fn run(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>) -> impl std::future::Future<Output = ()> + Send + 'static {
     let commands = state.friends().attach();
-    tokio::spawn(drive(state, provider, commands))
+    drive(state, provider, commands)
 }
 
 async fn drive(state: Arc<AppState>, provider: Arc<dyn FriendsProvider>, mut commands: mpsc::UnboundedReceiver<FriendsCommand>) {

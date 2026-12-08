@@ -405,9 +405,10 @@ def real_exec(cmd):
 class LoadsMainLua(unittest.TestCase):
     """Loads main.lua with mocked Millennium modules in a temporary backend folder."""
 
-    def load(self, exec_fn, daisy_cfg=None, plugin_version=None, ffi=True):
+    def load(self, exec_fn, daisy_cfg=None, plugin_version=None, ffi=True, prepare=None):
         """main.lua in a temporary backend folder; with `plugin_version`, inside a plugin folder (<tmp>/daisy/backend,
-        <tmp>/daisy/plugin.json at that version)."""
+        <tmp>/daisy/plugin.json at that version). `prepare(lua)` runs before main.lua; the plugin table (on_load,
+        on_unload) is self.plugin."""
         self.tmp = tempfile.TemporaryDirectory()
         bdir = Path(self.tmp.name)
         if plugin_version is not None:
@@ -421,7 +422,10 @@ class LoadsMainLua(unittest.TestCase):
         lua = new_lua(ffi)
         mocks = MillenniumMocks(lua, bdir, exec_fn)
         mocks.install()
+        if prepare:
+            prepare(lua)
         plugin = lua.execute((BACKEND / "main.lua").read_text(encoding="utf-8"))
+        self.plugin = plugin
         plugin.on_load()
         return lua, lua.globals(), mocks, bdir
 
@@ -1046,7 +1050,8 @@ public static class FakeDaemon {
             for (int i = 0; i < args.Length; i++) parts[i] = "b" + Convert.ToBase64String(Encoding.UTF8.GetBytes(args[i]));
             File.AppendAllText(log, "[" + string.Join(",", parts) + "]\n");
         }
-        if (args.Length > 0 && args[0] == "accounts") { Console.WriteLine("[]"); return 0; }
+        if (args.Length > 0 && args[0] == "accounts") { Console.WriteLine(Environment.GetEnvironmentVariable("FAKE_ACCOUNTS_JSON") ?? "[]"); return 0; }
+        if (args.Length > 0 && args[0] == "setup") { Console.WriteLine(Environment.GetEnvironmentVariable("FAKE_SETUP_JSON") ?? "{}"); return 0; }
         if (args.Length > 0 && args[0] == "library") { Console.WriteLine("{\"games\":[]}"); return 0; }
         if (args.Length > 0 && args[0] == "run") System.Threading.Thread.Sleep(60000);
         return 0;
@@ -1129,17 +1134,21 @@ class Win32Spawn(unittest.TestCase):
             self.pids.append(pid)
         return pid, start, ms
 
-    def argv_logged(self, first, timeout=20):
-        """The argv of the newest logged call whose first argument is `first`."""
+    def argv_logged(self, first, timeout=20, want=None):
+        """The argv of the newest logged call whose first argument is `first` (once it is `want`, if given)."""
         import base64
-        end = time.monotonic() + timeout
+        end, last = time.monotonic() + timeout, None
         while time.monotonic() < end:
             calls = [[base64.b64decode(x[1:]).decode("utf-8") for x in line[1:-1].split(",") if x]
                      for line in (self.log.read_text().splitlines() if self.log.exists() else [])]
             calls = [c for c in calls if c and c[0] == first]
             if calls:
-                return calls[-1]
+                last = calls[-1]
+                if want is None or last == want:
+                    return last
             time.sleep(0.05)
+        if last is not None:
+            return last
         self.fail("the child never wrote its argv")
 
     def test_quoting_matches_command_line_to_argv(self):
@@ -1246,6 +1255,123 @@ class Win32Spawn(unittest.TestCase):
         print(f"\n  Launch (click PLAY -> backend returns): PowerShell {ps_ms:.0f} ms, CreateProcessW {ffi_ms:.1f} ms")
         self.assertLess(ffi_ms, 50)
         self.assertGreater(ps_ms, ffi_ms)
+
+    def test_ancestor_walk_finds_steam_the_way_it_finds_us(self):
+        # Here Lua runs inside python.exe; in Steam inside millennium.luavm64.exe, a child of steam.exe.
+        self.assertEqual(self.w.ancestor("python")[0], os.getpid())
+        self.assertEqual(self.w.process_info(os.getpid())[2], os.getppid(), "parent PID")
+        pid, start, _ = self.spawn(self.exe, ["run"])
+        t0 = time.perf_counter()
+        self.assertEqual(self.w.ancestor("PYTHON", pid)[0], os.getpid(), "the child's parent, case-insensitively")
+        walk_ms = (time.perf_counter() - t0) * 1000
+        print(f"\n  FFI ancestor walk (child -> python.exe): {walk_ms:.3f} ms")
+        self.assertLess(walk_ms, 5)
+        self.assertEqual(self.w.ancestor("daisy-daemon", pid), (pid, start))
+        self.assertIsNone(self.w.ancestor("steam-not-here", pid))
+        self.assertIsNone(self.w.ancestor("python", 4294967295), "no such process")
+        sp = self.w.steam_pid()
+        self.assertTrue(sp is None or self.w.process_info(sp)[0].lower() == "steam", sp)
+
+    def test_run_waits_only_so_long(self):
+        t0 = time.perf_counter()
+        self.assertEqual(self.w.run(str(self.exe), self.lua.table_from(["listen", "--stop"]), 10000), 0)
+        print(f"\n  FFI run + wait (listen --stop, .NET stand-in): {(time.perf_counter() - t0) * 1000:.0f} ms")
+        self.assertEqual(self.argv_logged("listen"), ["listen", "--stop"])
+        t0 = time.perf_counter()
+        code, why, pid = self.w.run(str(self.exe), self.lua.table_from(["run"]), 200)
+        self.pids.append(pid)
+        self.assertLess(time.perf_counter() - t0, 2)
+        self.assertEqual((code, why), (None, "still running after 200 ms"))
+        self.assertEqual(self.w.run(str(self.dir / "daisy-daemon.cmd"), self.lua.table_from([]), 100), (None, "not an .exe"))
+
+    def test_run_wait_command_without_the_ffi(self):
+        self.log.unlink(missing_ok=True)
+        out = real_exec(self.cli.run_wait_command(str(self.exe), self.lua.table_from(["listen", "--stop"]), 10000))
+        self.assertEqual(self.cli.run_wait_exit_code(out), 0, out)
+        self.assertEqual(self.argv_logged("listen"), ["listen", "--stop"])
+        t0 = time.perf_counter()
+        out = real_exec(self.cli.run_wait_command(str(self.exe), self.lua.table_from(["run"]), 500)).split()
+        self.assertEqual(out[0], "timeout", out)
+        self.pids.append(int(out[1]))
+        self.assertLess(time.perf_counter() - t0, 10, "PowerShell start-up + 0.5 s, never the child's 60 s")
+        self.assertIsNone(self.cli.run_wait_exit_code(" ".join(out)))
+
+    def test_declarations_already_there_dont_turn_the_ffi_off(self):
+        lua = new_lua()
+        lua.execute("""local ffi = require("ffi")
+            ffi.cdef("typedef struct { uint32_t lo, hi; } daisy_FILETIME;")
+            ffi.cdef("uint32_t __stdcall GetCurrentProcessId(void);")
+            ffi.cdef("int __stdcall CloseHandle(void *h);")""")
+        w = lua.eval('require("win32")')
+        self.assertTrue(w.available and w.can_walk)
+        self.assertEqual(w.ancestor("python")[0], os.getpid())
+        pid, start = w.spawn(str(self.exe), lua.table_from(["listen", "--stop"]), False)
+        self.assertTrue(pid and start)
+        wait_for_exit(pid, 10000)
+
+    def test_process_info_never_leaks_a_handle(self):
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        count = ctypes.c_ulong()
+
+        def handles():
+            k32.GetProcessHandleCount(ctypes.c_void_p(-1), ctypes.byref(count))
+            return count.value
+
+        lua = new_lua()
+        w = lua.eval('require("win32")')
+        lua.eval('require("daisy_cli")').process_name = lua.eval("function() error('boom') end")  # throws mid-query
+        w.process_info(os.getpid())
+        before = handles()
+        for _ in range(500):
+            self.assertIsNone(w.process_info(os.getpid()))
+        self.assertLess(handles() - before, 20, "OpenProcess handles are closed even when the query throws")
+
+    def test_listener_end_to_end(self):
+        """on_load with the switch on and an account: `listen --watch-pid <steam>` through CreateProcessW, no shell;
+        on_unload: `listen --stop`, waited for. With the switch off: neither."""
+        status = setup_status_output(True, extra_log=False).strip()
+        accounts = json.dumps([{"profile_id": "1111aaaa-0000-0000-0000-000000000001", "display_name": "One", "default": True}])
+        for k, v in (("FAKE_SETUP_JSON", status), ("FAKE_ACCOUNTS_JSON", accounts)):
+            self.addCleanup(lambda k=k, old=os.environ.get(k): os.environ.pop(k, None) if old is None else os.environ.__setitem__(k, old))
+            os.environ[k] = v
+        steam = os.getpid()  # stands in for steam.exe
+        calls = []
+
+        def exec_fn(cmd):
+            calls.append(ps_decode(cmd))
+            return real_exec(cmd)
+
+        def prepare(lua):
+            lua.eval("require('win32')").steam_pid = lambda: steam
+
+        self.log.unlink(missing_ok=True)
+        loader = LoadsMainLua()
+        loader.load(exec_fn, {"daemon_path": str(self.exe)}, prepare=prepare)
+        self.addCleanup(loader.tearDown)
+        start = ["listen", "--watch-pid", str(steam)]
+        self.assertEqual(self.argv_logged("listen", want=start), start)
+        self.assertFalse(any("Start-Process" in c for c in calls), "no PowerShell")
+        self.assertEqual(sum(" setup --status --json" in c for c in calls), 1)
+        t0 = time.perf_counter()
+        loader.plugin.on_unload()
+        print(f"\n  on_unload (listen --stop through CreateProcessW, waited for): {(time.perf_counter() - t0) * 1000:.0f} ms")
+        self.assertEqual(self.argv_logged("listen", want=["listen", "--stop"]), ["listen", "--stop"])
+        self.assertFalse(any("--watch-pid" in c or "--stop" in c for c in calls), "neither went through cmd.exe")
+        self.assertEqual(sum(c.endswith(' listen --status"') for c in calls), 1, "asked once whether one runs")
+
+        # Switch off: load asks one question and starts nothing; unload runs nothing.
+        os.environ["FAKE_SETUP_JSON"] = setup_status_output(False, extra_log=False).strip()
+        self.log.unlink(missing_ok=True)
+        calls.clear()
+        loader2 = LoadsMainLua()
+        loader2.load(exec_fn, {"daemon_path": str(self.exe)}, prepare=prepare)
+        self.addCleanup(loader2.tearDown)
+        loader2.plugin.on_unload()
+        time.sleep(0.5)
+        logged = self.log.read_text().splitlines() if self.log.exists() else []
+        self.assertEqual(len(logged), 1, "only `setup --status --json`")
+        self.assertEqual(len(calls), 1)
 
     def test_launch_refuses_an_argument_cmd_or_powershell_would_misread(self):
         loader = LoadsMainLua()
@@ -1462,6 +1588,253 @@ class RuntimeLua(FakeSpawns):
             self.assertEqual(self.spawned, spawned)
 
 
+class ListenerLua(FakeSpawns):
+    """The dormant listener (`daisy-daemon listen`): runs only while Replace Ubisoft Connect is on AND an account is
+    signed in; started / stopped on load, unload, the switch and sign-in / remove, never polled. (No FFI here: Steam's
+    PID comes from the PowerShell fallback, starts from Start-Process, stops through cmd.exe.)"""
+
+    FIRST_PID = 9000
+    STEAM_PID = 4242
+    P1, P2 = "1111aaaa-0000-0000-0000-000000000001", "2222bbbb-0000-0000-0000-000000000002"
+
+    def setUp(self):
+        super().setUp()
+        self.active, self.accounts, self.steam = False, [], str(self.STEAM_PID)
+        self.listening, self.stop_scripts = False, []  # what `listen --status` reports; the stops run
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.exe = Path(d.name) / "daisy-daemon.exe"
+        self.exe.write_bytes(b"")
+
+    def exec_fn(self, cmd):
+        script = ps_decode(cmd)
+        if "'--stop'" in script:  # run_wait_command: `listen --stop`, waited for at most 2 s
+            self.calls.append(cmd)
+            self.stop_scripts.append(script)
+            self.listening = False
+            return "exit 0\r\n"
+        if "'--watch-pid'" in script:
+            self.listening = True
+        return super().exec_fn(cmd)
+
+    def answer(self, cmd):
+        script = ps_decode(cmd)
+        if "Win32_Process" in script:
+            return self.steam + "\r\n" if self.steam else ""
+        if cmd.endswith(' listen --status"'):
+            return "2026-12-08T02:54:04Z  INFO daisy_daemon: listen\r\n" + ("dormant" if self.listening else "not running") + "\r\n"
+        if cmd.endswith(' setup --status --json"'):
+            return setup_status_output(self.active)
+        if cmd.endswith(' accounts --json"'):
+            return json.dumps([{"profile_id": p, "display_name": p, "default": i == 0} for i, p in enumerate(self.accounts)])
+        if " accounts remove " in cmd:
+            self.accounts.remove(cmd.rstrip('"').split()[-1])
+        return ""
+
+    def start(self):
+        lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": str(self.exe)}, plugin_version="0.1.0")
+        (bdir / "runtime_setup.ps1").write_text("# stand-in")
+        self.mocks = mocks
+        return g
+
+    def starts(self):
+        return [s for s in self.spawns if "'--watch-pid'" in s]
+
+    def stops(self):
+        return self.stop_scripts
+
+    def asked(self, what):
+        return sum(c.endswith(f' {what}"') for c in self.calls)
+
+    def test_load_starts_it_only_when_on_and_signed_in(self):
+        for active in (False, True):
+            for n in (0, 1, 2):
+                with self.subTest(active=active, accounts=n):
+                    self.setUp()
+                    self.active, self.accounts = active, [self.P1, self.P2][:n]
+                    self.start()
+                    want = active and n > 0
+                    self.assertEqual(len(self.starts()), 1 if want else 0)
+                    self.assertEqual(self.stops(), [], "loading never stops anything")
+                    self.assertEqual(self.asked("setup --status --json"), 1)
+                    self.assertEqual(self.asked("accounts --json"), 1 if active else 0, "switch off: nothing else asked")
+                    if want:
+                        s = self.starts()[0]
+                        self.assertIn(f"-ArgumentList 'listen','--watch-pid','{self.STEAM_PID}'", s)
+                        self.assertIn("-WindowStyle Hidden", s)
+                        self.assertIn(self.ps_path(self.exe), s)
+                    self.plugin.on_unload()
+                    self.assertEqual(len(self.stops()), 1 if want else 0, "unload stops only a listener it started")
+                    self.tmp.cleanup()
+
+    @staticmethod
+    def ps_path(p):
+        return "'" + str(p).replace("'", "''") + "'"
+
+    def test_nothing_without_steam_or_a_status(self):
+        self.active, self.accounts, self.steam = True, [self.P1], ""
+        self.start()
+        self.assertEqual(self.starts(), [])
+        self.assertTrue(any("Steam's process wasn't found" in m for lvl, m in self.mocks.logs if lvl == "warn"))
+        self.tmp.cleanup()
+        # A status daisy-daemon can't read counts as off.
+        self.setUp()
+        self.accounts = [self.P1]
+        self.answer = lambda cmd: "error: unknown command\r\n"
+        self.start()
+        self.assertEqual(self.starts(), [])
+
+    def test_the_switch(self):
+        self.active, self.accounts = True, [self.P1]
+        g = self.start()
+        self.assertEqual(len(self.starts()), 1)
+        # Off: stopped at once, before the administrator step has even run.
+        r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
+        self.assertEqual(r["action"], "restore")
+        self.assertEqual(len(self.stops()), 1)
+        self.assertIn("'listen','--stop'", self.stops()[0])
+        self.assertIn(".WaitForExit(2000)", self.stops()[0], "never waits long (Steam may be shutting down)")
+        self.assertIn("Start-Process", ps_decode(self.calls[-1]))
+        self.assertIn("'--stop'", ps_decode(self.calls[-2]), "stopped before the restore step is started")
+        # The script gets Steam's PID, to start the listener again itself if the restore doesn't happen.
+        self.assertIn("-ListenWatchPid", self.spawns[-1])
+        self.assertIn(str(self.STEAM_PID), self.spawns[-1])
+        self.job_file(action="restore", state="finished", exit_code=0)
+        self.active = False
+        self.assertTrue(self.finish()["succeeded"])
+        self.assertEqual((len(self.starts()), len(self.stops())), (1, 1), "off and stopped: nothing more")
+        # On again: nothing until setup has succeeded, then started.
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+        self.assertEqual(len(self.starts()), 1)
+        self.job_file(action="enable", state="finished", exit_code=0)
+        self.active = True
+        self.assertTrue(self.finish()["succeeded"])
+        self.assertEqual(len(self.starts()), 2)
+        # Off, but the UAC prompt is declined: it stays on, so the listener comes back.
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
+        self.assertEqual(len(self.stops()), 2)
+        self.job_file(action="restore", state="cancelled")
+        self.assertTrue(self.finish()["cancelled"])
+        self.assertEqual(len(self.starts()), 3)
+        # A failed enable while it was off starts nothing.
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
+        self.job_file(action="restore", state="finished", exit_code=0)
+        self.active = False
+        self.finish()
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+        self.job_file(action="enable", state="finished", exit_code=5)
+        self.assertFalse(self.finish()["succeeded"])
+        self.assertEqual(len(self.starts()), 3)
+
+    def test_reconciled_with_listen_status(self):
+        # One already runs (an earlier VM of this plugin started it): not started twice, but stopped on unload.
+        self.active, self.accounts, self.listening = True, [self.P1], True
+        g = self.start()
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.asked("listen --status"), 1)
+        # It exited on its own: the next event starts it again.
+        self.listening = False
+        self.sign_in(g, self.P2)
+        self.assertEqual(len(self.starts()), 1)
+        self.plugin.on_unload()
+        self.assertEqual(len(self.stops()), 1)
+        self.tmp.cleanup()
+        # A stray one while it isn't wanted (switch off) is stopped at the next event.
+        self.setUp()
+        self.accounts, self.listening = [self.P1], True
+        g = self.start()
+        self.assertEqual((self.starts(), self.stops()), ([], []), "loading only starts")
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+        self.job_file(action="enable", state="finished", exit_code=4)
+        self.assertFalse(self.finish()["succeeded"])
+        self.assertEqual((len(self.starts()), len(self.stops())), (0, 1))
+        self.assertFalse(self.listening)
+
+    def test_without_a_listener_the_switch_off_hands_the_script_no_pid(self):
+        self.active = True
+        g = self.start()
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
+        self.assertNotIn("-ListenWatchPid", self.spawns[-1])
+        self.assertEqual(len(self.stops()), 1, "turning off always stops")
+
+    def test_turning_it_on_with_nobody_signed_in_starts_nothing(self):
+        g = self.start()
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+        self.job_file(action="enable", state="finished", exit_code=0)
+        self.active = True
+        self.assertTrue(self.finish()["succeeded"])
+        self.assertEqual((self.starts(), self.stops()), ([], []))
+
+    def sign_in(self, g, profile_id):
+        self.assertTrue(self.j(g.AddAccount())["ok"])
+        if profile_id:
+            self.accounts.append(profile_id)
+        self.alive.clear()  # the sign-in window closed
+        return self.j(g.GetLoginStatus())
+
+    def test_accounts(self):
+        self.active = True
+        g = self.start()
+        self.assertEqual(self.starts(), [], "on, but nobody signed in")
+        self.assertFalse(self.sign_in(g, None)["added"])
+        self.assertEqual(self.starts(), [], "the window closed without a sign-in")
+        self.assertEqual([a["profile_id"] for a in self.sign_in(g, self.P1)["added"]], [self.P1])
+        self.assertEqual(len(self.starts()), 1, "first account signed in: started")
+        self.sign_in(g, self.P2)
+        self.assertEqual(len(self.starts()), 1, "already running")
+        self.assertTrue(self.j(g.RemoveAccount(self.lua_table(profile_id=self.P1)))["ok"])
+        self.assertEqual(self.stops(), [], "one account is left")
+        self.assertTrue(self.j(g.RemoveAccount(self.lua_table(profile_id=self.P2)))["ok"])
+        self.assertEqual(len(self.stops()), 1, "last account removed: stopped")
+        self.plugin.on_unload()
+        self.assertEqual(len(self.stops()), 1, "already stopped")
+
+    def test_signing_in_while_the_switch_is_off_starts_nothing(self):
+        g = self.start()
+        self.sign_in(g, self.P1)
+        self.assertEqual(self.starts(), [])
+        self.assertTrue(self.j(g.RemoveAccount(self.lua_table(profile_id=self.P1)))["ok"])
+        self.plugin.on_unload()
+        self.assertEqual(self.starts(), [])
+
+    def job_file(self, **job):
+        (self.bdir / "data").mkdir(exist_ok=True)
+        (self.bdir / "data" / "runtime-job.json").write_text(json.dumps(job))
+
+    def finish(self):
+        self.alive.clear()
+        return self.j(self.g.GetRuntimeJobStatus())
+
+    def test_cli_helpers(self):
+        cli = new_lua().eval('require("daisy_cli")')
+        self.assertEqual(lua_to_py(cli.listen_args(4242)), ["listen", "--watch-pid", "4242"])
+        self.assertEqual(lua_to_py(cli.listen_args("4242")), ["listen", "--watch-pid", "4242"])
+        for bad in (0, -1, 1.5, "x", "4242 --stop", 2 ** 32, None):
+            self.assertRaises(Exception, cli.listen_args, bad)
+        self.assertEqual(lua_to_py(cli.listen_stop_args()), ["listen", "--stop"])
+        for text, want in (("dormant", "dormant"), (" Dormant \r\n", "dormant"), ("active 3352", "active"),
+                           ("paused 1234", "paused"), ("not running", "not running"),
+                           ("2026-12-08T02:54:04Z  INFO daisy_daemon: listen\r\nactive 720\r\n", "active"),
+                           ("error: unexpected argument '--status'", None), ("", None), (None, None),
+                           ("paused x", None), ("active", None), ("dormant yes", None)):
+            self.assertEqual(cli.listen_state(text), want, text)
+        for text, want in (("exit 0\r\n", 0), ("exit 3", 3), ("exit -1", -1), ("timeout 4242", None), ("", None)):
+            self.assertEqual(cli.run_wait_exit_code(text), want, text)
+        script = ps_decode(cli.runtime_setup_spawn_command("C:\\b\\runtime_setup.ps1", "C:\\d.exe", "restore", "C:\\j", "C:\\o", "C:\\e", 4242))
+        self.assertIn('"-ListenWatchPid" "4242"', script)
+        self.assertNotIn("-ListenWatchPid", ps_decode(cli.runtime_setup_spawn_command("C:\\b\\r.ps1", "C:\\d.exe", "restore", "C:\\j", "C:\\o", "C:\\e")))
+        self.assertRaises(Exception, cli.runtime_setup_spawn_command, "C:\\r.ps1", "C:\\d.exe", "enable", "C:\\j", "C:\\o", "C:\\e", 4242)
+        self.assertRaises(Exception, cli.runtime_setup_spawn_command, "C:\\r.ps1", "C:\\d.exe", "restore", "C:\\j", "C:\\o", "C:\\e", "1 & calc")
+        for active, n, want in ((True, 1, True), (True, 0, False), (False, 3, False), (None, 1, False), (True, None, False)):
+            self.assertEqual(cli.listener_wanted(active, n), want, (active, n))
+        for bad in ("steam.exe; calc", "a'b", "", "-x"):
+            self.assertRaises(Exception, cli.ancestor_command, bad)
+        # The fallback walks up from PowerShell: PowerShell → cmd.exe → this python.exe.
+        out = real_exec(cli.ancestor_command("python.exe")).split()
+        self.assertEqual(out, [str(os.getpid())])
+        self.assertEqual(real_exec(cli.ancestor_command("steam-not-here.exe")).strip(), "")
+
+
 FAKE_DAEMON_CS = r"""
 using System; using System.IO;
 public static class FakeDaemon {
@@ -1494,15 +1867,46 @@ class RuntimeSetupScript(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_script(self, action, exit_code=0, daemon=None, sleep_ms=0):
-        job = self.dir / "data" / f"runtime-job-{action}-{exit_code}.json"
-        args_file = self.dir / f"args-{action}-{exit_code}.txt"
+    def run_script(self, action, exit_code=0, daemon=None, sleep_ms=0, listen=None):
+        tag = f"{action}-{exit_code}" + (f"-listen{abs(hash(listen))}" if listen else "")
+        job = self.dir / "data" / f"runtime-job-{tag}.json"
+        args_file = self.dir / f"args-{tag}.txt"
         env = {**os.environ, "DAISY_RUNTIME_SETUP_TEST": "1", "FAKE_DAEMON_ARGS": str(args_file),
                "FAKE_DAEMON_EXIT": str(exit_code), "FAKE_DAEMON_SLEEP_MS": str(sleep_ms)}
-        p = subprocess.run(PS + ["-File", str(RUNTIME_SETUP), "-Daemon", str(daemon or self.exe), "-Action", action, "-JobFile", str(job)],
+        extra = ["-ListenWatchPid", listen] if listen else []
+        p = subprocess.run(PS + ["-File", str(RUNTIME_SETUP), "-Daemon", str(daemon or self.exe), "-Action", action, "-JobFile", str(job)] + extra,
                            capture_output=True, text=True, timeout=120, env=env)
+        self.args_file = args_file
         result = json.loads(job.read_text(encoding="utf-8-sig")) if job.exists() else None
         return p, result, (args_file.read_text() if args_file.exists() else None)
+
+    def args_after(self, seconds, until=None):
+        """The stand-in's last arguments once `until` shows up (or `seconds` have passed)."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            text = self.args_file.read_text() if self.args_file.exists() else None
+            if until is not None and text == until:
+                return text
+            time.sleep(0.1)
+        return self.args_file.read_text() if self.args_file.exists() else None
+
+    def test_a_restore_that_doesnt_happen_brings_the_listener_back(self):
+        # A failed restore: still on, so the script starts `listen --watch-pid` again (nobody needs to poll).
+        p, job, args = self.run_script("restore", exit_code=3, listen="4242")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(job["state"], "finished")
+        self.assertEqual(self.args_after(20, until="listen|--watch-pid|4242"), "listen|--watch-pid|4242")
+        # A restore that happened: no listener.
+        p, job, args = self.run_script("restore", exit_code=0, listen="4243")
+        self.assertEqual(job["exit_code"], 0)
+        self.assertEqual(self.args_after(2), "setup|--restore|--json")
+        # Turning it on never starts one from here; a malformed PID is refused before anything runs.
+        p, job, args = self.run_script("enable", exit_code=3, listen="4244")
+        self.assertEqual(self.args_after(2), "setup|--json")
+        p, job, args = self.run_script("restore", exit_code=3, listen="1;calc")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIsNone(job)
+        self.assertIsNone(args)
 
     def test_enable_runs_setup_and_records_the_exit_code(self):
         p, job, args = self.run_script("enable")

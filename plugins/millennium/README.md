@@ -98,6 +98,30 @@ then shows the status read afresh, so the switch only moves if the change really
 20 minutes is given up. Tests cover the flow, declined / failed / vanished steps, a stale outcome wiped before each
 run, strict `true` / `false`, and daemon paths with `'`, `&`, curly quotes or `$(...)` (passed safely) or `%` (refused).
 
+### The dormant listener
+
+`daisy-daemon listen --watch-pid <steam.exe>` runs only while Replace Ubisoft Connect is on **and** at least one
+account is signed in; otherwise the real Ubisoft Connect is left alone. Nothing polls it. The plugin acts only on these
+events:
+
+| Event | Action |
+|---|---|
+| Plugin load, after `millennium.ready()` | Start it if wanted. That is one `setup --status --json` call (~80 ms), plus `accounts --json` only when the switch is on |
+| Switch turned off | `listen --stop` at once, before the administrator step runs. If the listener was wanted, `runtime_setup.ps1` gets `-ListenWatchPid`; if the restore doesn't happen (UAC declined, a failure), the script starts the listener again itself, even with the panel closed |
+| Switch on (setup succeeded), or still on (UAC declined) | Start it if signed in |
+| Sign-in window closed with a new account | Start it if the switch is on |
+| Last account removed | `listen --stop` |
+| Plugin unload | `listen --stop`, only if this VM started it |
+
+Every start first asks `listen --status` (`dormant` / `active <id>` / `paused <pid>` / `not running`), so a listener
+that exited on its own is started again and one already running isn't started twice. When the listener isn't wanted,
+the same check finds a stray one and stops it. An unrecognised answer counts as not running. The listener is
+single-instance and exits by itself with Steam. Millennium runs each Lua backend in its own
+`millennium.luavm64.exe`, which `steam.exe` starts, so Steam's PID is found by walking up from this process. With the
+FFI that walk uses `NtQueryInformationProcess` (~0.2 ms); without it, PowerShell / CIM. Each parent must be older than
+its child, so a reused PID ends the walk. Starts use `CreateProcessW` (hidden). Stops wait at most 2 s, through
+`CreateProcessW`, or without the FFI through `Start-Process` + `WaitForExit(2000)`, so Steam's shutdown is never held up.
+
 ## Release packaging
 
 ```powershell

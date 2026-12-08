@@ -725,6 +725,106 @@ function GetAvatar(args)
     return stale_avatar(p)
 end
 
+-- ── The dormant listener ─────────────────────────────────────────────────────────────────────────────────────────
+--
+-- `daisy-daemon listen --watch-pid <steam.exe>` answers Ubisoft games started from Steam itself. It runs only while
+-- Replace Ubisoft Connect is on AND at least one account is signed in; otherwise the real Ubisoft Connect is left
+-- alone. Nothing here polls: plugin load / unload, the switch and sign-in / remove start or stop it, each time after
+-- asking daisy-daemon (`listen --status`) whether one runs, so a listener that exited on its own is started again and
+-- one already running isn't started twice. It is single-instance, idle until a Ubisoft game opens, and exits by
+-- itself with Steam.
+
+local runtime_status -- (defined with Replace Ubisoft Connect below)
+local LISTEN_STOP_TIMEOUT_MS = 2000
+local listener_on = false -- this VM started it (or found it running while wanted) and hasn't stopped it since
+
+--- steam.exe's PID, or nil. Millennium runs each Lua backend in its own millennium.luavm64.exe, which steam.exe starts:
+--- Steam is an ancestor of this process, not this process. (Looked up once.)
+local steam_pid_looked, steam_pid_cache = false, nil
+local function steam_pid()
+    if not steam_pid_looked then
+        steam_pid_looked = true
+        if win32 and win32.can_walk then
+            steam_pid_cache = win32.steam_pid()
+        else
+            steam_pid_cache = tonumber((capture(cli.ancestor_command("steam.exe")):match("(%d+)")))
+        end
+    end
+    return steam_pid_cache
+end
+
+--- Whether a listener runs now, by `listen --status`; and that state. An unrecognised answer counts as not running.
+local function listener_running()
+    local out = daemon("listen --status") -- (fixed arguments)
+    local st = cli.listen_state(out)
+    return st ~= nil and st ~= "not running", st
+end
+
+--- Whether the listener should run. Pass `active` / `accounts` (a count) when already known; the rest is read from
+--- daisy-daemon, Replace Ubisoft Connect first (when it is off nothing else is asked). An error reading either is a no.
+local function listener_wanted(active, accounts)
+    if active == nil then
+        local st = runtime_status()
+        active = st ~= nil and st.active
+    end
+    if not active then return false end
+    if accounts == nil then
+        local list = list_accounts(true)
+        accounts = list and #list or 0
+    end
+    return cli.listener_wanted(active, accounts)
+end
+
+--- `daisy-daemon listen --watch-pid <steam>`, detached and hidden (CreateProcessW: ~5 ms, no console flash), unless
+--- `listen --status` says one runs already.
+local function start_listener(why)
+    local exe = daemon_path()
+    if not exe then return false end
+    local running, st = listener_running()
+    if running then
+        log(("listener: already running (%s); %s"):format(st, why))
+        listener_on = true
+        return true
+    end
+    local sp = steam_pid()
+    if not sp then
+        warn("listener: Steam's process wasn't found; not starting it (" .. why .. ")")
+        return false
+    end
+    listener_on = spawn_exe(("listener, watching Steam pid %d (%s)"):format(sp, why), exe, cli.listen_args(sp)) ~= nil
+    return listener_on
+end
+
+--- `daisy-daemon listen --stop`, waiting at most LISTEN_STOP_TIMEOUT_MS so Steam's shutdown is never held up: through
+--- CreateProcessW, else (no FFI, not an .exe) PowerShell's Start-Process + WaitForExit, which adds its own start-up.
+local function stop_listener(why)
+    listener_on = false
+    local exe = daemon_path()
+    if not exe then return false end
+    log("listener: stopping (" .. why .. ")")
+    if win32 then
+        local code, e, pid = win32.run(exe, cli.listen_stop_args(), LISTEN_STOP_TIMEOUT_MS)
+        if code == 0 then return true end
+        if code or pid then -- (it ran: no second try)
+            warn("listener: listen --stop: " .. (code and ("exit code " .. code) or tostring(e)))
+            return false
+        end
+    end
+    local okc, cmd = pcall(cli.run_wait_command, exe, cli.listen_stop_args(), LISTEN_STOP_TIMEOUT_MS)
+    if not okc then return false end
+    local out = capture(cmd)
+    local code = cli.run_wait_exit_code(out)
+    if code ~= 0 then warn("listener: listen --stop: " .. (code and ("exit code " .. code) or out:sub(1, 200))) end
+    return code == 0
+end
+
+--- Make the listener match: started if wanted (unless one runs), else stopped if one runs.
+local function sync_listener(why, active, accounts)
+    if listener_wanted(active, accounts) then return start_listener(why) end
+    if listener_on or listener_running() then stop_listener(why) end
+    return false
+end
+
 -- ── Account management ───────────────────────────────────────────────────────────────────────────────────────────
 
 local LOGIN_GIVE_UP_SECONDS = 30 * 60
@@ -772,6 +872,7 @@ function GetLoginStatus()
         if not had[a.profile_id] then added[#added + 1] = a end
     end
     log(("AddAccount: sign-in window closed, %d account(s) added"):format(#added))
+    if #added > 0 then sync_listener("account signed in", nil, #accounts) end
     return ok({ state = "finished", added = added, accounts = accounts })
 end
 
@@ -809,6 +910,7 @@ function RemoveAccount(args)
         if ps.account == p then ps.account = nil end
     end
     save_state()
+    if #accounts == 0 then stop_listener("last account removed") end
     return ok({ accounts = accounts })
 end
 
@@ -849,7 +951,7 @@ local RUNTIME_JOB_STATES = { waiting = true, running = true, finished = true, ca
 local function runtime_job_file() return backend_path("data", "runtime-job.json") end
 
 --- The switch's state: { active, ready, problem? }, or nil and why not.
-local function runtime_status()
+runtime_status = function()
     local data, e = daemon_json("setup --status --json")
     if not data then return nil, e end
     if data.ok ~= true or type(data.status) ~= "table" then
@@ -900,9 +1002,20 @@ function SetRuntimeEnabled(args)
     if not script then return err(se) end
     local job = runtime_job_file()
     if fs.exists(job) then pcall(utils.write_file, job, "{}") end -- no earlier outcome may pass for this one's
+    -- Turning it off stops the listener at once (turning it on starts it once setup has succeeded). If it was wanted,
+    -- the script gets Steam's PID and starts it again itself when the restore doesn't happen (UAC declined, a
+    -- failure), even if the panel is closed and nobody asks GetRuntimeJobStatus.
+    local listen_pid = nil
+    if not enabled then
+        listen_pid = listener_wanted() and steam_pid() or nil
+        stop_listener("Replace Ubisoft Connect turned off")
+    end
     local p, e = spawn("SetRuntimeEnabled " .. action, cli.runtime_setup_spawn_command, script, exe, action, job,
-        data_path("runtime-setup.log"), data_path("runtime-setup.err"))
-    if not p then return err(e) end
+        data_path("runtime-setup.log"), data_path("runtime-setup.err"), listen_pid)
+    if not p then
+        if not enabled then sync_listener("Replace Ubisoft Connect is still on") end
+        return err(e)
+    end
     p.action = action
     s.runtime_job = p
     save_state()
@@ -939,6 +1052,8 @@ function GetRuntimeJobStatus()
     end
     local st, e = runtime_status()
     if st then r.status = st elseif r.succeeded then r.error = e end
+    -- On after a successful setup (or still on after a declined restore): start the listener if anyone is signed in.
+    if st then sync_listener("Replace Ubisoft Connect " .. (st.active and "on" or "off"), st.active) end
     log(("SetRuntimeEnabled: %s %s"):format(tostring(j.action), r.succeeded and "done"
         or (r.cancelled and "cancelled at the UAC prompt" or ("failed: " .. tostring(r.error)))))
     return ok(r)
@@ -1047,7 +1162,22 @@ return {
         local exe = daemon_path()
         if exe then log("daisy-daemon: " .. exe) else warn("daisy-daemon not found; set daemon_path in backend/daisy.json") end
         millennium.ready()
+        -- After ready(): this runs in our own luavm process, so Steam never waits on it (two short daemon calls,
+        -- ~0.15 s, only the first when Replace Ubisoft Connect is off).
+        if exe then
+            local okl, e = pcall(function()
+                if listener_wanted() then start_listener("Steam started") end
+            end)
+            if not okl then warn("listener: " .. tostring(e)) end
+        end
     end,
     on_frontend_loaded = function() log("frontend loaded") end,
-    on_unload = function() log("unloading") end,
+    on_unload = function()
+        log("unloading")
+        -- (Only if this VM ran it: with Replace Ubisoft Connect off, unloading costs nothing. It also exits with Steam.)
+        if listener_on then
+            local oku, e = pcall(stop_listener, "plugin unloading")
+            if not oku then warn("listener: " .. tostring(e)) end
+        end
+    end,
 }

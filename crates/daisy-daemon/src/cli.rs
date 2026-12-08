@@ -59,7 +59,69 @@ pub enum Command {
     Uninstall { product_id: u32, dir: Option<PathBuf>, json: bool },
     /// Zero-Connect mode (see [`crate::runtime`]).
     Setup(SetupArgs),
+    /// The dormant pipe listener (see [`crate::listen`]).
+    Listen(ListenArgs),
     Help,
+}
+
+/// `listen [--watch-pid <pid>]`, or one control request to a running listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListenArgs {
+    Serve { watch_pid: Option<u32> },
+    /// `--stop`: during a game, once it is over; `--now`: at once.
+    Stop { now: bool },
+    Status,
+    Prewarm { product_id: u32, account: Option<String> },
+}
+
+fn listen_args(mut rest: impl Iterator<Item = String>) -> Result<ListenArgs, UsageError> {
+    let (mut watch_pid, mut action, mut account): (Option<u32>, Option<ListenArgs>, Option<String>) = (None, None, None);
+    let mut now = false;
+    let once = |action: &Option<ListenArgs>| {
+        if action.is_some() {
+            Err(usage("listen: --stop, --status and --prewarm don't go together"))
+        } else {
+            Ok(())
+        }
+    };
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--watch-pid" => {
+                let v = value("--watch-pid", &mut rest)?;
+                watch_pid = Some(v.parse().ok().filter(|p| *p != 0).ok_or_else(|| usage(format!("--watch-pid: {v:?} is not a pid")))?);
+            }
+            "--stop" => {
+                once(&action)?;
+                action = Some(ListenArgs::Stop { now: false });
+            }
+            "--now" => now = true,
+            "--status" => {
+                once(&action)?;
+                action = Some(ListenArgs::Status);
+            }
+            "--prewarm" => {
+                once(&action)?;
+                let p = value("--prewarm", &mut rest)?;
+                action = Some(ListenArgs::Prewarm { product_id: product_id("listen --prewarm", &p)?, account: None });
+            }
+            "--account" => account = Some(value("--account", &mut rest)?),
+            other => return Err(unexpected("listen", other)),
+        }
+    }
+    if now {
+        return match action {
+            Some(ListenArgs::Stop { .. }) if watch_pid.is_none() && account.is_none() => Ok(ListenArgs::Stop { now: true }),
+            _ => Err(usage("listen: --now only applies to --stop")),
+        };
+    }
+    match action {
+        None if account.is_some() => Err(usage("listen: --account only applies to --prewarm")),
+        None => Ok(ListenArgs::Serve { watch_pid }),
+        Some(_) if watch_pid.is_some() => Err(usage("listen: --watch-pid only applies when starting the listener")),
+        Some(ListenArgs::Prewarm { product_id, .. }) => Ok(ListenArgs::Prewarm { product_id, account }),
+        Some(_) if account.is_some() => Err(usage("listen: --account only applies to --prewarm")),
+        Some(a) => Ok(a),
+    }
 }
 
 /// What `setup` does.
@@ -159,6 +221,20 @@ Direct use:
   daisy-daemon uninstall <product_id> [--dir <path>] [--json]
                                                 delete the files the game's manifest lists (saves and other files stay)
   --json on install/update/uninstall prints one event per line (NDJSON) for the Millennium plugin
+
+Dormant listener (games started from Steam or a shortcut skip UbisoftGameLauncher/upc):
+  daisy-daemon listen [--watch-pid <pid>]       hold the launcher pipes, idle (no network, no timers, no daisy-app)
+                                                until a game connects; then sign in and serve it, and go back to
+                                                idle once it has exited. One per Windows session (exits 0 if one
+                                                is already running). --watch-pid: stop when that process exits
+                                                (after the current game, if one is running)
+  daisy-daemon listen --stop [--now]            stop the running listener (exit 0 even if none is running); during a
+                                                game it stops once the game is over, unless --now
+  daisy-daemon listen --status                  print dormant | active <product_id> | paused <pid> | not running
+  daisy-daemon listen --prewarm <product_id> [--account <id_or_name>]
+                                                sign in now, ahead of the game; back to idle if no game connects
+                                                within 20 s
+  `run` pauses a running listener (it gets the pipes back when every `run` process has exited)
 
 Zero-Connect mode (no Ubisoft Connect needed to play):
   daisy-daemon setup [--source auto|cdn|local] [--dir <path>] [--json]
@@ -329,6 +405,7 @@ impl Command {
             "install" => Ok(Command::Install(product_args("install", rest, true)?)),
             "update" => Ok(Command::Update(product_args("update", rest, true)?)),
             "setup" => Ok(Command::Setup(setup_args(rest)?)),
+            "listen" => Ok(Command::Listen(listen_args(rest)?)),
             _ => Ok(Command::Serve(Cli::parse(args))),
         }
     }
@@ -468,6 +545,41 @@ mod tests {
             &["update", "3352", "--force"],
             &["uninstall", "3352", "--account", "Bob"],
             &["uninstall"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn listen_args() {
+        assert_eq!(parse(&["listen"]).unwrap(), Command::Listen(ListenArgs::Serve { watch_pid: None }));
+        assert_eq!(parse(&["listen", "--watch-pid", "4242"]).unwrap(), Command::Listen(ListenArgs::Serve { watch_pid: Some(4242) }));
+        assert_eq!(parse(&["listen", "--stop"]).unwrap(), Command::Listen(ListenArgs::Stop { now: false }));
+        assert_eq!(parse(&["listen", "--stop", "--now"]).unwrap(), Command::Listen(ListenArgs::Stop { now: true }));
+        assert_eq!(parse(&["listen", "--now", "--stop"]).unwrap(), Command::Listen(ListenArgs::Stop { now: true }));
+        assert_eq!(parse(&["listen", "--status"]).unwrap(), Command::Listen(ListenArgs::Status));
+        assert_eq!(
+            parse(&["listen", "--prewarm", "1843"]).unwrap(),
+            Command::Listen(ListenArgs::Prewarm { product_id: 1843, account: None })
+        );
+        assert_eq!(
+            parse(&["listen", "--account", "Bob", "--prewarm", "1843"]).unwrap(),
+            Command::Listen(ListenArgs::Prewarm { product_id: 1843, account: Some("Bob".into()) })
+        );
+        for bad in [
+            &["listen", "--watch-pid"][..],
+            &["listen", "--watch-pid", "x"],
+            &["listen", "--watch-pid", "0"],
+            &["listen", "--stop", "--status"],
+            &["listen", "--now"],
+            &["listen", "--status", "--now"],
+            &["listen", "--prewarm", "1843", "--now"],
+            &["listen", "--stop", "--watch-pid", "4"],
+            &["listen", "--account", "Bob"],
+            &["listen", "--stop", "--account", "Bob"],
+            &["listen", "--prewarm"],
+            &["listen", "--prewarm", "siege"],
+            &["listen", "1843"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

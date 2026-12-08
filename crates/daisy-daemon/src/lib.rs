@@ -23,6 +23,7 @@ pub mod launch_cache;
 pub mod launcher_registry;
 pub mod library;
 pub mod lifecycle;
+pub mod listen;
 pub mod manifest;
 #[cfg(windows)]
 pub mod overlay_spawn;
