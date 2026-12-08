@@ -230,3 +230,62 @@ async fn aux_connection_counts_as_a_game_connection() {
     }
     panic!("closing the aux connection did not mark the game idle");
 }
+
+/// Seals by prefixing the context (the cache logic is under test here, not DPAPI).
+struct TestSealer;
+
+impl daisy_daemon::launch_cache::Sealer for TestSealer {
+    fn seal(&self, plain: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        Ok([context, b"|", plain].concat())
+    }
+    fn open(&self, sealed: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        let rest = sealed.strip_prefix(context).and_then(|r| r.strip_prefix(b"|")).ok_or_else(|| std::io::Error::other("wrong key"))?;
+        Ok(rest.to_vec())
+    }
+}
+
+/// Game tokens survive a relaunch on disk: the next launch answers before its sign-in has finished, without demux;
+/// `InvalidateCachedTokenReq` clears the disk copy too, so the following request goes to demux again.
+#[tokio::test]
+async fn game_tokens_are_kept_on_disk_across_launches_until_invalidated() {
+    use daisy_daemon::launch_cache::{SealedDir, TokenCache};
+    let dir = tempfile::tempdir().unwrap();
+    let cache = || Arc::new(TokenCache::new(SealedDir::new(dir.path(), Arc::new(TestSealer))));
+
+    // First launch: demux answers and the token is stored.
+    let denuvo = Arc::new(FakeDenuvo::default());
+    let st = Arc::new(
+        AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), UNO).with_denuvo(denuvo.clone()).with_token_cache(cache()).with_session(session()),
+    );
+    let mut dll = Dll::connect(&st);
+    dll.init().await;
+    assert_eq!(dll.token(2, b"REQ").await.game_token.as_deref(), Some(&b"TOKEN1"[..]));
+    assert_eq!(denuvo.token_calls.lock().unwrap().len(), 1);
+
+    // Second launch (a new state): the sign-in is still running, the token comes from disk without asking demux.
+    let denuvo = Arc::new(FakeDenuvo::default());
+    let st = Arc::new(
+        AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), UNO)
+            .with_init_timeout(Duration::from_secs(60))
+            .with_denuvo(denuvo.clone())
+            .with_token_cache(cache())
+            .expect_session("prof-1"),
+    );
+    let mut dll = Dll::connect(&st);
+    dll.init().await;
+    let t = dll.token(2, b"REQ").await;
+    assert_eq!((t.game_token.as_deref(), t.ownership_list.as_deref()), (Some(&b"TOKEN1"[..]), Some(&b"OWN"[..])));
+    assert!(denuvo.token_calls.lock().unwrap().is_empty(), "no demux, no wait for the sign-in");
+
+    // Invalidated: memory and disk dropped; the next request (once signed in) goes to demux and is stored again.
+    let a = dll.activate(3, ActivateReq { invalidate_cached_token_req: Some(InvalidateCachedTokenReq {}), ..Default::default() }).await;
+    assert_eq!(a, ActivateRsp::default());
+    assert!(cache().load("prof-1", UNO, b"REQ", true, std::time::SystemTime::now()).is_none(), "disk copy removed");
+    st.set_session(session());
+    assert_eq!(dll.token(4, b"REQ").await.game_token.as_deref(), Some(&b"TOKEN1"[..]));
+    assert_eq!(denuvo.token_calls.lock().unwrap().len(), 1, "fresh from demux");
+    assert!(cache().load("prof-1", UNO, b"REQ", true, std::time::SystemTime::now()).is_some(), "and stored again");
+
+    // A different request token never matches the stored one.
+    assert_eq!(dll.token(5, b"OTHER").await.game_token.as_deref(), Some(&b"TOKEN2"[..]));
+}

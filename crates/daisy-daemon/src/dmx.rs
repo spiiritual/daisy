@@ -811,6 +811,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 }
 
+impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
+    /// The Steam ownership proof (ownership request `req_id`), when `game_start` carried one.
+    async fn steam_proof(&mut self, conn: u32, req_id: u32, session: &AccountSession, steam: &SteamTickets, progress: &Progress) -> Result<(), DmxError> {
+        let Some(proof) = steam_ownership(steam) else {
+            tracing::debug!("demux: no Steam proof (direct launch, or game_start lacked 22.7/22.9); skipping that step");
+            return Ok(());
+        };
+        let req = with_ubi(session, OwnershipReq { steam_ownership: Some(proof), ..Default::default() });
+        let r = self.service_call(conn, req_id, req).await?.steam_ownership.and_then(|o| o.result);
+        if r != Some(1) {
+            tracing::warn!(result = ?r, "demux: Steam ownership not confirmed; asking for the ticket anyway");
+        }
+        let ms = progress.done(step::STEAM);
+        tracing::info!(result = ?r, ms, "demux: {}", step::STEAM);
+        Ok(())
+    }
+
+    /// The game ticket for `product_id` (ownership request `req_id`), tagged with `app_id`.
+    async fn game_ticket(
+        &mut self,
+        conn: u32,
+        req_id: u32,
+        session: &AccountSession,
+        product_id: u32,
+        app_id: Option<String>,
+        progress: &Progress,
+    ) -> Result<GameTicket, DmxError> {
+        let ticket = GameTicketReq { product_id: Some(product_id), unknown2: Some(0), product_id_2: Some(product_id) };
+        let req = with_ubi(session, OwnershipReq { game_ticket: Some(ticket), ..Default::default() });
+        let rsp = self.service_call(conn, req_id, req).await?.game_ticket.unwrap_or_default();
+        match (rsp.result, rsp.ticket) {
+            (Some(1), Some(t)) if !t.is_empty() => {
+                let ms = progress.done(step::TICKET);
+                tracing::info!(product_id, game_ticket_len = t.len(), ms, "demux: {}", step::TICKET);
+                Ok(GameTicket::new(t).with_app_id(app_id))
+            }
+            (result, _) => Err(DmxError::TicketRefused { result }),
+        }
+    }
+
+    /// Denuvo's game token for `request_token` on the `denuvo_service` connection `conn` (denuvo request `req_id`).
+    async fn denuvo_game_token(
+        &mut self,
+        conn: u32,
+        req_id: u32,
+        ownership_token: String,
+        request_token: &[u8],
+        product_id: u32,
+        progress: &Progress,
+    ) -> Result<Vec<u8>, DmxError> {
+        let req = DenuvoGameTokenReq { ownership_token: Some(ownership_token), request_token: Some(request_token.to_vec()) };
+        let up = DenuvoUpstream { request: Some(DenuvoReq { request_id: Some(req_id), game_token: Some(req) }) };
+        let rsp = self.call(conn, &up, |d: DenuvoDownstream| d.response.filter(|r| r.request_id.unwrap_or(0) == req_id)).await?;
+        match rsp.game_token.and_then(|g| g.game_token) {
+            Some(t) if !t.is_empty() => {
+                let ms = progress.done(step::GAME_TOKEN);
+                tracing::info!(product_id, game_token_len = t.len(), ms, "demux: {}", step::GAME_TOKEN);
+                Ok(t)
+            }
+            _ => Err(DmxError::GameTokenRefused),
+        }
+    }
+}
+
 /// `req` with the UbiServices ticket (`30`) and session id (`31`) every authenticated ownership request carries.
 fn with_ubi(session: &AccountSession, req: OwnershipReq) -> OwnershipReq {
     OwnershipReq { ubi_ticket: Some(session.ticket.clone()), ubi_session_id: Some(session.session_id.clone()), ..req }
@@ -861,30 +925,8 @@ where
     // The ids below are the real launcher's: 1 = Initialize, 2 = Steam proof, 3 = game ticket.
     let init = s.initialize(conn, 1, progress).await?;
     let app_id = init.owned_games.as_deref().and_then(OwnedGames::decode_lenient).and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
-    match steam_ownership(steam) {
-        Some(proof) => {
-            let req = with_ubi(session, OwnershipReq { steam_ownership: Some(proof), ..Default::default() });
-            let r = s.service_call(conn, 2, req).await?.steam_ownership.and_then(|o| o.result);
-            if r != Some(1) {
-                tracing::warn!(result = ?r, "demux: Steam ownership not confirmed; asking for the ticket anyway");
-            }
-            let ms = progress.done(step::STEAM);
-            tracing::info!(result = ?r, ms, "demux: {}", step::STEAM);
-        }
-        None => tracing::warn!("demux: no Steam proof from game_start (22.7/22.9); skipping that step"),
-    }
-
-    let ticket = GameTicketReq { product_id: Some(product_id), unknown2: Some(0), product_id_2: Some(product_id) };
-    let req = with_ubi(session, OwnershipReq { game_ticket: Some(ticket), ..Default::default() });
-    let rsp = s.service_call(conn, 3, req).await?.game_ticket.unwrap_or_default();
-    match (rsp.result, rsp.ticket) {
-        (Some(1), Some(t)) if !t.is_empty() => {
-            let ms = progress.done(step::TICKET);
-            tracing::info!(product_id, game_ticket_len = t.len(), ms, "demux: {}", step::TICKET);
-            Ok(GameTicket::new(t).with_app_id(app_id))
-        }
-        (result, _) => Err(DmxError::TicketRefused { result }),
-    }
+    s.steam_proof(conn, 2, session, steam, progress).await?;
+    s.game_ticket(conn, 3, session, product_id, app_id, progress).await
 }
 
 /// Run the demux exchange up to `InitializeRsp` on an already-connected (TLS) stream and return the account's owned
@@ -924,18 +966,7 @@ where
     let denuvo = s.open(2, DENUVO_SERVICE, step::DENUVO_OPEN, progress).await?;
     s.initialize(ownership, 1, progress).await?;
     let token = s.ownership_token(ownership, 2, session, product_id, progress).await?.token;
-
-    let req = DenuvoGameTokenReq { ownership_token: Some(token), request_token: Some(request_token.to_vec()) };
-    let up = DenuvoUpstream { request: Some(DenuvoReq { request_id: Some(1), game_token: Some(req) }) };
-    let rsp = s.call(denuvo, &up, |d: DenuvoDownstream| d.response.filter(|r| r.request_id.unwrap_or(0) == 1)).await?;
-    match rsp.game_token.and_then(|g| g.game_token) {
-        Some(t) if !t.is_empty() => {
-            let ms = progress.done(step::GAME_TOKEN);
-            tracing::info!(product_id, game_token_len = t.len(), ms, "demux: {}", step::GAME_TOKEN);
-            Ok(t)
-        }
-        _ => Err(DmxError::GameTokenRefused),
-    }
+    s.denuvo_game_token(denuvo, 1, token, request_token, product_id, progress).await
 }
 
 /// Any demux transport: TLS in production, plain TCP against a local mock in tests.
@@ -1015,7 +1046,7 @@ impl DmxClient {
             Ok(s)
         })
         .await?;
-        Ok(DmxSession { s, account: account.clone(), next_req: 1, ownership: None, timeout: self.timeout, progress })
+        Ok(DmxSession { s, account: account.clone(), next_req: 1, ownership: None, denuvo: None, timeout: self.timeout, progress })
     }
 
     /// Denuvo's game token for `request_token` ([`fetch_denuvo_token`] on a fresh connection), within the timeout.
@@ -1048,10 +1079,20 @@ pub struct DmxSession {
     s: Session<Box<dyn DmxStream>>,
     account: AccountSession,
     next_req: u32,
-    /// `ownership_service`: connection id, the next ownership request id, and the owned games from its `Initialize`.
-    ownership: Option<(u32, u32, OwnedGames)>,
+    /// `ownership_service`, once opened and initialized.
+    ownership: Option<OwnershipConn>,
+    /// `denuvo_service`: connection id and the next denuvo request id, once opened.
+    denuvo: Option<(u32, u32)>,
     timeout: Duration,
     progress: Progress,
+}
+
+struct OwnershipConn {
+    conn: u32,
+    next_req: u32,
+    /// `InitializeRsp.result` and its owned games (decoded leniently: the game ticket only needs an app id from it).
+    init_result: Option<u32>,
+    owned: Option<OwnedGames>,
 }
 
 impl DmxSession {
@@ -1069,29 +1110,63 @@ impl DmxSession {
     }
 
     /// Open and initialize `ownership_service` once; later calls reuse it.
-    async fn ownership(&mut self) -> Result<u32, DmxError> {
-        if let Some((conn, ..)) = self.ownership {
-            return Ok(conn);
+    async fn ownership(&mut self) -> Result<&mut OwnershipConn, DmxError> {
+        if self.ownership.is_none() {
+            let conn = self.open(OWNERSHIP_SERVICE).await?;
+            let init = within(self.timeout, &self.progress, self.s.initialize(conn, 1, &self.progress)).await?;
+            let owned = init.owned_games.as_deref().and_then(OwnedGames::decode_lenient);
+            self.ownership = Some(OwnershipConn { conn, next_req: 2, init_result: init.result, owned });
         }
-        let conn = self.open(OWNERSHIP_SERVICE).await?;
-        let init = within(self.timeout, &self.progress, self.s.initialize(conn, 1, &self.progress)).await?;
-        self.ownership = Some((conn, 2, owned_games_of(init)?));
-        Ok(conn)
+        Ok(self.ownership.as_mut().expect("ownership is initialized"))
+    }
+
+    /// The next ownership request: its connection and request id.
+    async fn ownership_req(&mut self) -> Result<(u32, u32), DmxError> {
+        let o = self.ownership().await?;
+        o.next_req += 1;
+        Ok((o.conn, o.next_req - 1))
     }
 
     /// The account's owned products (`ownership_service` `InitializeRsp`), fetched once per session.
     pub async fn owned_games(&mut self) -> Result<&OwnedGames, DmxError> {
-        self.ownership().await?;
-        Ok(&self.ownership.as_ref().expect("ownership is initialized").2)
+        let o = self.ownership().await?;
+        if o.init_result != Some(1) {
+            return Err(DmxError::Protocol(format!("InitializeRsp result = {:?}", o.init_result)));
+        }
+        o.owned.as_ref().ok_or_else(|| DmxError::Protocol("owned games list does not decode".into()))
     }
 
     /// `GetOwnershipToken` for `product_id` (`28 {1: product}` with the UbiServices ticket and session id).
     pub async fn ownership_token(&mut self, product_id: u32) -> Result<OwnershipToken, DmxError> {
-        let conn = self.ownership().await?;
-        let o = self.ownership.as_mut().expect("ownership is initialized");
-        let id = o.1;
-        o.1 += 1;
+        let (conn, id) = self.ownership_req().await?;
         within(self.timeout, &self.progress, self.s.ownership_token(conn, id, &self.account, product_id, &self.progress)).await
+    }
+
+    /// The game ticket for `product_id` (`InitRsp.8`): the Steam proof first when `steam` has one, as the launcher does.
+    pub async fn game_ticket(&mut self, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
+        let app_id = self.ownership().await?.owned.as_ref().and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
+        if steam_ownership(steam).is_some() {
+            let (conn, id) = self.ownership_req().await?;
+            within(self.timeout, &self.progress, self.s.steam_proof(conn, id, &self.account, steam, &self.progress)).await?;
+        }
+        let (conn, id) = self.ownership_req().await?;
+        within(self.timeout, &self.progress, self.s.game_ticket(conn, id, &self.account, product_id, app_id, &self.progress)).await
+    }
+
+    /// Denuvo's game token for `request_token`: an ownership token, then `denuvo_service` (opened once).
+    pub async fn denuvo_token(&mut self, product_id: u32, request_token: &[u8]) -> Result<Vec<u8>, DmxError> {
+        let token = self.ownership_token(product_id).await?.token;
+        let (conn, id) = match self.denuvo {
+            Some(d) => d,
+            None => (self.open(DENUVO_SERVICE).await?, 1),
+        };
+        self.denuvo = Some((conn, id + 1));
+        within(self.timeout, &self.progress, self.s.denuvo_game_token(conn, id, token, request_token, product_id, &self.progress)).await
+    }
+
+    /// Whether this connection was authenticated with `session`'s ticket.
+    pub fn signed_in_as(&self, session: &AccountSession) -> bool {
+        self.account.ticket == session.ticket && self.account.session_id == session.session_id
     }
 
     /// Send `m` (u32-BE framed) as service data on connection `conn`.
@@ -1145,14 +1220,114 @@ impl GameTicketProvider for DmxClient {
     }
 }
 
+/// How long a parked demux connection is offered for reuse.
+pub const WARM_MAX_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Each step on a parked connection gets this long before the fresh-connection fallback.
+pub const WARM_STEP_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Demux for one launch: the connection that fetched the game ticket stays open (authenticated, `ownership_service`
+/// initialized), so a Denuvo activation right after needs two or three round trips instead of a new TCP + TLS +
+/// authenticate + open + initialize exchange. Anything wrong with the parked connection falls back to a fresh one.
+pub struct WarmDemux {
+    client: DmxClient,
+    parked: tokio::sync::Mutex<Option<(DmxSession, std::time::Instant)>>,
+}
+
+impl WarmDemux {
+    pub fn new(client: DmxClient) -> Self {
+        Self { client, parked: tokio::sync::Mutex::new(None) }
+    }
+
+    pub fn client(&self) -> &DmxClient {
+        &self.client
+    }
+
+    async fn park(&self, s: DmxSession) {
+        // The lock is released before closing anything, so a silent peer never holds up `park` / `take`.
+        let old = self.parked.lock().await.replace((s, std::time::Instant::now()));
+        if let Some((old, _)) = old {
+            close_quietly(old).await;
+        }
+    }
+
+    /// The parked connection, if it is recent and signed in with `session`.
+    async fn take(&self, session: &AccountSession) -> Option<DmxSession> {
+        let parked = self.parked.lock().await.take();
+        let (mut s, since) = parked?;
+        if since.elapsed() > WARM_MAX_IDLE || !s.signed_in_as(session) {
+            close_quietly(s).await;
+            return None;
+        }
+        s.timeout = WARM_STEP_TIMEOUT.min(self.client.timeout);
+        Some(s)
+    }
+
+    /// Denuvo's game token: on the parked connection when there is one, else on a fresh one.
+    pub async fn denuvo_token(&self, session: &AccountSession, product_id: u32, request_token: &[u8]) -> Result<Vec<u8>, DmxError> {
+        let started = std::time::Instant::now();
+        if let Some(mut s) = self.take(session).await {
+            match s.denuvo_token(product_id, request_token).await {
+                Ok(t) => {
+                    tracing::info!(ms = started.elapsed().as_millis() as u64, "demux: Denuvo token on the warm connection");
+                    self.park(s).await;
+                    return Ok(t);
+                }
+                // Demux's own answer: a fresh connection would get the same.
+                Err(e @ (DmxError::OwnershipTokenRefused { .. } | DmxError::GameTokenRefused)) => {
+                    self.park(s).await;
+                    return Err(e);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "demux: the warm connection failed; using a fresh one");
+                    close_quietly(s).await;
+                }
+            }
+        }
+        let r = self.client.denuvo_token(session, product_id, request_token).await;
+        tracing::info!(ms = started.elapsed().as_millis() as u64, ok = r.is_ok(), "demux: Denuvo token on a fresh connection");
+        r
+    }
+}
+
+#[async_trait]
+impl GameTicketProvider for WarmDemux {
+    /// The game ticket on a new connection that is then parked for Denuvo.
+    async fn game_ticket(&self, session: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
+        // The whole exchange within the client's timeout, as on a one-off connection.
+        let deadline = tokio::time::Instant::now() + self.client.timeout;
+        let mut s = self.client.session(session).await?;
+        let r = tokio::time::timeout_at(deadline, s.game_ticket(steam, product_id))
+            .await
+            .unwrap_or_else(|_| Err(DmxError::TimedOut(s.progress.last())));
+        match r {
+            Ok(_) => self.park(s).await,
+            Err(_) => close_quietly(s).await,
+        }
+        r
+    }
+}
+
+/// Close `s`, giving up after [`CLOSE_TIMEOUT`] (a TLS close can wait on a silent peer).
+async fn close_quietly(s: DmxSession) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, s.close()).await;
+}
+
+/// How long closing a parked connection may take.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Denuvo activation for `uplay_aux_ipc_pipe_` through demux (`ownership_service` + `denuvo_service`).
 pub struct DmxDenuvoProvider {
-    client: DmxClient,
+    demux: Arc<WarmDemux>,
 }
 
 impl DmxDenuvoProvider {
     pub fn new(client: DmxClient) -> Self {
-        Self { client }
+        Self::warm(Arc::new(WarmDemux::new(client)))
+    }
+
+    /// Sharing `demux` with the game-ticket fetch, so activation can reuse its connection.
+    pub fn warm(demux: Arc<WarmDemux>) -> Self {
+        Self { demux }
     }
 }
 
@@ -1176,7 +1351,7 @@ impl DenuvoProvider for DmxDenuvoProvider {
             tracing::warn!("denuvo: no UbiServices session; cannot activate");
             return Err(ActivationError::OFFLINE);
         };
-        match self.client.denuvo_token(session, req.uplay_id, &req.request_token).await {
+        match self.demux.denuvo_token(session, req.uplay_id, &req.request_token).await {
             // No ownership list in the captured exchange (UNO has no secure DLC).
             Ok(game_token) => Ok(GameToken { game_token, ownership_list: None }),
             Err(e) => {

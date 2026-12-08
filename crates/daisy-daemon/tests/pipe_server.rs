@@ -616,3 +616,109 @@ async fn game_start_without_steam_or_session_still_answers_and_the_grant_is_reme
     timeout(Duration::from_secs(1), s.state.wait_start_granted()).await.expect("already granted");
     s.stop.send(true).unwrap();
 }
+
+fn direct_session(ticket: &str) -> AccountSession {
+    AccountSession { profile_id: "prof-direct".into(), ticket: ticket.into(), display_name: "Direct".into(), ..Default::default() }
+}
+
+/// `run` starts the game before its sign-in has finished: `game_start` is granted at once, `InitReq` waits for the
+/// session and gets it as soon as it is set; a failed sign-in releases the wait with an empty session.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_starts_the_game_while_the_sign_in_is_still_running() {
+    let s = start_custom(UNO, |st| st.with_init_timeout(Duration::from_secs(60)).expect_session("prof-direct"));
+    assert!(s.state.preauthenticated());
+    assert_eq!(s.state.profile_hint().as_deref(), Some("prof-direct"), "known before the sign-in finishes");
+
+    // No session yet, but the game starter is let through immediately.
+    timeout(Duration::from_secs(5), game_start(&s.names, &game_start_without_steam(Some(UNO)))).await.expect("granted without waiting");
+    assert!(s.state.start_granted());
+    assert!(s.auth.calls.lock().unwrap().is_empty());
+
+    // InitReq waits for the session...
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &init_req(UNO, 4242)).await;
+    assert!(timeout(Duration::from_millis(200), read_frame(&mut ipc)).await.is_err(), "InitRsp waits for the sign-in");
+    // ...and is answered the moment it lands.
+    let mut session = direct_session("LAUNCHER_TICKET");
+    session.game_ticket = Some("UNO_GAME_TICKET".into());
+    s.state.set_session(session);
+    let init = recv::<IpcRsp>(&mut ipc).await.init.expect("InitRsp");
+    assert_eq!((init.ticket.as_str(), init.account.unwrap().profile_id.as_str()), ("UNO_GAME_TICKET", "prof-direct"));
+    s.stop.send(true).unwrap();
+
+    // A failed sign-in: the waiting InitReq gets an empty account instead of hanging.
+    let s = start_custom(UNO, |st| st.with_init_timeout(Duration::from_secs(60)).expect_session("prof-direct"));
+    let mut ipc = connect(&s.names.ipc).await;
+    send(&mut ipc, &init_req(UNO, 4243)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    s.state.fail_login();
+    let init = recv::<IpcRsp>(&mut ipc).await.init.expect("InitRsp");
+    assert_eq!((init.ticket.as_str(), init.account.unwrap().profile_id.as_str()), ("", ""));
+    s.stop.send(true).unwrap();
+}
+
+/// A Steam sign-in whose user lookup only finishes once the demux game ticket is being fetched, and vice versa: the
+/// launch only completes if the two run side by side.
+struct SplitAuth {
+    rendezvous: Arc<tokio::sync::Barrier>,
+}
+
+#[async_trait]
+impl AuthProvider for SplitAuth {
+    async fn login_steam(&self, _: &SteamTickets) -> Result<AccountSession, AuthError> {
+        unreachable!("the launch uses the split sign-in")
+    }
+    async fn login_steam_session(&self, _: &SteamTickets) -> Result<AccountSession, AuthError> {
+        Ok(AccountSession { profile_id: "prof-1".into(), ticket: "STEAM_SESSION".into(), display_name: "Disp".into(), ..Default::default() })
+    }
+    async fn user_details(&self, _: &AccountSession) -> Option<daisy_daemon::auth::UserDetails> {
+        timeout(Duration::from_secs(5), self.rendezvous.wait()).await.ok()?;
+        Some(daisy_daemon::auth::UserDetails { email: Some("e@example.com".into()), username: Some("user".into()), ..Default::default() })
+    }
+}
+
+struct RendezvousTickets(Arc<tokio::sync::Barrier>);
+
+#[async_trait]
+impl GameTicketProvider for RendezvousTickets {
+    async fn game_ticket(&self, _: &AccountSession, _: &SteamTickets, _: u32) -> Result<GameTicket, DmxError> {
+        timeout(Duration::from_secs(5), self.0.wait()).await.map_err(|_| DmxError::TimedOut("rendezvous"))?;
+        Ok(GameTicket::new("GAME_TICKET"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steam_sign_in_runs_the_user_lookup_alongside_the_demux_ticket() {
+    let rendezvous = Arc::new(tokio::sync::Barrier::new(2));
+    let names = unique_names();
+    let state = Arc::new(
+        AppState::new(Arc::new(SplitAuth { rendezvous: rendezvous.clone() }), Arc::new(StubAvatarProvider), SIEGE_PRODUCT_ID)
+            .with_game_tickets(Arc::new(RendezvousTickets(rendezvous))),
+    );
+    let (stop, rx) = watch::channel(false);
+    tokio::spawn(pipes::serve_all(names.clone(), state.clone(), rx, false));
+    do_game_start(&names).await;
+    let (_ipc, init) = connect_init(&names, SIEGE_PRODUCT_ID, 7084).await;
+    assert_eq!(init.ticket, "GAME_TICKET", "the demux ticket arrived");
+    let acct = init.account.unwrap();
+    assert_eq!((acct.email.as_str(), acct.username.as_str(), acct.display_name.as_str()), ("e@example.com", "user", "Disp"), "and the user lookup");
+    stop.send(true).unwrap();
+}
+
+/// The game asks for the overlay before daisy-app runs: the UI that connects next is told right after its snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_overlay_request_made_before_the_ui_runs_reaches_it_when_it_connects() {
+    let s = start_custom(UNO, |st| st.with_session(direct_session("T")));
+    let (mut ipc, _) = connect_init(&s.names, UNO, 4242).await;
+    assert!(!s.state.overlay_show_pending());
+    let show = OverlayShowWrap { req: Some(OverlayShowReq { req_id: 9, section: 3 }), ..Default::default() };
+    send(&mut ipc, &IpcReq { overlay_show: Some(show), ..Default::default() }).await;
+    assert_eq!(recv::<IpcRsp>(&mut ipc).await, IpcRsp::overlay_show(9));
+    eventually("the request is kept", || s.state.overlay_show_pending()).await;
+
+    let (mut lines, _w) = control(&s.names).await;
+    assert!(matches!(next_event(&mut lines).await, DaemonEvent::Snapshot { .. }));
+    assert_eq!(next_event(&mut lines).await, DaemonEvent::OverlayShowRequested { section: 3, game_pid: Some(4242) });
+    assert!(!s.state.overlay_show_pending(), "delivered once");
+    s.stop.send(true).unwrap();
+}

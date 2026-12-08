@@ -42,7 +42,10 @@ LuaJIT with Millennium's modules mocked. Job tests spawn real background process
 `.cmd` running a Python script that prints scripted NDJSON): install → poll → cancel → resume → finish → PLAY,
 a reused PID never killed, locked-file uninstall then retry, update of tracked and registry installs, accounts
 (sign-in window, Set Default, Remove, per-game `--account`; malformed profile ids never reach a command line).
-PowerShell tests show curly-quote injection works against naive quoting and not against `ps_quote`. The real
+PowerShell tests show curly-quote injection works against naive quoting and not against `ps_quote`. FFI tests compile
+a C# stand-in daemon into a folder named `it's & ‘co’ ! (x86)` and check: arguments with spaces, quotes, backslashes,
+`&`, `!`, `%`, `^`, curly quotes, emoji and empty strings arrive intact in .NET and Python children; spawn < 50 ms;
+a wrong start or name counts as dead; and the PowerShell fallback works with the FFI blocked. The real
 `updater.ps1`, `runtime_setup.ps1`, `restart_steam.cmd` and `package.ps1 -SkipBuild` run against local stand-ins
 (see below). `DAISY_DAEMON=<daisy-daemon.exe>` also runs against the real daemon (read-only: it only touches
 product 999999, which fails ownership). Daemon side: `cargo test -j 4 -p daisy-daemon`.
@@ -54,6 +57,7 @@ product 999999, which fails ownership). Daemon side: `cargo test -j 4 -p daisy-d
 | `plugin.json` | Millennium manifest (`backendType: "lua"`); `version` is the release version |
 | `backend/main.lua` | The exported functions (library, launch, jobs, accounts, avatars, Replace Ubisoft Connect, self-update) |
 | `backend/daisy_cli.lua` | Pure helpers: JSON extraction, library mapping, quoting, spawn / process-check commands, job NDJSON summary, validation |
+| `backend/win32.lua` | LuaJIT FFI fast path: `CreateProcessW` spawn and `OpenProcess` / `GetProcessTimes` liveness checks |
 | `backend/runtime_setup.ps1` | Replace Ubisoft Connect's elevated step (`daisy-daemon setup` / `setup --restore`) |
 | `backend/updater.ps1` | The self-updater |
 | `backend/restart_steam.cmd` | `steam.exe -shutdown`, wait (≤ 90 s), start it again |
@@ -67,14 +71,20 @@ product 999999, which fails ownership). Daemon side: `cargo test -j 4 -p daisy-d
 ## Detached processes
 
 Millennium's `utils.exec` runs `cmd.exe /c …` and reads stdout to EOF, so a child that inherits the pipe would block
-the Lua VM for its whole life. Every background process (a game's `run`, install / update / uninstall jobs, the
-sign-in window, the updater, the elevated setup step, Restart Steam) starts through PowerShell `Start-Process
+the Lua VM for its whole life. A game's `run` (PLAY) and the sign-in window start directly with `CreateProcessW`
+through LuaJIT's FFI (`win32.lua`): no shell, no inherited handles, hidden with `CREATE_NO_WINDOW`, the command line
+built with `CommandLineToArgvW` quoting, about 6 ms instead of ~0.3–0.8 s. Only `.exe` files go that way (Windows
+would hand a `.cmd` to cmd.exe). The other background processes (install / update / uninstall jobs, the updater, the
+elevated setup step, Restart Steam) need redirection or a script host, and so does everything when the FFI is
+missing; they start through PowerShell `Start-Process
 -PassThru` (ShellExecuteEx, no inherited handles; returns in ~0.3 s), passed as `-EncodedCommand`, with every string
 literal doubling all of PowerShell's single quotes (`'` and the curly U+2018..U+201B). Jobs run
 `cmd.exe /d /s /v:off /c ""daisy-daemon.exe" … > "job.jsonl" 2> "job.err""`; arguments with `"`, `%` or control
 characters are refused. Each spawn records the PID **and** `StartTime.ToFileTimeUtc()`: a process counts as ours only
 while that PID has the expected name and exact start time, so a PID Windows has reused is treated as dead and never
-killed. `GetJobStatus` reads at most the first 4 KiB and last 64 KiB of the NDJSON, decoding only the newest events.
+killed. With the FFI that check is `OpenProcess` + `GetExitCodeProcess` + `GetProcessTimes` + the image name
+(~0.06 ms instead of a ~250 ms PowerShell call). Its creation FILETIME is the same number, so states written by either
+path stay valid. `GetJobStatus` reads at most the first 4 KiB and last 64 KiB of the NDJSON, decoding only the newest events.
 
 ## Replace Ubisoft Connect
 

@@ -89,6 +89,38 @@ function M.cmd_arg_ok(s)
     return s ~= "" and not s:find('["%%%c]')
 end
 
+--- `s` as one argument of a Windows command line, the way CommandLineToArgvW / the MSVC and Rust runtimes split it:
+--- bare when it has no space, tab or `"`; else quoted, with backslashes doubled only before a `"` or the closing
+--- quote. No shell reads it, so `&`, `!`, `%`, `^` and curly quotes are plain characters.
+function M.argv_quote(s)
+    s = tostring(s)
+    if s ~= "" and not s:find('[ \t\n\v"]') then return s end
+    local out, bs = { '"' }, 0
+    for i = 1, #s do
+        local c = s:sub(i, i)
+        if c == "\\" then
+            bs = bs + 1
+        else
+            out[#out + 1] = string.rep("\\", c == '"' and bs * 2 + 1 or bs) .. c
+            bs = 0
+        end
+    end
+    out[#out + 1] = string.rep("\\", bs * 2) .. '"'
+    return table.concat(out)
+end
+
+--- The CreateProcessW command line for `exe args...` (argv[0] is the quoted path; a path can't contain `"`).
+function M.command_line(exe, args)
+    exe = tostring(exe)
+    assert(exe ~= "" and not exe:find('["%z]'), "path not allowed")
+    local parts = { '"' .. exe .. '"' }
+    for _, a in ipairs(args or {}) do
+        assert(not tostring(a):find("%z"), "argument contains NUL")
+        parts[#parts + 1] = M.argv_quote(a)
+    end
+    return table.concat(parts, " ")
+end
+
 --- `s` (UTF-8) as UTF-16LE, what `-EncodedCommand` expects. Invalid bytes become U+FFFD.
 function M.utf16le(s)
     local out, i, n = {}, 1, #s

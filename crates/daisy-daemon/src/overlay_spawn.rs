@@ -178,10 +178,12 @@ impl JobChild {
         use std::os::windows::process::CommandExt;
         const CREATE_SUSPENDED: u32 = 0x0000_0004;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Below the game, so the overlay's start-up and idle work never compete with it.
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         let job = Job::kill_on_close()?;
         let mut child = std::process::Command::new(exe)
             .args(args)
-            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -231,6 +233,9 @@ pub struct SuperviseOptions {
     pub poll: Duration,
     /// How long after the start a UI that was already running gets to reconnect before ours is launched.
     pub settle: Duration,
+    /// How long after a game connects before daisy-app is started, so its GPU/CPU start-up stays out of the game's
+    /// loading screen. An overlay request from the game starts it at once.
+    pub launch_delay: Duration,
     /// On stop: how long the child gets to quit on its own before it is killed.
     pub grace: Duration,
     /// Relaunches after the child died on its own, per game session (reset by a child that lived `healthy_after`).
@@ -246,6 +251,7 @@ impl Default for SuperviseOptions {
         Self {
             poll: Duration::from_millis(250),
             settle: Duration::from_millis(1500),
+            launch_delay: Duration::from_secs(3),
             grace: Duration::from_secs(3),
             max_restarts: 3,
             backoff: Duration::from_secs(1),
@@ -272,6 +278,8 @@ pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>,
     let mut not_before: Option<Instant> = None;
     let mut gave_up = false;
     let mut was_running = false;
+    // When the current game session started.
+    let mut running_since: Option<Instant> = None;
     loop {
         if *stop.borrow() {
             break;
@@ -282,6 +290,9 @@ pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>,
             restarts = 0;
             not_before = None;
             gave_up = false;
+        }
+        if running && !was_running {
+            running_since = Some(Instant::now());
         }
         was_running = running;
         if let Some((c, since)) = child.as_mut() {
@@ -308,6 +319,7 @@ pub async fn supervise(state: Arc<AppState>, launcher: Arc<dyn OverlayLauncher>,
             && start.elapsed() >= opts.settle
             && not_before.is_none_or(|t| Instant::now() >= t)
             && running
+            && (running_since.is_some_and(|t| t.elapsed() >= opts.launch_delay) || state.overlay_show_pending())
             && state.control_clients() == 0;
         if want {
             not_before = None;
@@ -411,6 +423,7 @@ mod tests {
         SuperviseOptions {
             poll: Duration::from_millis(5),
             settle: Duration::ZERO,
+            launch_delay: Duration::ZERO,
             grace: Duration::from_millis(60),
             max_restarts: 1,
             backoff: Duration::from_millis(5),
@@ -491,6 +504,32 @@ mod tests {
         sleep_ms(60).await;
         assert_eq!(fake.launches(), 2, "gave up");
         drop(game);
+        sup.stop().await;
+    }
+
+    #[tokio::test]
+    async fn waits_out_the_game_loading_screen_unless_the_game_asks_for_the_overlay() {
+        let st = state();
+        let fake = Arc::new(Fake::default());
+        let sup = start(&st, fake.clone(), SuperviseOptions { launch_delay: Duration::from_millis(200), ..opts() });
+        let game = st.game_connection();
+        sleep_ms(100).await;
+        assert_eq!(fake.launches(), 0, "still inside the launch delay");
+        sleep_ms(200).await;
+        assert_eq!(fake.launches(), 1, "started once the delay passed");
+        sup.stop().await;
+        drop(game);
+
+        // A new supervisor: the game asks for the overlay right away, so the delay is skipped.
+        let st = state();
+        let fake = Arc::new(Fake::default());
+        let sup = start(&st, fake.clone(), SuperviseOptions { launch_delay: Duration::from_secs(60), ..opts() });
+        let _game = st.game_connection();
+        sleep_ms(50).await;
+        assert_eq!(fake.launches(), 0);
+        st.keep_show_request(daisy_ipc::DaemonEvent::OverlayShowRequested { section: 0, game_pid: None });
+        sleep_ms(50).await;
+        assert_eq!(fake.launches(), 1, "an overlay request starts it at once");
         sup.stop().await;
     }
 

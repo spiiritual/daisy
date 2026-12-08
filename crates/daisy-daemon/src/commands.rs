@@ -3,11 +3,13 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use crate::accounts::{AccountError, AccountStore, SecretStore, StoredAccount};
 use crate::auth::{AccountSession, AuthError, DirectAuth, DirectLogin, LoginStep, SteamTickets};
 use crate::cli::RunArgs;
-use crate::dmx::GameTicketProvider;
+use crate::dmx::{DmxError, GameTicketProvider};
+use crate::launch_cache::SessionCache;
 use crate::games::{self, InstallRegistry, InstalledGame};
 use crate::weblogin::WebLoginCapture;
 
@@ -355,12 +357,10 @@ pub async fn library<S: SecretStore>(
     Ok(LibraryReport { games: crate::library::build(&owned, &installed), errors })
 }
 
-/// Everything `run` needs once the network part is done.
-#[derive(Debug)]
-pub struct PreparedRun {
+/// What `run` starts, found without any network traffic.
+#[derive(Debug, Clone)]
+pub struct RunTarget {
     pub account: StoredAccount,
-    /// Signed in, with the game's demux ticket when it could be fetched.
-    pub session: AccountSession,
     pub product_id: u32,
     pub executable: PathBuf,
     /// The directory the game starts in (the executable's).
@@ -369,6 +369,14 @@ pub struct PreparedRun {
     /// directory when the game isn't in the registry.
     pub install_dir: PathBuf,
     pub game_args: Vec<String>,
+}
+
+/// Everything `run` needs once the network part is done.
+#[derive(Debug)]
+pub struct PreparedRun {
+    pub target: RunTarget,
+    /// Signed in, with the game's demux ticket when it could be fetched.
+    pub session: AccountSession,
 }
 
 /// The executable for `args`: `--exe` (absolute, or relative to the install dir) or the one discovery found.
@@ -414,8 +422,89 @@ pub async fn sign_in<S: SecretStore>(
     Ok(login.session)
 }
 
-/// `run`, up to the point of starting anything: find the game, refresh the chosen account's session from its
-/// remember-me ticket (keeping a rotated ticket), and fetch the game's demux ticket if a provider is given.
+/// `run`'s local part: the game, its executable and the account, from the registry and the account index only.
+pub fn resolve_run<S: SecretStore>(args: &RunArgs, store: &AccountStore<S>, registry: &dyn InstallRegistry) -> Result<RunTarget, CommandError> {
+    let game = games::find(registry, args.product_id)?;
+    let executable = resolve_run_executable(args, game.as_ref())?;
+    let account = store.resolve(args.account.as_deref())?;
+    let working_dir = executable.parent().map(PathBuf::from).unwrap_or_default();
+    let install_dir = game.map(|g| g.install_dir).unwrap_or_else(|| working_dir.clone());
+    Ok(RunTarget { account, product_id: args.product_id, executable, working_dir, install_dir, game_args: args.game_args.clone() })
+}
+
+/// `accounts remove`: forget the account and its remember-me ticket, plus its cached session and Denuvo tokens.
+pub fn remove_account<S: SecretStore>(
+    store: &AccountStore<S>,
+    selector: &str,
+    sessions: Option<&SessionCache>,
+    tokens: Option<&crate::launch_cache::TokenCache>,
+) -> Result<StoredAccount, CommandError> {
+    let account = store.remove(selector)?;
+    let session = sessions.is_some_and(|c| c.clear(&account.profile_id));
+    let activations = tokens.is_some_and(|c| c.remove_profile(&account.profile_id));
+    tracing::info!(session, activations, "accounts remove: cleared the account's launch caches");
+    Ok(account)
+}
+
+/// Where `run`'s session came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionSource {
+    /// The session cached by an earlier launch (no UbiServices round trip).
+    Cache,
+    /// A remember-me refresh.
+    Refresh,
+}
+
+/// [`sign_in`], keeping the session in `cache` for the next launch.
+async fn refresh_and_cache<S: SecretStore>(
+    store: &AccountStore<S>,
+    auth: &dyn DirectAuth,
+    account: &StoredAccount,
+    cache: Option<&SessionCache>,
+) -> Result<AccountSession, CommandError> {
+    let session = sign_in(store, auth, account).await?;
+    if let Some(c) = cache {
+        c.save(&session);
+    }
+    Ok(session)
+}
+
+/// `run`'s network part: `account`'s cached session while it has [`crate::launch_cache::SESSION_MIN_REMAINING`] left,
+/// else a remember-me refresh (cached for next time); then the game's demux ticket. A cached session that demux
+/// refuses is dropped and replaced by a refreshed one. Without a ticket the game gets the launcher's.
+pub async fn authenticate_run<S: SecretStore>(
+    store: &AccountStore<S>,
+    auth: &dyn DirectAuth,
+    account: &StoredAccount,
+    product_id: u32,
+    game_tickets: Option<&dyn GameTicketProvider>,
+    cache: Option<&SessionCache>,
+) -> Result<(AccountSession, SessionSource), CommandError> {
+    let cached = cache.and_then(|c| c.load(&account.profile_id, SystemTime::now()));
+    let (mut session, mut source) = match cached {
+        Some(s) => (s, SessionSource::Cache),
+        None => (refresh_and_cache(store, auth, account, cache).await?, SessionSource::Refresh),
+    };
+    let Some(p) = game_tickets else { return Ok((session, source)) };
+    // No Steam proof on a direct launch: demux skips that step.
+    let steam = SteamTickets::default();
+    match p.game_ticket(&session, &steam, product_id).await {
+        Ok(t) => crate::handler::set_game_ticket(&mut session, t),
+        Err(DmxError::AuthRejected(r)) if source == SessionSource::Cache => {
+            tracing::warn!(result = ?r, "demux refused the cached session; signing in again");
+            if let Some(c) = cache {
+                c.clear(&account.profile_id);
+            }
+            session = refresh_and_cache(store, auth, account, cache).await?;
+            source = SessionSource::Refresh;
+            crate::handler::add_game_ticket(p, &mut session, &steam, product_id).await;
+        }
+        Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
+    }
+    Ok((session, source))
+}
+
+/// `run`, up to the point of starting anything: [`resolve_run`], then [`authenticate_run`] without a session cache.
 pub async fn prepare_run<S: SecretStore>(
     args: &RunArgs,
     store: &AccountStore<S>,
@@ -424,26 +513,9 @@ pub async fn prepare_run<S: SecretStore>(
     registry: &dyn InstallRegistry,
 ) -> Result<PreparedRun, CommandError> {
     // Local checks first, so a typo fails before any network traffic.
-    let game = games::find(registry, args.product_id)?;
-    let executable = resolve_run_executable(args, game.as_ref())?;
-    let account = store.resolve(args.account.as_deref())?;
-    let mut session = sign_in(store, auth, &account).await?;
-
-    if let Some(p) = game_tickets {
-        // No Steam proof on a direct launch: demux skips that step.
-        crate::handler::add_game_ticket(p, &mut session, &SteamTickets::default(), args.product_id).await;
-    }
-    let working_dir = executable.parent().map(PathBuf::from).unwrap_or_default();
-    let install_dir = game.map(|g| g.install_dir).unwrap_or_else(|| working_dir.clone());
-    Ok(PreparedRun {
-        account,
-        session,
-        product_id: args.product_id,
-        executable,
-        working_dir,
-        install_dir,
-        game_args: args.game_args.clone(),
-    })
+    let target = resolve_run(args, store, registry)?;
+    let (session, _) = authenticate_run(store, auth, &target.account, target.product_id, game_tickets, None).await?;
+    Ok(PreparedRun { target, session })
 }
 
 /// `verify <product_id> [--dir <path>]`: the install directory (`--dir`, else the one the launcher registered for the
@@ -692,7 +764,7 @@ pub struct LaunchPlan {
 }
 
 /// Start through `game_launcher` when there is one, like the real launcher; otherwise the game's exe directly.
-pub fn plan_launch(run: &PreparedRun, game_launcher: Option<&std::path::Path>, wait_handle: Option<u64>) -> LaunchPlan {
+pub fn plan_launch(run: &RunTarget, game_launcher: Option<&std::path::Path>, wait_handle: Option<u64>) -> LaunchPlan {
     match game_launcher {
         Some(launcher) => LaunchPlan {
             program: launcher.to_path_buf(),

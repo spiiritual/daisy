@@ -10,6 +10,7 @@ use daisy_daemon::cli::RunArgs;
 use daisy_daemon::commands::{self, CommandError, Prompter};
 use daisy_daemon::dmx::{DmxError, GameTicket, GameTicketProvider};
 use daisy_daemon::games::InstallEntry;
+use daisy_daemon::launch_cache::{SealedDir, Sealer, SessionCache};
 
 /// Answers prompts from a script and records what was asked.
 #[derive(Default)]
@@ -99,8 +100,11 @@ fn login(profile: &str, ticket: &str, rm: Option<&str>) -> DirectLogin {
 }
 
 
+#[derive(Default)]
 struct FakeTickets {
     fail: bool,
+    /// Demux refuses to authenticate this UbiServices ticket.
+    reject_ticket: Option<&'static str>,
     calls: Mutex<Vec<(String, u32, bool)>>,
 }
 
@@ -109,6 +113,9 @@ impl GameTicketProvider for FakeTickets {
     async fn game_ticket(&self, s: &AccountSession, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
         let no_steam = steam.ticket.is_none() && steam.ticket_b64.is_none() && steam.session_ticket_hex.is_none();
         self.calls.lock().unwrap().push((s.ticket.clone(), product_id, no_steam));
+        if self.reject_ticket == Some(s.ticket.as_str()) {
+            return Err(DmxError::AuthRejected(Some(2)));
+        }
         if self.fail {
             return Err(DmxError::TicketRefused { result: Some(3) });
         }
@@ -199,16 +206,16 @@ async fn prepare_run_refreshes_and_fetches_the_game_ticket() {
     store.save_login(&login("prof-1", "OLD", Some("RM1"))).unwrap();
 
     let auth = FakeDirect { refresh: refreshed(Some("RM2")), ..Default::default() };
-    let demux = FakeTickets { fail: false, calls: Mutex::new(Vec::new()) };
+    let demux = FakeTickets::default();
     let args = RunArgs { product_id: 3352, game_args: vec!["-x".into()], ..Default::default() };
     let run = commands::prepare_run(&args, &store, &auth, Some(&demux), &reg).await.unwrap();
 
-    assert_eq!(run.executable, exe);
-    assert_eq!(run.working_dir, exe.parent().unwrap());
-    assert_eq!(run.install_dir, games.path().join("UNO"));
-    assert_eq!(run.game_args, ["-x"]);
-    assert_eq!(run.product_id, 3352);
-    assert_eq!(run.account.profile_id, "prof-1");
+    assert_eq!(run.target.executable, exe);
+    assert_eq!(run.target.working_dir, exe.parent().unwrap());
+    assert_eq!(run.target.install_dir, games.path().join("UNO"));
+    assert_eq!(run.target.game_args, ["-x"]);
+    assert_eq!(run.target.product_id, 3352);
+    assert_eq!(run.target.account.profile_id, "prof-1");
     assert_eq!(run.session.ticket, "FRESH_TICKET");
     assert_eq!(run.session.game_ticket.as_deref(), Some("GAME_TICKET"));
     assert_eq!(*auth.calls.lock().unwrap(), ["refresh RM1"]);
@@ -230,7 +237,7 @@ async fn prepare_run_without_demux_or_rotation() {
     assert_eq!(remembered(&secrets, "prof-1").as_deref(), Some("RM1"));
 
     // A failing demux falls back to the launcher ticket rather than failing the launch.
-    let demux = FakeTickets { fail: true, calls: Mutex::new(Vec::new()) };
+    let demux = FakeTickets { fail: true, ..Default::default() };
     let run = commands::prepare_run(&uno(), &store, &auth, Some(&demux), &reg).await.unwrap();
     assert_eq!(run.session.game_ticket, None);
 }
@@ -248,7 +255,7 @@ async fn prepare_run_picks_the_named_account() {
     let auth = FakeDirect { refresh: refreshed(None), ..Default::default() };
     let args = RunArgs { product_id: 3352, account: Some("second".into()), ..Default::default() };
     let run = commands::prepare_run(&args, &store, &auth, None, &reg).await.unwrap();
-    assert_eq!(run.account.profile_id, "prof-2");
+    assert_eq!(run.target.account.profile_id, "prof-2");
     assert_eq!(*auth.calls.lock().unwrap(), ["refresh RM_B"]);
 }
 
@@ -279,9 +286,134 @@ async fn prepare_run_errors_before_and_after_the_network() {
     // --exe works relative to the install dir, and absolute for a game the registry doesn't know.
     let ok = FakeDirect { refresh: refreshed(None), ..Default::default() };
     let args = RunArgs { product_id: 3352, exe: Some(r"Executables\Exe\UNO.exe".into()), ..Default::default() };
-    assert_eq!(commands::prepare_run(&args, &store, &ok, None, &reg).await.unwrap().executable, exe);
+    assert_eq!(commands::prepare_run(&args, &store, &ok, None, &reg).await.unwrap().target.executable, exe);
     let args = RunArgs { product_id: 9999, exe: Some(exe.clone()), ..Default::default() };
-    assert_eq!(commands::prepare_run(&args, &store, &ok, None, &reg).await.unwrap().executable, exe);
+    assert_eq!(commands::prepare_run(&args, &store, &ok, None, &reg).await.unwrap().target.executable, exe);
+}
+
+/// Seals by prefixing the context (tests only care about the cache logic, not DPAPI).
+struct TestSealer;
+
+impl Sealer for TestSealer {
+    fn seal(&self, plain: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        Ok([context, b"|", plain].concat())
+    }
+    fn open(&self, sealed: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
+        let rest = sealed.strip_prefix(context).and_then(|r| r.strip_prefix(b"|")).ok_or_else(|| std::io::Error::other("wrong key"))?;
+        Ok(rest.to_vec())
+    }
+}
+
+/// A session that is valid for another `hours`.
+fn expiring_in_hours(mut s: AccountSession, hours: u64) -> AccountSession {
+    let at = std::time::SystemTime::now() + std::time::Duration::from_secs(hours * 3600);
+    let secs = at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // Days to a civil date, inverse of the parser under test.
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    s.expiration = Some(format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.0000000Z", rem / 3600, rem / 60 % 60, rem % 60));
+    s
+}
+
+#[tokio::test]
+async fn run_reuses_a_cached_session_and_refreshes_when_demux_refuses_it() {
+    use commands::SessionSource;
+    let (_d, _s, store) = store();
+    store.save_login(&login("prof-1", "OLD", Some("RM1"))).unwrap();
+    let account = store.resolve(None).unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cache = SessionCache::new(SealedDir::new(cache_dir.path(), Arc::new(TestSealer)));
+    let mut fresh = login("prof-1", "FRESH_TICKET", Some("RM1"));
+    fresh.session = expiring_in_hours(fresh.session, 2);
+    let auth = FakeDirect { refresh: Some(Ok(fresh)), ..Default::default() };
+
+    // Nothing cached: a refresh, kept for next time.
+    let demux = FakeTickets::default();
+    let (s, source) = commands::authenticate_run(&store, &auth, &account, 3352, Some(&demux), Some(&cache)).await.unwrap();
+    assert_eq!((source, s.ticket.as_str(), s.game_ticket.as_deref()), (SessionSource::Refresh, "FRESH_TICKET", Some("GAME_TICKET")));
+    assert_eq!(auth.calls.lock().unwrap().len(), 1);
+
+    // Next launch: the cached session, no UbiServices call at all.
+    let (s, source) = commands::authenticate_run(&store, &auth, &account, 3352, Some(&demux), Some(&cache)).await.unwrap();
+    assert_eq!((source, s.ticket.as_str(), s.game_ticket.as_deref()), (SessionSource::Cache, "FRESH_TICKET", Some("GAME_TICKET")));
+    assert_eq!(auth.calls.lock().unwrap().len(), 1, "no refresh");
+
+    // Demux refuses the cached ticket: dropped, signed in again, ticket fetched with the new session.
+    let mut newer = login("prof-1", "NEWER_TICKET", Some("RM1"));
+    newer.session = expiring_in_hours(newer.session, 2);
+    let auth = FakeDirect { refresh: Some(Ok(newer)), ..Default::default() };
+    let demux = FakeTickets { reject_ticket: Some("FRESH_TICKET"), ..Default::default() };
+    let (s, source) = commands::authenticate_run(&store, &auth, &account, 3352, Some(&demux), Some(&cache)).await.unwrap();
+    assert_eq!((source, s.ticket.as_str(), s.game_ticket.as_deref()), (SessionSource::Refresh, "NEWER_TICKET", Some("GAME_TICKET")));
+    let tickets: Vec<String> = demux.calls.lock().unwrap().iter().map(|c| c.0.clone()).collect();
+    assert_eq!(tickets, ["FRESH_TICKET", "NEWER_TICKET"]);
+    assert_eq!(cache.load("prof-1", std::time::SystemTime::now()).unwrap().ticket, "NEWER_TICKET", "the new session replaced it");
+
+    // Under an hour left (it could expire mid-match): not reused.
+    let mut short = login("prof-1", "SHORT", Some("RM1"));
+    short.session = expiring_in_hours(short.session, 0);
+    cache.save(&short.session);
+    let auth = FakeDirect { refresh: refreshed(Some("RM1")), ..Default::default() };
+    let (_, source) = commands::authenticate_run(&store, &auth, &account, 3352, None, Some(&cache)).await.unwrap();
+    assert_eq!(source, SessionSource::Refresh);
+
+    // A session without a usable expiration is never cached: every launch refreshes.
+    let (_d, _s, store) = self::store();
+    store.save_login(&login("prof-9", "X", Some("RM9"))).unwrap();
+    let account = store.resolve(None).unwrap();
+    let auth = FakeDirect { refresh: Some(Ok(login("prof-9", "NO_EXPIRY", None))), ..Default::default() };
+    for _ in 0..2 {
+        let (_, source) = commands::authenticate_run(&store, &auth, &account, 3352, None, Some(&cache)).await.unwrap();
+        assert_eq!(source, SessionSource::Refresh);
+    }
+}
+
+#[test]
+fn removing_an_account_clears_its_launch_caches() {
+    use daisy_daemon::launch_cache::TokenCache;
+    use daisy_daemon::uplay_aux::GameToken;
+    let (_d, secrets, store) = store();
+    store.save_login(&login("prof-1", "A", Some("RM_A"))).unwrap();
+    store.save_login(&login("prof-2", "B", Some("RM_B"))).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = SessionCache::new(SealedDir::new(dir.path().join("sessions"), Arc::new(TestSealer)));
+    let tokens = TokenCache::new(SealedDir::new(dir.path().join("activations"), Arc::new(TestSealer)));
+    let now = std::time::SystemTime::now();
+    let token = GameToken { game_token: b"GT".to_vec(), ownership_list: None };
+    for p in ["prof-1", "prof-2"] {
+        sessions.save(&expiring_in_hours(session(p, "T"), 2));
+        tokens.store(p, 3352, b"REQ", false, &token, now);
+    }
+
+    let removed = commands::remove_account(&store, "prof-1", Some(&sessions), Some(&tokens)).unwrap();
+    assert_eq!(removed.profile_id, "prof-1");
+    assert_eq!(remembered(&secrets, "prof-1"), None);
+    assert!(sessions.load("prof-1", now).is_none(), "cached session gone");
+    assert!(tokens.load("prof-1", 3352, b"REQ", false, now).is_none(), "Denuvo tokens gone");
+    // The other account keeps its caches.
+    assert!(sessions.load("prof-2", now).is_some());
+    assert!(tokens.load("prof-2", 3352, b"REQ", false, now).is_some());
+    // An unknown account changes nothing.
+    assert!(commands::remove_account(&store, "nobody", Some(&sessions), Some(&tokens)).is_err());
+    assert!(sessions.load("prof-2", now).is_some());
+}
+
+#[tokio::test]
+async fn resolve_run_needs_no_network() {
+    let games = tempfile::tempdir().unwrap();
+    let (exe, reg) = install_game(games.path());
+    let (_d, _s, store) = store();
+    store.save_login(&login("prof-1", "OLD", Some("RM1"))).unwrap();
+    let t = commands::resolve_run(&RunArgs { product_id: 3352, ..Default::default() }, &store, &reg).unwrap();
+    assert_eq!((t.executable, t.account.profile_id.as_str(), t.install_dir), (exe, "prof-1", games.path().join("UNO")));
 }
 
 #[test]
@@ -449,8 +581,8 @@ fn game_arguments_are_joined_then_encoded() {
     assert_eq!(commands::join_game_args(&[r#"say "hi""#.to_string()]), r#""say \"hi\"""#);
 }
 
-fn prepared(exe: &Path, install: &Path, args: &[&str]) -> commands::PreparedRun {
-    commands::PreparedRun {
+fn prepared(exe: &Path, install: &Path, args: &[&str]) -> commands::RunTarget {
+    commands::RunTarget {
         account: daisy_daemon::accounts::StoredAccount {
             profile_id: "p".into(),
             user_id: "u".into(),
@@ -458,7 +590,6 @@ fn prepared(exe: &Path, install: &Path, args: &[&str]) -> commands::PreparedRun 
             display_name: "N".into(),
             default: true,
         },
-        session: session("p", "T"),
         product_id: 3352,
         executable: exe.to_path_buf(),
         working_dir: exe.parent().unwrap().to_path_buf(),

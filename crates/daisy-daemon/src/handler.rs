@@ -58,8 +58,10 @@ pub struct AppState {
     session: watch::Sender<Option<AccountSession>>,
     /// A login attempt has finished (successfully or not), so waiters stop early.
     login_done: watch::Sender<bool>,
-    /// The session came from [`AppState::set_session`] (a direct launch), not a `game_start` Steam login.
+    /// The session comes from [`AppState::set_session`] (a direct launch), not a `game_start` Steam login.
     preauthenticated: AtomicBool,
+    /// The profile `run` is signing in (known before the sign-in finishes; see [`AppState::expect_session`]).
+    expected_profile: Option<String>,
     game_start_seen: AtomicBool,
     /// The `game_start` grant has been written; `run` then releases `-gamelauncher_wait_handle`.
     start_granted: watch::Sender<bool>,
@@ -69,11 +71,16 @@ pub struct AppState {
     game_active: AtomicUsize,
     game_served: AtomicBool,
     game_last_close: Mutex<Option<Instant>>,
+    /// Pids the game processes registered on `uplay_api_process`.
+    registered_pids: Mutex<Vec<u32>>,
     /// Open `uplay_ipc` connections by id, for server-initiated pushes.
     ipc_conns: Mutex<HashMap<u64, IpcConn>>,
     next_conn_id: AtomicU64,
     /// Held while pushing, so overlay state pushes go out in the order they were set.
     overlay_open: Mutex<bool>,
+    /// An `OverlayShowReq` that came while no UI was connected, and when: the next UI to connect within
+    /// [`PENDING_SHOW_TTL`] gets it.
+    pending_show: Mutex<Option<(Instant, DaemonEvent)>>,
     events: broadcast::Sender<DaemonEvent>,
     control_clients: Mutex<usize>,
     aux: AuxState,
@@ -94,6 +101,9 @@ struct IpcConn {
     /// Its `InitReq` set `subSystemMultiplayer`: invites go to it as `MultiplayerRsp` pushes.
     multiplayer: bool,
 }
+
+/// How long an overlay request made while daisy-app was not running is kept for it.
+pub const PENDING_SHOW_TTL: Duration = Duration::from_secs(20);
 
 /// How many control-pipe events may queue for a slow UI client before it is sent a fresh snapshot instead.
 const EVENT_BUFFER: usize = 64;
@@ -122,6 +132,7 @@ impl AppState {
             session: watch::channel(None).0,
             login_done: watch::channel(false).0,
             preauthenticated: AtomicBool::new(false),
+            expected_profile: None,
             game_start_seen: AtomicBool::new(false),
             start_granted: watch::channel(false).0,
             ipc_active: AtomicUsize::new(0),
@@ -129,9 +140,11 @@ impl AppState {
             game_active: AtomicUsize::new(0),
             game_served: AtomicBool::new(false),
             game_last_close: Mutex::new(None),
+            registered_pids: Mutex::new(Vec::new()),
             ipc_conns: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
             overlay_open: Mutex::new(false),
+            pending_show: Mutex::new(None),
             events: broadcast::channel(EVENT_BUFFER).0,
             control_clients: Mutex::new(0),
             aux: AuxState::default(),
@@ -189,7 +202,13 @@ impl AppState {
 
     /// Answer `uplay_aux` token / burn-ticket requests with `p` (default: [`crate::uplay_aux::NoDenuvo`]).
     pub fn with_denuvo(mut self, p: Arc<dyn DenuvoProvider>) -> Self {
-        self.aux = AuxState::new(p);
+        self.aux = std::mem::take(&mut self.aux).with_provider(p);
+        self
+    }
+
+    /// Keep Denuvo game tokens across launches in `cache` (cleared by `InvalidateCachedTokenReq`).
+    pub fn with_token_cache(mut self, cache: Arc<crate::launch_cache::TokenCache>) -> Self {
+        self.aux = std::mem::take(&mut self.aux).with_disk(cache);
         self
     }
 
@@ -290,6 +309,26 @@ impl AppState {
         pids
     }
 
+    /// Keep an overlay request for the next UI to connect (none is connected now).
+    pub(crate) fn keep_show_request(&self, event: DaemonEvent) {
+        *lock(&self.pending_show) = Some((Instant::now(), event));
+    }
+
+    /// Whether the game asked to show the overlay while no UI was connected (the overlay supervisor then starts
+    /// daisy-app without waiting).
+    pub fn overlay_show_pending(&self) -> bool {
+        lock(&self.pending_show).as_ref().is_some_and(|(at, _)| at.elapsed() < PENDING_SHOW_TTL)
+    }
+
+    /// Every pid a game process has told us (`uplay_api_process` registration or `InitReq`), sorted, no duplicates.
+    pub fn game_pids_seen(&self) -> Vec<u32> {
+        let mut pids = lock(&self.registered_pids).clone();
+        pids.extend(self.active_game_pids());
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     /// Number of control-pipe (UI) clients currently connected.
     pub fn control_clients(&self) -> usize {
         *lock(&self.control_clients)
@@ -357,6 +396,24 @@ impl AppState {
         self.session.borrow().clone()
     }
 
+    /// A direct `run` launch whose sign-in for `profile_id` is still under way: `game_start` is granted without
+    /// Steam, and `InitReq` waits until [`Self::set_session`] (or [`Self::fail_login`]).
+    pub fn expect_session(mut self, profile_id: impl Into<String>) -> Self {
+        self.preauthenticated.store(true, Ordering::SeqCst);
+        self.expected_profile = Some(profile_id.into());
+        self
+    }
+
+    /// The signed-in profile, else the one `run` is signing in.
+    pub fn profile_hint(&self) -> Option<String> {
+        self.session.borrow().as_ref().map(|s| s.profile_id.clone()).or_else(|| self.expected_profile.clone())
+    }
+
+    /// The sign-in failed: waiters stop and the game starts without a session.
+    pub fn fail_login(&self) {
+        self.login_done.send_replace(true);
+    }
+
     /// Start already signed in (a direct `run` launch: no `game_start` handshake will come). See [`Self::set_session`].
     pub fn with_session(self, session: AccountSession) -> Self {
         self.set_session(session);
@@ -421,13 +478,27 @@ impl AppState {
     }
 
     async fn login(&self, tickets: SteamTickets) {
-        match self.auth.login_steam(&tickets).await {
+        let started = Instant::now();
+        match self.auth.login_steam_session(&tickets).await {
             Ok(mut s) => {
-                tracing::info!(profile_id = %s.profile_id, name = %s.display_name, "signed in to UbiServices");
-                // Published only after the game ticket attempt, so InitReq waits for the ticket the game needs.
-                if let Some(p) = &self.game_tickets {
-                    add_game_ticket(p.as_ref(), &mut s, &tickets, self.product_id).await;
+                tracing::info!(profile_id = %s.profile_id, name = %s.display_name, ms = started.elapsed().as_millis() as u64, "signed in to UbiServices");
+                // The user lookup and the demux game ticket need only the session: run them side by side. Published
+                // only after both, so InitReq waits for the ticket the game needs.
+                let base = s.clone();
+                let details = self.auth.user_details(&base);
+                let ticket = async {
+                    let mut t = base.clone();
+                    if let Some(p) = &self.game_tickets {
+                        add_game_ticket(p.as_ref(), &mut t, &tickets, self.product_id).await;
+                    }
+                    (t.game_ticket, t.game_app_id)
+                };
+                let (details, (game_ticket, game_app_id)) = tokio::join!(details, ticket);
+                if let Some(d) = details {
+                    d.apply(&mut s);
                 }
+                (s.game_ticket, s.game_app_id) = (game_ticket, game_app_id);
+                tracing::info!(ms = started.elapsed().as_millis() as u64, has_game_ticket = s.game_ticket.is_some(), "session ready");
                 let session = summary(&s);
                 self.session.send_replace(Some(s));
                 self.emit(DaemonEvent::SessionUpdated { session });
@@ -461,13 +532,16 @@ impl AppState {
 /// Fetch the game's own ticket from demux into `s`; on failure the game gets the launcher ticket.
 pub(crate) async fn add_game_ticket(p: &dyn GameTicketProvider, s: &mut AccountSession, steam: &SteamTickets, product_id: u32) {
     match p.game_ticket(s, steam, product_id).await {
-        Ok(t) => {
-            tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
-            s.game_app_id = t.app_id().map(String::from);
-            s.game_ticket = Some(t.into_string());
-        }
+        Ok(t) => set_game_ticket(s, t),
         Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
     }
+}
+
+/// Put the game's demux ticket (and the app id that came with it) into `s`.
+pub(crate) fn set_game_ticket(s: &mut AccountSession, t: crate::dmx::GameTicket) {
+    tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
+    s.game_app_id = t.app_id().map(String::from);
+    s.game_ticket = Some(t.into_string());
 }
 
 fn hex_preview(raw: &[u8]) -> String {
@@ -564,6 +638,7 @@ where
         match ApiProcessIn::decode(frame.as_slice()) {
             Ok(ApiProcessIn { register: Some(reg) }) => {
                 tracing::info!(product = reg.product_id, pid = reg.pid, api_version = reg.api_version, "game process registered");
+                lock(&state.registered_pids).push(reg.pid);
             }
             Ok(_) => {
                 log_unknown("uplay_api_process", &frame);
@@ -709,10 +784,12 @@ where
             let ui_clients = state.control_clients();
             tracing::info!(req_id = body.req_id, section = body.section, ?game_pid, ui_clients, "OverlayShowReq");
             reply(&w, &IpcRsp::overlay_show(body.req_id)).await?;
+            let event = DaemonEvent::OverlayShowRequested { section: body.section, game_pid };
             if ui_clients == 0 {
-                tracing::warn!("OverlayShowReq with no daisy-app connected; nothing will be shown");
+                tracing::info!("OverlayShowReq with no daisy-app connected yet; it gets it when it connects");
+                state.keep_show_request(event.clone());
             }
-            state.emit(DaemonEvent::OverlayShowRequested { section: body.section, game_pid });
+            state.emit(event);
         } else if let Some(s) = req.store {
             let req_id = s.header.map_or(0, |h| h.req_id);
             tracing::debug!(req_id, "StoreReq (empty catalogue)");
@@ -832,6 +909,10 @@ where
     let (r, mut w) = tokio::io::split(stream);
     let mut lines = ControlLines::new(BufReader::new(r));
     send_event(&mut w, &state.snapshot()).await?;
+    let pending = lock(&state.pending_show).take().filter(|(at, _)| at.elapsed() < PENDING_SHOW_TTL);
+    if let Some((_, show)) = pending {
+        send_event(&mut w, &show).await?;
+    }
     loop {
         tokio::select! {
             // All are cancel safe: a branch that loses the race loses no data.

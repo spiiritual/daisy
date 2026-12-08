@@ -191,3 +191,37 @@ async fn avatar_req_over_uplay_ipc_returns_bgra_pixels() {
     assert_eq!((body.req_id, body.result, body.pixels.len()), (327680, 1, 65536));
     assert_eq!(&body.pixels[..4], &[B, G, R, A]);
 }
+
+/// Downloads are kept on disk: a later launch (a new provider) serves them without the network while they are fresh,
+/// refreshes them once stale, and falls back to the stale copy when the refresh fails.
+#[tokio::test]
+async fn avatars_are_kept_on_disk_across_launches() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let (url, seen) = mock(serve(200, flat_png(256))).await;
+    let p = CdnAvatarProvider::new(&url).with_disk_cache(dir.path(), Duration::from_secs(3600));
+    assert_eq!(p.get_avatar(PROFILE, 2).await.unwrap().pixels.len(), 128 * 128 * 4);
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert!(dir.path().join(format!("{PROFILE}.256.png")).is_file());
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part")));
+
+    // Next launch: from disk, at any size, with no request at all (the CDN is unreachable).
+    let offline = CdnAvatarProvider::new("http://127.0.0.1:1").with_disk_cache(dir.path(), Duration::from_secs(3600));
+    let px = offline.get_avatar(PROFILE, 1).await.expect("from disk").pixels;
+    assert_eq!(px.len(), 64 * 64 * 4);
+    assert_eq!(&px[..4], &[B, G, R, A]);
+
+    // Stale (zero TTL): refreshed from the CDN...
+    let p = CdnAvatarProvider::new(&url).with_disk_cache(dir.path(), Duration::ZERO);
+    assert!(p.get_avatar(PROFILE, 3).await.is_some());
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // ...or, when the CDN is down, the stale copy is still better than nothing.
+    let down = CdnAvatarProvider::new("http://127.0.0.1:1").with_disk_cache(dir.path(), Duration::ZERO);
+    assert!(down.get_avatar(PROFILE, 2).await.is_some());
+
+    // A corrupt file is replaced by a fresh download.
+    std::fs::write(dir.path().join(format!("{PROFILE}.256.png")), b"not an image").unwrap();
+    let p = CdnAvatarProvider::new(&url).with_disk_cache(dir.path(), Duration::from_secs(3600));
+    assert!(p.get_avatar(PROFILE, 2).await.is_some());
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}

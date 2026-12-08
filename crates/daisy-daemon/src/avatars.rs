@@ -1,10 +1,15 @@
 //! Friends' avatars for `AvatarReq` (`10`): fetched from Ubisoft's public avatar CDN, decoded, resized,
 //! and handed back as the raw pixels `AvatarRsp.2` carries (straight-alpha BGRA, rows top to bottom).
+//!
+//! Downloads are kept on disk (`<data dir>\avatars\<profile id>.256.png`, next to daisy-app's `<profile id>.img`)
+//! for [`DISK_TTL`], so a game's avatar burst at menu load needs no network on later launches. A stale copy is still
+//! used when a refresh fails for a transient reason.
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use image::imageops::FilterType;
@@ -18,6 +23,8 @@ pub const AVATAR_CDN_URL: &str = "https://ubisoft-avatars.akamaized.net";
 
 /// Largest image download accepted (real avatars are tens of KB).
 const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
+/// How long an avatar on disk counts as fresh (as daisy-app's).
+pub const DISK_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// Largest decoded image accepted, per side.
 const MAX_SIDE: u32 = 2048;
 
@@ -51,25 +58,44 @@ enum FetchError {
 type Slot = Arc<OnceCell<Option<Arc<Vec<u8>>>>>;
 
 pub struct CdnAvatarProvider {
-    client: reqwest::Client,
+    /// Built on first use, so creating the provider costs nothing on the launch path.
+    client: OnceLock<reqwest::Client>,
     base_url: String,
     cache: Mutex<HashMap<(String, u32), Slot>>,
+    /// Downloaded images on disk, and how long they stay fresh.
+    disk: Option<(PathBuf, Duration)>,
 }
 
 impl CdnAvatarProvider {
     /// `base_url` without a trailing slash, e.g. [`AVATAR_CDN_URL`] or a local mock server.
     pub fn new(base_url: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
-        Self { client, base_url: base_url.into().trim_end_matches('/').to_string(), cache: Mutex::new(HashMap::new()) }
+        Self {
+            client: OnceLock::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            cache: Mutex::new(HashMap::new()),
+            disk: None,
+        }
     }
 
-    async fn fetch(&self, profile_id: &str, side: u32) -> Result<Vec<u8>, FetchError> {
+    /// Keep downloads under `dir`, fresh for `ttl` (normally [`DISK_TTL`]).
+    pub fn with_disk_cache(mut self, dir: impl Into<PathBuf>, ttl: Duration) -> Self {
+        self.disk = Some((dir.into(), ttl));
+        self
+    }
+
+    fn client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .unwrap_or_default()
+        })
+    }
+
+    async fn download(&self, profile_id: &str) -> Result<Vec<u8>, FetchError> {
         let url = format!("{}/{profile_id}/default_256_256.png", self.base_url);
-        let mut rsp = self.client.get(&url).send().await.map_err(|e| FetchError::Transient(e.without_url().to_string()))?;
+        let mut rsp = self.client().get(&url).send().await.map_err(|e| FetchError::Transient(e.without_url().to_string()))?;
         let status = rsp.status();
         if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(FetchError::Transient(format!("HTTP {status}")));
@@ -84,11 +110,69 @@ impl CdnAvatarProvider {
             }
             body.extend_from_slice(&chunk);
         }
-        tokio::task::spawn_blocking(move || to_bgra(&body, side))
-            .await
-            .map_err(|e| FetchError::Transient(e.to_string()))?
-            .map_err(FetchError::Permanent)
+        Ok(body)
     }
+
+    /// `profile_id`'s image on disk and whether it is still fresh. Only regular files within the size cap count.
+    fn read_disk(&self, profile_id: &str) -> Option<(Vec<u8>, bool)> {
+        let (dir, ttl) = self.disk.as_ref()?;
+        let path = disk_path(dir, profile_id);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_DOWNLOAD as u64 {
+            return None;
+        }
+        let age = meta.modified().ok().and_then(|m| SystemTime::now().duration_since(m).ok()).unwrap_or(Duration::MAX);
+        Some((std::fs::read(&path).ok()?, age < *ttl))
+    }
+
+    /// Store a download, written to a `.part` file and renamed into place (best effort).
+    fn write_disk(&self, profile_id: &str, bytes: &[u8]) {
+        let Some((dir, _)) = &self.disk else { return };
+        let path = disk_path(dir, profile_id);
+        let part = path.with_extension(format!("{}.part", std::process::id()));
+        let r = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&part, bytes)).and_then(|()| std::fs::rename(&part, &path));
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&part);
+            tracing::debug!(error = %e, "cannot cache the avatar on disk");
+        }
+    }
+
+    async fn fetch(&self, profile_id: &str, side: u32) -> Result<Vec<u8>, FetchError> {
+        let on_disk = self.read_disk(profile_id);
+        if let Some((bytes, true)) = &on_disk {
+            if let Ok(px) = decode(bytes.clone(), side).await {
+                tracing::debug!(profile = %profile_id, "avatar from the disk cache");
+                return Ok(px);
+            }
+        }
+        let bytes = match self.download(profile_id).await {
+            Ok(bytes) => bytes,
+            Err(FetchError::Transient(e)) => match on_disk {
+                Some((stale, _)) => {
+                    tracing::info!(profile = %profile_id, error = %e, "avatar refresh failed; using the copy on disk");
+                    return decode(stale, side).await;
+                }
+                None => return Err(FetchError::Transient(e)),
+            },
+            Err(e) => return Err(e),
+        };
+        let px = decode(bytes.clone(), side).await?;
+        self.write_disk(profile_id, &bytes);
+        Ok(px)
+    }
+}
+
+/// `<dir>\<profile id>.256.png` (the id was checked by [`valid_profile_id`]).
+fn disk_path(dir: &std::path::Path, profile_id: &str) -> PathBuf {
+    dir.join(format!("{profile_id}.256.png"))
+}
+
+/// [`to_bgra`] on the blocking pool.
+async fn decode(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>, FetchError> {
+    tokio::task::spawn_blocking(move || to_bgra(&bytes, side))
+        .await
+        .map_err(|e| FetchError::Transient(e.to_string()))?
+        .map_err(FetchError::Permanent)
 }
 
 /// Decode a PNG/JPEG, resize it to `side`×`side`, and lay it out as straight-alpha BGRA.

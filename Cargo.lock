@@ -894,6 +894,7 @@ dependencies = [
  "image",
  "prost",
  "reqwest",
+ "ring",
  "ruzstd",
  "serde",
  "serde_json",

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use prost::Message;
@@ -19,6 +20,7 @@ use crate::dmx::redacted_debug;
 use crate::framing::{read_frame, write_frame};
 use crate::friends::lock;
 use crate::handler::AppState;
+use crate::launch_cache::TokenCache;
 
 // ───────────────────────────── mg.protocol.uplayauxdll ─────────────────────────────
 
@@ -257,11 +259,13 @@ impl DenuvoProvider for NoDenuvo {
     }
 }
 
-/// Activation state shared by every `uplay_aux` connection: the provider and the cached game tokens.
+/// Activation state shared by every `uplay_aux` connection: the provider and the cached game tokens (in memory, and
+/// on disk when a [`TokenCache`] is set).
 pub struct AuxState {
     provider: Arc<dyn DenuvoProvider>,
     /// Last game token per uplay id, with the request it answered (`GetCachedOrFreshTokenReq` reuses it).
     tokens: Mutex<HashMap<u32, CachedToken>>,
+    disk: Option<Arc<TokenCache>>,
 }
 
 struct CachedToken {
@@ -278,7 +282,17 @@ impl Default for AuxState {
 
 impl AuxState {
     pub fn new(provider: Arc<dyn DenuvoProvider>) -> Self {
-        Self { provider, tokens: Mutex::new(HashMap::new()) }
+        Self { provider, tokens: Mutex::new(HashMap::new()), disk: None }
+    }
+
+    /// The same state answering with `provider` (the disk cache stays).
+    pub(crate) fn with_provider(self, provider: Arc<dyn DenuvoProvider>) -> Self {
+        Self { provider, ..self }
+    }
+
+    /// Also keep game tokens across launches in `disk`.
+    pub(crate) fn with_disk(self, disk: Arc<TokenCache>) -> Self {
+        Self { disk: Some(disk), ..self }
     }
 
     fn cached(&self, uplay_id: u32, req: &GetCachedOrFreshTokenReq) -> Option<GameToken> {
@@ -327,25 +341,40 @@ pub async fn answer(state: &AppState, conn: &mut AuxConn, req: Req) -> Option<Rs
     let aux = state.aux();
     if a.invalidate_cached_token_req.is_some() {
         let dropped = aux.invalidate(uplay_id);
-        tracing::info!(request_id = ?id, uplay_id, dropped, "uplay_aux InvalidateCachedTokenReq");
+        // The disk copy goes too, so the next request always reaches demux.
+        let profile = state.profile_hint();
+        let dropped_disk = aux.disk.as_ref().zip(profile.as_deref()).is_some_and(|(d, p)| d.remove(p, uplay_id));
+        tracing::info!(request_id = ?id, uplay_id, dropped, dropped_disk, "uplay_aux InvalidateCachedTokenReq");
         // The schema has no response message for it: acknowledge with an empty ActivateRsp.
         return Some(Rsp::activate(id, ActivateRsp::default()));
     }
     if let Some(t) = a.get_cached_or_fresh_token_req {
         tracing::info!(request_id = ?id, uplay_id, request_token_len = t.request_token.len(), secure_dlc = t.secure_dlc_enabled, "uplay_aux GetCachedOrFreshTokenReq");
+        let started = std::time::Instant::now();
         let result = match aux.cached(uplay_id, &t) {
             Some(token) => {
                 tracing::info!(uplay_id, "uplay_aux: reusing the cached game token");
                 Ok(token)
             }
-            None => {
-                let req = token_request(state, uplay_id, t.request_token.clone(), t.secure_dlc_enabled).await;
-                let r = aux.provider.game_token(&req).await;
-                if let Ok(token) = &r {
+            None => match disk_token(state, uplay_id, &t).await {
+                Some(token) => {
+                    tracing::info!(uplay_id, ms = started.elapsed().as_millis() as u64, "uplay_aux: game token from the disk cache");
                     aux.store(uplay_id, &t, token.clone());
+                    Ok(token)
                 }
-                r
-            }
+                None => {
+                    let req = token_request(state, uplay_id, t.request_token.clone(), t.secure_dlc_enabled).await;
+                    let r = aux.provider.game_token(&req).await;
+                    if let Ok(token) = &r {
+                        aux.store(uplay_id, &t, token.clone());
+                        if let (Some(disk), Some(s)) = (&aux.disk, &req.session) {
+                            disk.store(&s.profile_id, uplay_id, &t.request_token, t.secure_dlc_enabled, token, SystemTime::now());
+                        }
+                    }
+                    tracing::info!(uplay_id, ok = r.is_ok(), ms = started.elapsed().as_millis() as u64, "uplay_aux: game token from demux");
+                    r
+                }
+            },
         };
         let rsp = match result {
             Ok(token) => {
@@ -377,6 +406,18 @@ pub async fn answer(state: &AppState, conn: &mut AuxConn, req: Req) -> Option<Rs
         return Some(Rsp::activate(id, ActivateRsp { get_burn_ticket_rsp: Some(rsp), ..Default::default() }));
     }
     None
+}
+
+/// The disk-cached token for this exact request. The profile comes from the session, or the account `run` is
+/// starting (known before sign-in finishes); only without either does it wait for the sign-in.
+async fn disk_token(state: &AppState, uplay_id: u32, t: &GetCachedOrFreshTokenReq) -> Option<GameToken> {
+    let disk = state.aux().disk.as_ref()?;
+    let profile = match state.profile_hint() {
+        Some(p) => p,
+        None if state.aux().provider.available() => state.wait_for_session().await?.profile_id,
+        None => return None,
+    };
+    disk.load(&profile, uplay_id, &t.request_token, t.secure_dlc_enabled, SystemTime::now())
 }
 
 async fn token_request(state: &AppState, uplay_id: u32, request_token: Vec<u8>, secure_dlc_enabled: bool) -> TokenRequest {

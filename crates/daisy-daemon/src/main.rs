@@ -21,11 +21,12 @@ use daisy_daemon::cdn::CdnClient;
 use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, RunArgs, SetupAction, SetupArgs, USAGE};
 use daisy_daemon::commands::{self, CommandError, InstallOutcome};
 use daisy_daemon::console::{ensure_console, StdioPrompter};
-use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider};
+use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider, WarmDemux};
+use daisy_daemon::launch_cache::{self, SessionCache, TokenCache};
 use daisy_daemon::events::{ErrorInfo, Event, EventSink, NdjsonSink, TextSink};
 use daisy_daemon::friends::{self, DmxFriendsProvider};
 use daisy_daemon::games::{self, WindowsInstallRegistry};
-use daisy_daemon::avatars::{CdnAvatarProvider, AVATAR_CDN_URL};
+use daisy_daemon::avatars::{self, CdnAvatarProvider, AVATAR_CDN_URL};
 use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
 use daisy_daemon::launch_gate::{self, WaitEvent};
 use daisy_daemon::launcher_registry::WindowsLauncherRegistry;
@@ -116,15 +117,19 @@ fn dmx_from_env() -> Option<DmxClient> {
     }
 }
 
-/// The demux game-ticket provider (`InitRsp.8`), if demux is enabled.
-fn game_tickets_from_env() -> Option<Arc<dyn GameTicketProvider>> {
-    dmx_from_env().map(|c| Arc::new(c) as Arc<dyn GameTicketProvider>)
+/// Demux for one launch, if enabled: the game-ticket fetch (`InitRsp.8`) leaves its connection open for Denuvo.
+fn warm_demux() -> Option<Arc<WarmDemux>> {
+    dmx_from_env().map(|c| Arc::new(WarmDemux::new(c)))
 }
 
-/// Denuvo activation (`uplay_aux_ipc_pipe_`) through demux when it is enabled; without it, activation reports offline.
-fn with_denuvo_from_env(state: AppState) -> AppState {
-    match dmx_from_env() {
-        Some(c) => state.with_denuvo(Arc::new(DmxDenuvoProvider::new(c))),
+/// Game tickets and Denuvo activation (`uplay_aux_ipc_pipe_`) through `demux`, with Denuvo tokens kept on disk across
+/// launches; without demux, activation reports offline.
+fn with_demux(mut state: AppState, demux: Option<&Arc<WarmDemux>>) -> AppState {
+    if let Some(d) = demux {
+        state = state.with_game_tickets(d.clone()).with_denuvo(Arc::new(DmxDenuvoProvider::warm(d.clone())));
+    }
+    match launch_cache::default_dir("activations") {
+        Some(dir) => state.with_token_cache(Arc::new(TokenCache::new(dir))),
         None => state,
     }
 }
@@ -174,8 +179,13 @@ fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<P
             tracing::warn!("avatars disabled (DAISY_AVATAR_URL / UPC_LITE_AVATAR_URL = off)");
             Arc::new(StubAvatarProvider)
         }
-        Some(url) => Arc::new(CdnAvatarProvider::new(url)),
-        None => Arc::new(CdnAvatarProvider::new(AVATAR_CDN_URL)),
+        url => {
+            let p = CdnAvatarProvider::new(url.unwrap_or(AVATAR_CDN_URL));
+            match daisy_daemon::data_dir() {
+                Some(d) => Arc::new(p.with_disk_cache(d.join("avatars"), avatars::DISK_TTL)),
+                None => Arc::new(p),
+            }
+        }
     };
     // The same UbiServices client resolves names for "add friend".
     let state = AppState::new(auth.clone(), avatars, product_id).with_profiles(auth);
@@ -262,11 +272,8 @@ impl Serving {
 /// Launcher mode: serve the pipes until the game is gone.
 async fn run(cli: Cli, sid: u32) -> ExitCode {
     let product_id = cli.uplay_id.unwrap_or(SIEGE_PRODUCT_ID);
-    let mut state = app_state(ubiservices(product_id), product_id, launcher_mode_dir());
-    if let Some(p) = game_tickets_from_env() {
-        state = state.with_game_tickets(p);
-    }
-    let mut s = Serving::start(with_denuvo_from_env(state), sid, cli.bind_stub_pipes);
+    let state = app_state(ubiservices(product_id), product_id, launcher_mode_dir());
+    let mut s = Serving::start(with_demux(state, warm_demux().as_ref()), sid, cli.bind_stub_pipes);
     let ended = tokio::select! {
         r = &mut s.server => Ended::Server(r),
         reason = wait_for_exit(&s.state, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_secs(1)) => {
@@ -283,42 +290,68 @@ async fn run(cli: Cli, sid: u32) -> ExitCode {
     s.finish(ended).await
 }
 
-/// `run <product_id>`: sign in from the stored account, serve the pipes already signed in, start the game and exit
-/// when it's gone.
+/// `run <product_id>`: find the game and account locally, bind the pipes and start the game at once; sign in (a cached
+/// session, else the remember-me ticket) and fetch the demux ticket meanwhile, while the game starts up. `game_start`
+/// is granted without waiting; the game's `InitReq` waits for the session. Exits when the game is gone.
 async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
+    let t0 = std::time::Instant::now();
+    let ms = move || t0.elapsed().as_millis() as u64;
     let Some(store) = account_store() else { return ExitCode::FAILURE };
-    let auth = ubiservices(args.product_id);
-    let tickets = game_tickets_from_env();
-    let prepared = match commands::prepare_run(&args, &store, auth.as_ref(), tickets.as_deref(), &WindowsInstallRegistry).await {
-        Ok(p) => p,
+    let target = match commands::resolve_run(&args, &store, &WindowsInstallRegistry) {
+        Ok(t) => t,
         Err(e) => {
             tracing::error!(error = %e, "run: cannot start the game");
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
     };
-    tracing::info!(
-        product_id = prepared.product_id,
-        account = %prepared.account.profile_id,
-        exe = %prepared.executable.display(),
-        has_game_ticket = prepared.session.game_ticket.is_some(),
-        "run: signed in; starting the game"
-    );
+    let profile_id = target.account.profile_id.clone();
+    tracing::info!(product_id = target.product_id, account = %profile_id, exe = %target.executable.display(), ms = ms(), "run: resolved locally");
     let save_root = commands::run_launcher_dir(
         env_var_os("LAUNCHER_DIR").map(PathBuf::from),
         original_ubisoft_dir(),
         daisy_daemon::data_dir(),
-        &prepared.session.profile_id,
-        prepared.product_id,
+        &profile_id,
+        target.product_id,
     );
-    let state = with_denuvo_from_env(app_state(auth, prepared.product_id, save_root)).with_session(prepared.session.clone());
+    let auth = ubiservices(target.product_id);
+    let demux = warm_demux();
+    // A slow refresh plus a demux retry must not time `InitReq` out into an empty account.
+    let state = with_demux(app_state(auth.clone(), target.product_id, save_root), demux.as_ref())
+        .with_init_timeout(RUN_INIT_TIMEOUT)
+        .expect_session(profile_id);
     let mut s = Serving::start(state, sid, args.bind_stub_pipes);
+    tracing::info!(ms = ms(), "run: pipes up");
+
+    // Sign-in and the demux ticket run alongside the game's start-up. `signed_in` turns `Some(false)` when it fails,
+    // panics or ends without a session (the guard), and the game is then stopped rather than left running signed out.
+    let (signed_in_tx, signed_in) = watch::channel(None::<bool>);
+    {
+        let (account, product_id) = (target.account.clone(), target.product_id);
+        let guard = SignInGuard { state: s.state.clone(), result: signed_in_tx };
+        tokio::spawn(async move {
+            let cache = launch_cache::default_dir("sessions").map(SessionCache::new);
+            let tickets = demux.as_ref().map(|d| d.as_ref() as &dyn GameTicketProvider);
+            match commands::authenticate_run(&store, auth.as_ref(), &account, product_id, tickets, cache.as_ref()).await {
+                Ok((session, source)) => {
+                    tracing::info!(?source, has_game_ticket = session.game_ticket.is_some(), ms = ms(), "run: signed in");
+                    guard.state.set_session(session);
+                    guard.result.send_replace(Some(true));
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, ms = ms(), "run: sign-in failed; stopping the game");
+                    eprintln!("error: {e}");
+                    // The guard reports the failure when it drops, right here.
+                }
+            }
+        });
+    }
 
     // Like the real upc.exe: hand the game to UbisoftGameLauncher.exe, which does the game_start handshake and starts
     // it. Only without one is the game's exe started directly.
     let game_launcher = game_launcher();
     let wait_event = game_launcher.as_ref().and_then(|_| wait_event()).map(Arc::new);
-    let plan = commands::plan_launch(&prepared, game_launcher.as_deref(), wait_event.as_deref().map(WaitEvent::value));
+    let plan = commands::plan_launch(&target, game_launcher.as_deref(), wait_event.as_deref().map(WaitEvent::value));
     tracing::info!(
         program = %plan.program.display(),
         via_game_launcher = plan.via_game_launcher,
@@ -338,14 +371,36 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
             return s.finish(Ended::Exit(ExitCode::FAILURE)).await;
         }
     };
-    tracing::info!(pid = ?child.id(), "run: game started");
+    let child_pid = child.id();
+    tracing::info!(pid = ?child_pid, ms = ms(), "run: game started");
+    {
+        let state = s.state.clone();
+        tokio::spawn(async move {
+            state.wait_start_granted().await;
+            tracing::info!(ms = ms(), "run: game_start granted");
+        });
+    }
 
     let ended = tokio::select! {
         r = &mut s.server => Ended::Server(r),
+        () = sign_in_failed(signed_in.clone()) => {
+            // Still our child: its descendants (the game it started) can be found by parent pid.
+            let tree: Vec<u32> = child_pid.map(launch_gate::descendants).unwrap_or_default();
+            if let Err(e) = child.start_kill() {
+                tracing::debug!(error = %e, "run: the game starter had already exited");
+            }
+            let _ = child.wait().await;
+            stop_signed_out_game(&s.state, tree);
+            Ended::Exit(ExitCode::FAILURE)
+        }
         status = child.wait() => {
             tracing::info!(?status, "run: game process exited; waiting in case it relaunched itself or handed off to the launcher");
             tokio::select! {
                 r = &mut s.server => Ended::Server(r),
+                () = sign_in_failed(signed_in.clone()) => {
+                    stop_signed_out_game(&s.state, Vec::new());
+                    Ended::Exit(ExitCode::FAILURE)
+                }
                 reason = wait_after_child_exit(&s.state, RELAUNCH_GRACE, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT, Duration::from_millis(500)) => {
                     tracing::info!(?reason, "run: exiting");
                     Ended::Exit(ExitCode::SUCCESS)
@@ -362,7 +417,58 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
             Ended::Exit(ExitCode::SUCCESS)
         }
     };
-    s.finish(ended).await
+    let code = s.finish(ended).await;
+    // A sign-in that failed after the game was gone still makes the exit code say so.
+    if *signed_in.borrow() == Some(false) {
+        ExitCode::FAILURE
+    } else {
+        code
+    }
+}
+
+/// `InitReq`'s wait for `run`'s background sign-in (launcher mode keeps [`daisy_daemon::handler::DEFAULT_INIT_TIMEOUT`]).
+const RUN_INIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Reports `run`'s background sign-in as failed (and releases `InitReq` waiters) unless it set a session: on an error,
+/// a panic, or the task ending any other way.
+struct SignInGuard {
+    state: Arc<AppState>,
+    result: watch::Sender<Option<bool>>,
+}
+
+impl Drop for SignInGuard {
+    fn drop(&mut self) {
+        if self.result.borrow().is_none() {
+            self.result.send_replace(Some(false));
+            self.state.fail_login();
+        }
+    }
+}
+
+/// Resolves once `run`'s sign-in has failed; never if it succeeds.
+async fn sign_in_failed(mut rx: watch::Receiver<Option<bool>>) {
+    let failed = matches!(rx.wait_for(|r| r.is_some()).await.map(|r| *r), Ok(Some(false)));
+    if !failed {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Stop the game processes of a launch whose sign-in failed: `tree` (the game starter's descendants) and every
+/// process that identified itself as the game on our pipes.
+fn stop_signed_out_game(state: &AppState, tree: Vec<u32>) {
+    let mut pids = tree;
+    pids.extend(state.game_pids_seen());
+    pids.sort_unstable();
+    pids.dedup();
+    for pid in &pids {
+        match launch_gate::terminate(*pid) {
+            Ok(()) => tracing::warn!(pid, "run: stopped the game: it would have run signed out"),
+            Err(e) => tracing::debug!(pid, error = %e, "run: could not stop a game process (already gone?)"),
+        }
+    }
+    if pids.is_empty() {
+        tracing::warn!("run: sign-in failed before the game started; stopped the game starter");
+    }
 }
 
 /// `UbisoftGameLauncher.exe`: `DAISY_GAME_LAUNCHER` (a path, or `off` to start games directly), else the one next to
@@ -791,9 +897,13 @@ fn direct(cmd: Command) -> ExitCode {
                 AccountsCommand::Default(sel) => exit(report(store.set_default(&sel))
                     .map(|a| println!("Default account: {} ({})", a.display_name, a.profile_id))
                     .is_some()),
-                AccountsCommand::Remove(sel) => exit(report(store.remove(&sel))
-                    .map(|a| println!("Removed {} ({}) and its saved sign-in.", a.display_name, a.profile_id))
-                    .is_some()),
+                AccountsCommand::Remove(sel) => {
+                    let sessions = launch_cache::default_dir("sessions").map(SessionCache::new);
+                    let tokens = launch_cache::default_dir("activations").map(TokenCache::new);
+                    exit(report(commands::remove_account(&store, &sel, sessions.as_ref(), tokens.as_ref()))
+                        .map(|a| println!("Removed {} ({}) and its saved sign-in.", a.display_name, a.profile_id))
+                        .is_some())
+                }
             }
         }
         Command::Login { cli: false, .. } => {
@@ -928,5 +1038,51 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Setup(a) => write!(f, "setup {:?} {:?}", a.action, a.source),
             Command::Help => write!(f, "help"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoAuth;
+
+    #[async_trait::async_trait]
+    impl daisy_daemon::auth::AuthProvider for NoAuth {
+        async fn login_steam(&self, _: &daisy_daemon::auth::SteamTickets) -> Result<daisy_daemon::auth::AccountSession, daisy_daemon::auth::AuthError> {
+            Err(daisy_daemon::auth::AuthError::MissingTicket)
+        }
+    }
+
+    fn pending_state() -> Arc<AppState> {
+        let state = AppState::new(Arc::new(NoAuth), Arc::new(StubAvatarProvider), 3352).expect_session("prof-1");
+        Arc::new(state.with_init_timeout(Duration::from_secs(60)))
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_task_that_dies_reports_failure() {
+        let state = pending_state();
+        let (tx, rx) = watch::channel(None);
+        let task = tokio::spawn({
+            let guard = SignInGuard { state: state.clone(), result: tx };
+            async move {
+                let _guard = guard;
+                panic!("sign-in task crashed");
+            }
+        });
+        assert!(task.await.is_err());
+        tokio::time::timeout(Duration::from_secs(2), sign_in_failed(rx)).await.expect("failure reported");
+        assert_eq!(state.profile_hint().as_deref(), Some("prof-1"), "no session was installed");
+    }
+
+    #[tokio::test]
+    async fn a_successful_sign_in_never_reports_failure() {
+        let state = pending_state();
+        let (tx, rx) = watch::channel(None);
+        let guard = SignInGuard { state: state.clone(), result: tx };
+        state.set_session(daisy_daemon::auth::AccountSession { profile_id: "prof-1".into(), ..Default::default() });
+        guard.result.send_replace(Some(true));
+        drop(guard);
+        assert!(tokio::time::timeout(Duration::from_millis(200), sign_in_failed(rx)).await.is_err(), "never resolves");
     }
 }

@@ -192,6 +192,9 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
             seen.lock().unwrap().sent.push(Sent::Ownership(req.clone()));
             let rsp = if req.initialize.is_some() {
                 OwnershipRsp { request_id: req.request_id, initialize: Some(InitializeRsp { result: Some(1), owned_games: None }), ..Default::default() }
+            } else if req.game_ticket.is_some() {
+                let t = GameTicketRsp { result: Some(1), ticket: Some("GAME_TICKET".into()) };
+                OwnershipRsp { request_id: req.request_id, game_ticket: Some(t), ..Default::default() }
             } else {
                 let ok = script.ownership_result == 1;
                 let t = OwnershipTokenRsp {
@@ -394,4 +397,100 @@ async fn unreachable_demux_reports_no_online_connection() {
     use uplay_aux::DenuvoProvider;
     let e = provider.game_token(&req).await.unwrap_err();
     assert_eq!(e, uplay_aux::ActivationError::new(OperationResult::ConnectionError, Some(ErrorType::NoOnlineConnection)));
+}
+
+// ───────────────────────────── a launch reusing the game-ticket connection ─────────────────────────────
+
+/// A local demux that counts connections; `drop_after_ticket` closes each connection once it has sent the game ticket.
+async fn counting_demux(drop_after_ticket: bool) -> (u16, Arc<Mutex<u32>>, Arc<Mutex<Seen>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepts, seen) = (Arc::new(Mutex::new(0u32)), Arc::new(Mutex::new(Seen::default())));
+    let (a2, s2) = (accepts.clone(), seen.clone());
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            *a2.lock().unwrap() += 1;
+            let s3 = s2.clone();
+            if drop_after_ticket {
+                // Serve until the game ticket has been answered, then hang up.
+                tokio::spawn(async move {
+                    let _ = timeout(Duration::from_millis(300), peer(sock, Script::ok(), s3)).await;
+                });
+            } else {
+                tokio::spawn(peer(sock, Script::ok(), s3));
+            }
+        }
+    });
+    (port, accepts, seen)
+}
+
+fn token_request(session: AccountSession) -> uplay_aux::TokenRequest {
+    uplay_aux::TokenRequest { uplay_id: UNO, request_token: REQUEST_TOKEN.to_vec(), secure_dlc_enabled: false, session: Some(session) }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denuvo_activation_reuses_the_game_ticket_connection() {
+    use uplay_aux::DenuvoProvider;
+    let (port, accepts, seen) = counting_demux(false).await;
+    let demux = Arc::new(WarmDemux::new(DmxClient::plaintext_for_tests("127.0.0.1", port)));
+    let ticket = demux.game_ticket(&session(), &SteamTickets::default(), UNO).await.unwrap();
+    assert_eq!(ticket.as_str(), "GAME_TICKET");
+
+    let provider = DmxDenuvoProvider::warm(demux.clone());
+    for _ in 0..2 {
+        let t = provider.game_token(&token_request(session())).await.unwrap();
+        assert_eq!(t.game_token, GAME_TOKEN);
+    }
+    assert_eq!(*accepts.lock().unwrap(), 1, "one connection for the ticket and both activations");
+    let seen = seen.lock().unwrap();
+    let kinds: Vec<String> = seen
+        .sent
+        .iter()
+        .map(|s| match s {
+            Sent::Version => "version".into(),
+            Sent::Auth(id) => format!("auth {id:?}"),
+            Sent::Open(id, name) => format!("open {id:?} {name}"),
+            Sent::Ownership(r) if r.initialize.is_some() => format!("init {:?}", r.request_id),
+            Sent::Ownership(r) if r.game_ticket.is_some() => format!("ticket {:?}", r.request_id),
+            Sent::Ownership(r) => format!("ownership token {:?}", r.request_id),
+            Sent::Denuvo(r) => format!("denuvo {:?}", r.request_id),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "version",
+            "auth Some(0)",
+            "open Some(1) ownership_service",
+            "init Some(1)",
+            "ticket Some(2)",
+            "ownership token Some(3)",
+            "open Some(2) denuvo_service",
+            "denuvo Some(1)",
+            "ownership token Some(4)",
+            "denuvo Some(2)",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_or_foreign_warm_connection_falls_back_to_a_fresh_one() {
+    use uplay_aux::DenuvoProvider;
+    // The server hangs up after the ticket: activation notices and opens a new connection.
+    let (port, accepts, _) = counting_demux(true).await;
+    let demux = Arc::new(WarmDemux::new(DmxClient::plaintext_for_tests("127.0.0.1", port)));
+    demux.game_ticket(&session(), &SteamTickets::default(), UNO).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let provider = DmxDenuvoProvider::warm(demux.clone());
+    assert_eq!(provider.game_token(&token_request(session())).await.unwrap().game_token, GAME_TOKEN);
+    assert_eq!(*accepts.lock().unwrap(), 2);
+
+    // A connection signed in with another ticket is never used for this session.
+    let (port, accepts, _) = counting_demux(false).await;
+    let demux = Arc::new(WarmDemux::new(DmxClient::plaintext_for_tests("127.0.0.1", port)));
+    demux.game_ticket(&session(), &SteamTickets::default(), UNO).await.unwrap();
+    let other = AccountSession { ticket: "OTHER_TICKET".into(), ..session() };
+    assert_eq!(DmxDenuvoProvider::warm(demux).game_token(&token_request(other)).await.unwrap().game_token, GAME_TOKEN);
+    assert_eq!(*accepts.lock().unwrap(), 2, "a fresh connection for the other sign-in");
 }

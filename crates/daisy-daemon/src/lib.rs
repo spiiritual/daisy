@@ -19,6 +19,7 @@ pub mod handler;
 pub mod install;
 #[cfg(windows)]
 pub mod launch_gate;
+pub mod launch_cache;
 pub mod launcher_registry;
 pub mod library;
 pub mod lifecycle;

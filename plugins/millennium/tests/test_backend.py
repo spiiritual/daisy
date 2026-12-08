@@ -23,10 +23,19 @@ import lupa.luajit21 as lupa
 
 BACKEND = Path(__file__).resolve().parent.parent / "backend"
 
+# Run from pwsh 7, the Windows PowerShell 5.1 children would inherit pwsh's module path and fail to load
+# Get-FileHash & co. Steam never passes one, so neither do the tests: 5.1 then builds its own default.
+if any(("\\powershell\\" in p or "microsoft.powershell_" in p) and "windowspowershell" not in p
+       for p in os.environ.get("PSModulePath", "").lower().split(";")):
+    os.environ.pop("PSModulePath")
 
-def new_lua():
+
+def new_lua(ffi=True):
+    """A LuaJIT state with backend/ on package.path; `ffi=False` makes `require("ffi")` fail (a VM without the FFI)."""
     lua = lupa.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(f"package.path = [[{BACKEND.as_posix()}/?.lua;]] .. package.path")
+    if not ffi:
+        lua.execute("package.loaded.ffi = nil; package.preload.ffi = function() error('no FFI in this VM') end")
     return lua
 
 
@@ -396,7 +405,7 @@ def real_exec(cmd):
 class LoadsMainLua(unittest.TestCase):
     """Loads main.lua with mocked Millennium modules in a temporary backend folder."""
 
-    def load(self, exec_fn, daisy_cfg=None, plugin_version=None):
+    def load(self, exec_fn, daisy_cfg=None, plugin_version=None, ffi=True):
         """main.lua in a temporary backend folder; with `plugin_version`, inside a plugin folder (<tmp>/daisy/backend,
         <tmp>/daisy/plugin.json at that version)."""
         self.tmp = tempfile.TemporaryDirectory()
@@ -409,7 +418,7 @@ class LoadsMainLua(unittest.TestCase):
         (bdir / "catalog.json").write_text((BACKEND / "catalog.json").read_text(encoding="utf-8"), encoding="utf-8")
         if daisy_cfg is not None:
             (bdir / "daisy.json").write_text(json.dumps(daisy_cfg), encoding="utf-8")
-        lua = new_lua()
+        lua = new_lua(ffi)
         mocks = MillenniumMocks(lua, bdir, exec_fn)
         mocks.install()
         plugin = lua.execute((BACKEND / "main.lua").read_text(encoding="utf-8"))
@@ -1025,6 +1034,230 @@ def setup_status_output(active, ready=True, extra_log=True):
     return log + json.dumps({"ok": True, "status": st}) + "\r\n"
 
 
+# ── Direct spawns through LuaJIT's FFI (win32.lua) ──────────────────────────────────────────────────────────────────
+
+FAKE_EXE_CS = r"""
+using System; using System.IO; using System.Text;
+public static class FakeDaemon {
+    public static int Main(string[] args) {
+        string log = Environment.GetEnvironmentVariable("FAKE_ARGV_LOG");
+        if (log != null) {
+            var parts = new string[args.Length];
+            for (int i = 0; i < args.Length; i++) parts[i] = "b" + Convert.ToBase64String(Encoding.UTF8.GetBytes(args[i]));
+            File.AppendAllText(log, "[" + string.Join(",", parts) + "]\n");
+        }
+        if (args.Length > 0 && args[0] == "accounts") { Console.WriteLine("[]"); return 0; }
+        if (args.Length > 0 && args[0] == "library") { Console.WriteLine("{\"games\":[]}"); return 0; }
+        if (args.Length > 0 && args[0] == "run") System.Threading.Thread.Sleep(60000);
+        return 0;
+    }
+}
+"""
+
+
+def compile_cs(src, exe):
+    """Compile C# `src` into console program `exe` (PowerShell's Add-Type; paths through the environment)."""
+    cs = Path(exe).with_suffix(".cs")
+    cs.write_text(src)
+    p = subprocess.run(PS + ["-Command", "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:FAKE_SRC)) -OutputAssembly $env:FAKE_EXE -OutputType ConsoleApplication"],
+                       capture_output=True, text=True, timeout=120, env={**os.environ, "FAKE_SRC": str(cs), "FAKE_EXE": str(exe)})
+    assert Path(exe).exists(), p.stderr
+
+
+def command_line_to_argv(line):
+    """Windows' own split of a command line (shell32 CommandLineToArgvW)."""
+    import ctypes
+    from ctypes import wintypes
+    f = ctypes.windll.shell32.CommandLineToArgvW
+    f.argtypes, f.restype = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)], ctypes.POINTER(wintypes.LPWSTR)
+    n = ctypes.c_int()
+    argv = f(line, ctypes.byref(n))
+    try:
+        return [argv[i] for i in range(n.value)]
+    finally:
+        ctypes.windll.kernel32.LocalFree(argv)
+
+
+# Arguments no shell may reinterpret: spaces, quotes, backslashes before quotes and at the end, cmd / PowerShell
+# metacharacters, curly quotes, non-ASCII, an empty string.
+ARGV_CASES = ["plain", "with space", 'a"b', '"quoted"', "trail\\", "C:\\Program Files\\x\\", 'back\\\\"slash', "a\\b\\\\c",
+              "&calc", "a & b | c > d", "Hey!Listen", "%PATH%", "^caret", "$(calc)", "'single'", "Tom Clancy\u2019s",
+              "\u2018\u201a\u201b", "J\u00e9r\u00f4me \U0001F3AE", "", "  ", "tab\there", "--account"]
+
+
+class Win32Spawn(unittest.TestCase):
+    """win32.lua for real: CreateProcessW from this process (the Lua VM here is python.exe), the argv a real child
+    sees, PID + creation time, timing, and main.lua's Launch with and without the FFI."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name) / "it's & \u2018co\u2019 ! (x86)"
+        cls.dir.mkdir()
+        cls.exe = cls.dir / "daisy-daemon.exe"
+        compile_cs(FAKE_EXE_CS, cls.exe)
+        cls.log = cls.dir / "argv.log"
+        cls.env_before = os.environ.get("FAKE_ARGV_LOG")
+        os.environ["FAKE_ARGV_LOG"] = str(cls.log)  # spawned children inherit this process's environment
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.env_before is None:
+            os.environ.pop("FAKE_ARGV_LOG", None)
+        else:
+            os.environ["FAKE_ARGV_LOG"] = cls.env_before
+        time.sleep(0.5)  # the killed stand-ins let go of their folder
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        self.lua = new_lua()
+        self.cli = self.lua.eval('require("daisy_cli")')
+        self.w = self.lua.eval('require("win32")')
+        self.assertTrue(self.w.available, "LuaJIT's FFI is there under lupa")
+        self.pids = []
+
+    def tearDown(self):
+        for pid in self.pids:  # only what these tests started
+            subprocess.run(f"taskkill /PID {pid} /T /F", capture_output=True)
+            wait_for_exit(pid, 10000)
+
+    def spawn(self, exe, args, visible=False):
+        t0 = time.perf_counter()
+        pid, start = self.w.spawn(str(exe), self.lua.table_from(args), visible)
+        ms = (time.perf_counter() - t0) * 1000
+        if pid:
+            self.pids.append(pid)
+        return pid, start, ms
+
+    def argv_logged(self, first, timeout=20):
+        """The argv of the newest logged call whose first argument is `first`."""
+        import base64
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            calls = [[base64.b64decode(x[1:]).decode("utf-8") for x in line[1:-1].split(",") if x]
+                     for line in (self.log.read_text().splitlines() if self.log.exists() else [])]
+            calls = [c for c in calls if c and c[0] == first]
+            if calls:
+                return calls[-1]
+            time.sleep(0.05)
+        self.fail("the child never wrote its argv")
+
+    def test_quoting_matches_command_line_to_argv(self):
+        line = self.cli.command_line("C:\\Program Files (x86)\\it's\\daisy-daemon.exe", self.lua.table_from(ARGV_CASES))
+        self.assertEqual(command_line_to_argv(line), ["C:\\Program Files (x86)\\it's\\daisy-daemon.exe"] + ARGV_CASES)
+        self.assertEqual(self.cli.argv_quote("run"), "run", "simple arguments stay bare")
+        self.assertEqual(self.cli.argv_quote('a\\"b'), '"a\\\\\\"b"')
+        for bad in ('C:\\a"b.exe', "", "C:\\a\0b.exe"):
+            self.assertRaises(Exception, self.cli.command_line, bad, self.lua.table_from([]))
+        self.assertRaises(Exception, self.cli.command_line, "C:\\x.exe", self.lua.table_from(["a\0b"]))
+
+    def test_children_see_exactly_the_arguments(self):
+        # A .NET child (the CLR's own parser) ...
+        self.log.unlink(missing_ok=True)
+        pid, start, _ = self.spawn(self.exe, ["echo"] + ARGV_CASES)
+        self.assertTrue(pid and start, (pid, start))
+        self.assertEqual(self.argv_logged("echo"), ["echo"] + ARGV_CASES)
+        # ... and a Python child (the UCRT's parser), whose -c program is itself an argument full of quotes.
+        prog = "import json, os, sys; open(os.environ['FAKE_ARGV_LOG'] + '.py', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))"
+        pid, start, _ = self.spawn(sys.executable, ["-c", prog] + ARGV_CASES)
+        self.assertTrue(pid, start)
+        target = Path(str(self.log) + ".py")
+        end = time.monotonic() + 30
+        while not target.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), ARGV_CASES)
+
+    def test_fast_spawn_and_exact_pid_start_check(self):
+        pid, start, ms = self.spawn(self.exe, ["run", "3352"])
+        print(f"\n  CreateProcessW spawn: {ms:.2f} ms (pid {pid}, start {start})")
+        self.assertTrue(pid and start.isdigit(), (pid, start))
+        self.assertLess(ms, 50)
+        # The FFI's start time is PowerShell's StartTime.ToFileTimeUtc(): states from either path stay valid.
+        ps = subprocess.run(f"cmd.exe /c {self.cli.process_check_command(pid)}", capture_output=True, text=True, timeout=60).stdout
+        self.assertEqual(ps.split(), ["daisy-daemon", start])
+        t0 = time.perf_counter()
+        for _ in range(100):
+            self.assertTrue(self.w.process_is(pid, "daisy-daemon", start))
+        check_ms = (time.perf_counter() - t0) * 10
+        print(f"  FFI liveness check: {check_ms:.3f} ms each")
+        self.assertLess(check_ms, 5)
+        self.assertTrue(self.w.process_is(pid, "DAISY-DAEMON", start), "names compare case-insensitively")
+        self.assertFalse(self.w.process_is(pid, "daisy-daemon", str(int(start) + 1)), "same PID, other start: not ours")
+        self.assertFalse(self.w.process_is(pid, "cmd", start), "same PID and start, other name: not ours")
+        self.assertFalse(self.w.process_is(pid, "daisy-daemon", None))
+        self.assertFalse(self.w.process_is(pid, "daisy-daemon", ""))
+        subprocess.run(f"taskkill /PID {pid} /T /F", capture_output=True)
+        end = time.monotonic() + 10
+        while self.w.process_is(pid, "daisy-daemon", start) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertFalse(self.w.process_is(pid, "daisy-daemon", start), "exited")
+        self.assertIsNone(self.w.process_info(pid))
+        for bad in (0, -1, 1.5, "x", 4294967295):
+            self.assertIsNone(self.w.process_info(bad), bad)
+
+    def test_only_exe_files_and_clean_failures(self):
+        for exe, why in ((self.dir / "daisy-daemon.cmd", "not an .exe"), (self.dir / "x.bat", "not an .exe"),
+                         (self.dir / "missing.exe", "CreateProcessW failed (error 2)")):
+            pid, err = self.w.spawn(str(exe), self.lua.table_from(["run"]), False)
+            self.assertEqual((pid, err), (None, why))
+        pid, err = self.w.spawn(str(self.exe), self.lua.table_from(["a\0b"]), False)
+        self.assertIsNone(pid)
+        self.assertIn("NUL", err)
+
+    def test_no_ffi_means_not_available(self):
+        w = new_lua(ffi=False).eval('require("win32")')
+        self.assertFalse(w.available)
+
+    def launch(self, ffi):
+        """main.lua's Launch of product 3352 with the stand-in daemon; returns (ms, result, calls, globals)."""
+        calls = []
+
+        def exec_fn(cmd):
+            calls.append(ps_decode(cmd))
+            return real_exec(cmd)
+
+        loader = LoadsMainLua()
+        lua, g, _, bdir = loader.load(exec_fn, {"daemon_path": str(self.exe)}, ffi=ffi)
+        self.addCleanup(loader.tearDown)
+        self.assertTrue(json.loads(g.GetAccounts())["ok"])  # the account list Launch reads is cached now
+        calls.clear()
+        t0 = time.perf_counter()
+        r = json.loads(g.Launch(lua.table_from({"product_id": 3352})))
+        ms = (time.perf_counter() - t0) * 1000
+        self.assertTrue(r["ok"], r)
+        self.pids.append(r["pid"])
+        return ms, r, calls, g, lua
+
+    def test_launch_with_and_without_ffi(self):
+        self.log.unlink(missing_ok=True)
+        ffi_ms, r, calls, g, lua = self.launch(ffi=True)
+        self.assertEqual(calls, [], "no shell, no PowerShell")
+        self.assertEqual(self.argv_logged("run"), ["run", "3352"])
+        st = {p["product_id"]: p for p in json.loads(g.GetStatus())["products"]}
+        self.assertTrue(st[3352]["running"])
+        self.assertEqual(calls, [], "the liveness check is the FFI's too")
+        self.assertTrue(json.loads(g.Stop(lua.table_from({"product_id": 3352})))["stopped"])
+        self.assertFalse({p["product_id"]: p for p in json.loads(g.GetStatus())["products"]}[3352]["running"])
+
+        ps_ms, r2, calls, g, lua = self.launch(ffi=False)
+        self.assertTrue(any("Start-Process" in c for c in calls), "PowerShell fallback")
+        self.assertTrue({p["product_id"]: p for p in json.loads(g.GetStatus())["products"]}[3352]["running"])
+        print(f"\n  Launch (click PLAY -> backend returns): PowerShell {ps_ms:.0f} ms, CreateProcessW {ffi_ms:.1f} ms")
+        self.assertLess(ffi_ms, 50)
+        self.assertGreater(ps_ms, ffi_ms)
+
+    def test_launch_refuses_an_argument_cmd_or_powershell_would_misread(self):
+        loader = LoadsMainLua()
+        lua, g, _, bdir = loader.load(lambda c: real_exec(c), {"daemon_path": str(self.exe)})
+        self.addCleanup(loader.tearDown)
+        (bdir / "data").mkdir(exist_ok=True)
+        (bdir / "data" / "state.json").write_text(json.dumps({"products": {"720": {"installed": True, "exe": "C:\\g\\%TEMP%\\x.exe"}}}))
+        r = json.loads(g.Launch(lua.table_from({"product_id": 720})))
+        self.assertFalse(r["ok"])
+        self.assertIn("not allowed", r["error"])
+
+
 class FakeSpawns(LoadsMainLua):
     """main.lua with every command faked: Start-Process hands out PIDs FIRST_PID+1.. (a `cmd` that runs until
     killed or `self.alive` is cleared), Get-Process and taskkill act on them, `answer(cmd)` answers the rest."""
@@ -1058,7 +1291,8 @@ class FakeSpawns(LoadsMainLua):
         return self.answer(cmd)
 
     def load(self, *a, **kw):
-        lua, g, mocks, bdir = super().load(*a, **kw)
+        # Fake PIDs: process checks must go through the faked PowerShell, not the real FFI.
+        lua, g, mocks, bdir = super().load(*a, ffi=False, **kw)
         lua.globals().os.time = lambda *a: self.clock[0]
         self.lua, self.g, self.bdir = lua, g, bdir
         return lua, g, mocks, bdir
@@ -1706,7 +1940,7 @@ class Packaging(unittest.TestCase):
                 self.assertEqual(names, sorted([
                     "plugin.json", ".millennium/Dist/index.js", "daisy.ico", "bin/daisy-daemon.exe", "bin/daisy-app.exe",
                     "backend/catalog.json", "backend/daisy_cli.lua", "backend/main.lua", "backend/updater.ps1", "backend/restart_steam.cmd",
-                    "backend/runtime_setup.ps1",
+                    "backend/runtime_setup.ps1", "backend/win32.lua",
                 ]))
                 self.assertEqual(z.read("bin/daisy-daemon.exe"), b"DAEMON BUILD")
                 self.assertEqual(z.read("backend/updater.ps1"), UPDATER.read_bytes())

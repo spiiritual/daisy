@@ -197,7 +197,9 @@ async fn overlay_show_req_before_init_has_no_pid_and_works_without_a_ui() {
     game.send_raw(&unhex(SHOW_REQ)).await;
     game.expect(SHOW_RSP).await;
 
+    // The UI that connects later is told about it right after its snapshot.
     let (mut ui, _) = Ui::connect(&st).await;
+    assert_eq!(ui.event().await, DaemonEvent::OverlayShowRequested { section: 1, game_pid: None });
     let show = OverlayShowWrap { req: Some(OverlayShowReq { req_id: 983041, section: 4 }), ..Default::default() };
     game.send(&IpcReq { overlay_show: Some(show), ..Default::default() }).await;
     assert_eq!(game.recv().await, IpcRsp::overlay_show(983041));

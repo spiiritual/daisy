@@ -15,6 +15,11 @@ local fs         = require("fs")
 local json       = require("json")
 local m_logger   = require("logger")
 local cli        = require("daisy_cli")
+-- CreateProcessW / GetProcessTimes through LuaJIT's FFI when there is one; else PowerShell (see win32.lua).
+local win32 = (function()
+    local okw, m = pcall(require, "win32")
+    return okw and type(m) == "table" and m.available and m or nil
+end)()
 
 local LITE_MARKER = "UPC-LITE-MARKER-v1"
 local NO_DAEMON = "daisy-daemon not found (set daemon_path in backend/daisy.json)"
@@ -106,14 +111,31 @@ local function spawn(what, build, ...)
         warn(what .. ": no PID from Start-Process: " .. text)
         return nil, "could not start " .. what
     end
+    -- With the FFI, record the creation time exactly as the FFI check reads it (PowerShell's goes through local time).
+    local _, exact = nil, nil
+    if win32 then _, exact = win32.process_info(pid) end
     log(("%s: started, pid %d"):format(what, pid))
-    return { pid = pid, start = start, started = os.time() }
+    return { pid = pid, start = exact or start, started = os.time() }
+end
+
+--- Start `exe args...` detached with no shell at all: CreateProcessW when the FFI is there (~1 ms), else PowerShell.
+local function spawn_exe(what, exe, args, visible)
+    if win32 then
+        local pid, start = win32.spawn(exe, args, visible)
+        if pid then
+            log(("%s: started, pid %d"):format(what, pid))
+            return { pid = pid, start = start, started = os.time() }
+        end
+        log(what .. ": " .. tostring(start) .. "; starting it through PowerShell")
+    end
+    return spawn(what, cli.spawn_command, exe, args, visible)
 end
 
 --- Whether `p` ({ pid, start }) is still the process we spawned: same PID, named `name`, same start time. A PID
 --- Windows has since given to another process is dead to us and never killed.
 local function alive(p, name)
     if type(p) ~= "table" or not p.pid or type(p.start) ~= "string" or p.start == "" then return false end
+    if win32 then return win32.process_is(p.pid, name or JOB_PROCESS, p.start) end
     return cli.process_is(capture(cli.process_check_command(p.pid)), name or JOB_PROCESS, p.start)
 end
 
@@ -376,7 +398,10 @@ function Launch(args)
         -- An install of our own: daisy-daemon's registry lookup won't find it, so name the executable.
         run_args[#run_args + 1] = "--exe"; run_args[#run_args + 1] = ps.exe
     end
-    local p, e = spawn("Launch " .. id, cli.spawn_command, exe, run_args)
+    for _, a in ipairs(run_args) do
+        if not cli.cmd_arg_ok(a) then return err("Launch: argument not allowed: " .. tostring(a)) end
+    end
+    local p, e = spawn_exe("Launch " .. id, exe, run_args)
     if not p then return err(e) end
     ps.pid, ps.start, ps.started, ps.last_played = p.pid, p.start, p.started, p.started
     save_state()
@@ -723,7 +748,7 @@ function AddAccount()
     if login_alive(s.login) then return ok({ already_running = true, pid = s.login.pid }) end
     local before = {}
     for _, a in ipairs(list_accounts() or {}) do before[#before + 1] = a.profile_id end
-    local p, e = spawn("AddAccount", cli.spawn_command, exe, { "login" }, true)
+    local p, e = spawn_exe("AddAccount", exe, { "login" }, true)
     if not p then return err(e) end
     p.process, p.before = cli.process_name(exe), before
     s.login = p

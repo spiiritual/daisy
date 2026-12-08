@@ -137,6 +137,17 @@ impl From<reqwest::Error> for AuthError {
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
     async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError>;
+
+    /// The Steam sign-in without the user lookup, so a caller can run [`Self::user_details`] alongside other work
+    /// (the demux game ticket). Default: the full sign-in.
+    async fn login_steam_session(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
+        self.login_steam(steam).await
+    }
+
+    /// Email, username and country for `session` (`None`: nothing to add, or the lookup failed).
+    async fn user_details(&self, _session: &AccountSession) -> Option<UserDetails> {
+        None
+    }
 }
 
 /// Direct Ubisoft account sign-in for games not launched through Steam: the Steam sign-in's endpoint and body, with
@@ -210,7 +221,8 @@ impl LoginStep {
 }
 
 pub struct UbiServicesAuth {
-    client: reqwest::Client,
+    /// Built on first use, so creating the provider costs nothing on the launch path.
+    client: std::sync::OnceLock<reqwest::Client>,
     base_url: String,
     app_id: String,
 }
@@ -230,13 +242,36 @@ struct SessionResponse {
     client_ip_country: Option<String>,
 }
 
-#[derive(Deserialize, Default)]
+/// `GET /v3/users/{userId}`: what a session response leaves out.
+#[derive(Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
-struct UserResponse {
-    username: Option<String>,
-    name_on_platform: Option<String>,
-    email: Option<String>,
-    country: Option<String>,
+pub struct UserDetails {
+    pub username: Option<String>,
+    pub name_on_platform: Option<String>,
+    pub email: Option<String>,
+    pub country: Option<String>,
+}
+
+impl fmt::Debug for UserDetails {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserDetails").field("username", &self.username).field("email", &self.email.as_deref().map(redact)).finish()
+    }
+}
+
+impl UserDetails {
+    /// Fill `s` in: the session's own name and country win over the lookup's, the username falls back to the name.
+    pub fn apply(self, s: &mut AccountSession) {
+        if s.display_name.is_empty() {
+            s.display_name = self.name_on_platform.unwrap_or_default();
+        }
+        s.username = non_empty(self.username).unwrap_or_else(|| s.display_name.clone());
+        if let Some(email) = self.email {
+            s.email = email;
+        }
+        if let Some(country) = non_empty(self.country) {
+            s.country = country;
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -255,11 +290,11 @@ fn non_empty(s: Option<String>) -> Option<String> {
 
 impl UbiServicesAuth {
     pub fn new(base_url: impl Into<String>, app_id: impl Into<String>) -> Self {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()
-            .expect("reqwest client with rustls");
-        Self { client, base_url: base_url.into().trim_end_matches('/').to_string(), app_id: app_id.into() }
+        Self { client: Default::default(), base_url: base_url.into().trim_end_matches('/').to_string(), app_id: app_id.into() }
+    }
+
+    fn client(&self) -> &reqwest::Client {
+        self.client.get_or_init(|| reqwest::Client::builder().timeout(Duration::from_secs(20)).build().expect("reqwest client with rustls"))
     }
 
     /// Production UbiServices under Ubisoft Connect's application id, as the real launcher does.
@@ -271,7 +306,7 @@ impl UbiServicesAuth {
     /// `Ubi-2FaCode`, and body `{"rememberMe":<remember_me>}`. Neither header value ever reaches an error or a log.
     async fn post_session(&self, authorization: String, two_factor_code: Option<&str>, remember_me: bool) -> Result<SessionResponse, AuthError> {
         let mut req = self
-            .client
+            .client()
             .post(format!("{}/v3/profiles/sessions", self.base_url))
             .header("User-Agent", USER_AGENT)
             .header("Ubi-AppId", &self.app_id)
@@ -294,7 +329,7 @@ impl UbiServicesAuth {
 
     /// An authenticated `GET` on `path` (`Ubi_v1` ticket and session id).
     fn get(&self, path: &str, session_id: &str, ticket: &str) -> reqwest::RequestBuilder {
-        self.client
+        self.client()
             .get(format!("{}{path}", self.base_url))
             .header("User-Agent", USER_AGENT)
             .header("Ubi-AppId", &self.app_id)
@@ -302,39 +337,55 @@ impl UbiServicesAuth {
             .header("Authorization", format!("Ubi_v1 t={ticket}"))
     }
 
-    /// The [`AccountSession`] for a created session, with the user's email, username and country filled in when they
-    /// can be fetched (best effort: the sign-in still succeeds without them).
-    async fn account_session(&self, s: SessionResponse) -> Result<AccountSession, AuthError> {
+    /// The [`AccountSession`] for a created session, without the user lookup ([`Self::lookup_user`]).
+    fn bare_session(s: SessionResponse) -> Result<AccountSession, AuthError> {
         let (Some(ticket), Some(profile_id), Some(user_id)) = (non_empty(s.ticket), non_empty(s.profile_id), non_empty(s.user_id))
         else {
             return Err(AuthError::Http("bad session response: no ticket/profileId/userId".into()));
         };
-        let session_id = s.session_id.unwrap_or_default();
-        let user = async {
-            let rsp = self.get(&format!("/v3/users/{user_id}"), &session_id, &ticket).send().await?;
-            if !rsp.status().is_success() {
-                return Err(AuthError::HttpStatus(rsp.status().as_u16(), String::new()));
-            }
-            Ok::<UserResponse, AuthError>(rsp.json().await?)
-        };
-        let user = user.await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "UbiServices user lookup failed; using session fields only");
-            UserResponse::default()
-        });
-        let display_name = non_empty(s.name_on_platform).or(user.name_on_platform).unwrap_or_default();
+        let display_name = non_empty(s.name_on_platform).unwrap_or_default();
         Ok(AccountSession {
-            username: non_empty(user.username).unwrap_or_else(|| display_name.clone()),
-            email: user.email.unwrap_or_default(),
-            country: non_empty(user.country).or(s.client_ip_country).unwrap_or_default(),
+            username: display_name.clone(),
+            country: s.client_ip_country.unwrap_or_default(),
             display_name,
             profile_id,
             user_id,
             ticket,
-            session_id,
+            session_id: s.session_id.unwrap_or_default(),
             expiration: s.expiration,
-            game_ticket: None,
-            game_app_id: None,
+            ..Default::default()
         })
+    }
+
+    /// The user's email, username and country (best effort: the sign-in still succeeds without them).
+    async fn lookup_user(&self, s: &AccountSession) -> Option<UserDetails> {
+        let started = std::time::Instant::now();
+        let user = async {
+            let rsp = self.get(&format!("/v3/users/{}", s.user_id), &s.session_id, &s.ticket).send().await?;
+            if !rsp.status().is_success() {
+                return Err(AuthError::HttpStatus(rsp.status().as_u16(), String::new()));
+            }
+            Ok::<UserDetails, AuthError>(rsp.json().await?)
+        };
+        match user.await {
+            Ok(u) => {
+                tracing::info!(ms = started.elapsed().as_millis() as u64, "UbiServices user lookup done");
+                Some(u)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "UbiServices user lookup failed; using session fields only");
+                None
+            }
+        }
+    }
+
+    /// The full [`AccountSession`] for a created session: [`Self::bare_session`] plus the user lookup.
+    async fn account_session(&self, s: SessionResponse) -> Result<AccountSession, AuthError> {
+        let mut session = Self::bare_session(s)?;
+        if let Some(u) = self.lookup_user(&session).await {
+            u.apply(&mut session);
+        }
+        Ok(session)
     }
 
     /// Post a direct (non-Steam) session request and turn the answer into the next [`LoginStep`].
@@ -374,11 +425,23 @@ impl crate::profiles::ProfileLookup for UbiServicesAuth {
 #[async_trait]
 impl AuthProvider for UbiServicesAuth {
     async fn login_steam(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
-        let ticket = steam.ticket.as_deref().ok_or(AuthError::MissingTicket)?;
-        let s = self.post_session(format!("steam t={ticket}"), None, true).await?;
-        let session = self.account_session(s).await?;
-        tracing::info!("UbiServices Steam login succeeded");
+        let mut session = self.login_steam_session(steam).await?;
+        if let Some(u) = self.lookup_user(&session).await {
+            u.apply(&mut session);
+        }
         Ok(session)
+    }
+
+    async fn login_steam_session(&self, steam: &SteamTickets) -> Result<AccountSession, AuthError> {
+        let ticket = steam.ticket.as_deref().ok_or(AuthError::MissingTicket)?;
+        let started = std::time::Instant::now();
+        let session = Self::bare_session(self.post_session(format!("steam t={ticket}"), None, true).await?)?;
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "UbiServices Steam login succeeded");
+        Ok(session)
+    }
+
+    async fn user_details(&self, session: &AccountSession) -> Option<UserDetails> {
+        self.lookup_user(session).await
     }
 }
 
