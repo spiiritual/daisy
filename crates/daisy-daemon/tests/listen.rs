@@ -72,7 +72,7 @@ async fn every_game_pipe_can_open_a_session() {
     // uplay_api_process
     let mut api = connect(&names.api_process).await;
     send(&mut api, &ApiProcessIn { register: Some(ProcessRegIn { product_id: 1843, pid: 1, api_version: 1, unknown5: 1 }) }).await;
-    assert_eq!(recv::<ApiProcessOut>(&mut api).await, ApiProcessOut::registered());
+    assert_eq!(recv::<ApiProcessOut>(&mut api).await, ApiProcessOut::registered(OverlayInjectionMethod::Sdk));
     assert_eq!(factory.last_request().trigger, Trigger::Game);
     drop(api);
     wait_status(&ctl, "dormant", LONG).await;
@@ -562,7 +562,7 @@ async fn the_in_game_overlay_pipe_lives_only_for_the_session() {
         let mut api = connect(&names.api_process).await;
         let reg = ApiProcessIn { register: Some(ProcessRegIn { product_id: UNO, pid: round, api_version: 1, unknown5: 1 }) };
         send(&mut api, &reg).await;
-        assert_eq!(recv::<ApiProcessOut>(&mut api).await, ApiProcessOut::registered());
+        assert_eq!(recv::<ApiProcessOut>(&mut api).await, ApiProcessOut::registered(OverlayInjectionMethod::Sdk));
         let mut dll = ClientOptions::new().open(&names.overlay).expect("the overlay pipe is up before the game's InitReq");
         let (ipc, init) = game_init(&names, UNO, round).await;
         assert_eq!(init.result, 1);

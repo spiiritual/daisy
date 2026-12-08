@@ -91,7 +91,7 @@ async fn framing_rejects_oversized_and_truncated() {
 
 #[test]
 fn game_start_progress_and_result_wire_match() {
-    let frames: Vec<Vec<u8>> = GameStartOut::handshake().iter().map(|m| m.encode_to_vec()).collect();
+    let frames: Vec<Vec<u8>> = GameStartOut::handshake(OverlayInjectionMethod::Sdk).iter().map(|m| m.encode_to_vec()).collect();
     assert_eq!(frames.len(), 3);
     // 1.5.1.1 {1:3, 2:123, 3:0, 4:0, 5:0} — 18 bytes, zeros encoded explicitly.
     assert_eq!(frames[0], hex("0a10 2a0e 0a0c 0a0a 0803 107b 1800 2000 2800"));
@@ -102,6 +102,10 @@ fn game_start_progress_and_result_wire_match() {
         frames[2],
         hex("1222 0a20 0801 1000 4003 4a18 0a0a 0801 1071 1800 2001 2800 0a0a 0803 107b 1800 2000 2800")
     );
+    // StartGrantedRsp {1: overlayEnabled, 2: windowedMode, 8: overlayInjectionMethod, 9: hotkeys}: only 1 and 8 move.
+    let result = |m| GameStartOut::handshake(m)[2].encode_to_vec();
+    assert_eq!(result(OverlayInjectionMethod::Default), hex("1222 0a20 0801 1000 4002 4a18 0a0a 0801 1071 1800 2001 2800 0a0a 0803 107b 1800 2000 2800"));
+    assert_eq!(result(OverlayInjectionMethod::None), hex("1222 0a20 0800 1000 4001 4a18 0a0a 0801 1071 1800 2001 2800 0a0a 0803 107b 1800 2000 2800"));
 }
 
 #[test]
@@ -136,9 +140,11 @@ fn process_reg_roundtrip() {
     let reg = ApiProcessIn::decode(top.as_slice()).unwrap().register.unwrap();
     assert_eq!((reg.product_id, reg.pid, reg.api_version, reg.unknown5), (1843, 4242, 33556736, 1));
 
-    let out = ApiProcessOut::registered().encode_to_vec();
-    // 13 {1:1, 3:1, 4:3, 6:0} — 10 bytes as captured.
+    let out = ApiProcessOut::registered(OverlayInjectionMethod::Sdk).encode_to_vec();
+    // 13 {1:1, 3:1, 4:3, 6:0} — 10 bytes as captured: InitProcessRsp {result, overlayEnabled, overlayInjectionMethod, devmode}.
     assert_eq!(out, hex("6a08 0801 1801 2003 3000"));
+    assert_eq!(ApiProcessOut::registered(OverlayInjectionMethod::Default).encode_to_vec(), hex("6a08 0801 1801 2002 3000"));
+    assert_eq!(ApiProcessOut::registered(OverlayInjectionMethod::None).encode_to_vec(), hex("6a08 0801 1800 2001 3000"));
 }
 
 #[test]
@@ -200,13 +206,15 @@ fn ipc_init_product_overlay_store_roundtrip() {
     // 22 {1: app id} — `b2 01 26 0a 24 <36 bytes>`, as captured (38 bytes of payload).
     let app = "e3d5ea9e-50bd-43b7-88bf-39794f4e3d40";
     let with_app = InitRsp::new(Account::default(), 1843, vec![1843], "T".into()).with_app_id(Some(app)).encode_to_vec();
+    // ...then 23 {} (CrossBootInit, empty), the last field.
     let mut tail = vec![0xb2, 0x01, 0x26, 0x0a, 0x24];
     tail.extend_from_slice(app.as_bytes());
-    assert!(with_app.ends_with(&tail), "field 22 is last and laid out as captured");
+    tail.extend(hex("ba01 00"));
+    assert!(with_app.ends_with(&tail), "field 22 as captured, then 23 {{}}");
     assert_eq!(InitRsp::decode(with_app.as_slice()).unwrap().app.unwrap().app_id, app);
 
-    // 11–20 as captured, in tag order, between 9 and 22: 11 {1:0}, 12:0, 14 {1:0}, 15 {1:1,2:3},
-    // 17 {1: "<dir>/savegames/<id>/1843/"}, 19 {1:1,2:0}, 20 {2:1}.
+    // 11–20 as captured, in tag order, between 9 and 22: 11 {1:0}, 12:0, 14 {1:0}, 15 {1:1,2:3} (overlay on, SDK),
+    // 17 {1: "<dir>/savegames/<id>/1843/"}, 18 {2:1} (FriendInit: empty list, available), 19 {1:1,2:0}, 20 {2:1}.
     let path = "C:/Launcher/savegames/11111111-2222-3333-4444-555555555555/1843/";
     let full = InitRsp::new(Account::default(), 1843, vec![1843], "T".into())
         .with_savegames(Some(path.into()))
@@ -216,9 +224,12 @@ fn ipc_init_product_overlay_store_roundtrip() {
     mid.push(path.len() as u8 + 2);
     mid.extend([0x0a, path.len() as u8]);
     mid.extend_from_slice(path.as_bytes());
-    mid.extend(hex("9a01 0408 0110 00 a201 0210 01"));
+    mid.extend(hex("9201 0210 01 9a01 0408 0110 00 a201 0210 01"));
     mid.extend(&tail);
-    assert!(full.ends_with(&mid), "InitRsp 11–22 laid out as captured");
+    assert!(full.ends_with(&mid), "InitRsp 11–23 laid out as captured, plus 18 and 23");
+    // 15 follows the session's method: the game starter's injection is `15 {1:1, 2:2}`.
+    let default = InitRsp::new(Account::default(), 3352, vec![3352], "T".into()).with_overlay(OverlayInjectionMethod::Default);
+    assert!(default.encode_to_vec().windows(6).any(|w| w == hex("7a04 0801 1002").as_slice()));
     assert_eq!(InitRsp::decode(full.as_slice()).unwrap().savegames.unwrap().path, path);
     // Without a path, 17 is simply absent.
     assert!(!with_app.windows(2).any(|w| w == [0x8a, 0x01]));

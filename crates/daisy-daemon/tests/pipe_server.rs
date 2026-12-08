@@ -191,15 +191,25 @@ fn game_start_without_steam(product: Option<u32>) -> GameStartIn {
     req
 }
 
+/// The overlay injection method a test server (no cached configurations) grants `req`: the SDK for a Steam launch
+/// or Siege, the game starter's own injection (`Default`) for a Steam-less UNO launch.
+fn expected_overlay(req: &GameStartIn) -> OverlayInjectionMethod {
+    let info = req.info().unwrap();
+    match (info.steam.is_some(), info.product_id) {
+        (false, Some(UNO)) => OverlayInjectionMethod::Default,
+        _ => OverlayInjectionMethod::Sdk,
+    }
+}
+
 /// Send `req` on `game_start` and check the full progress + result handshake comes back.
 async fn game_start(names: &PipeNames, req: &GameStartIn) {
     let mut gs = connect(&names.game_start).await;
     send(&mut gs, req).await;
-    expect_handshake(&mut gs).await;
+    expect_handshake(&mut gs, expected_overlay(req)).await;
 }
 
-async fn expect_handshake(gs: &mut NamedPipeClient) {
-    for expected in GameStartOut::handshake() {
+async fn expect_handshake(gs: &mut NamedPipeClient, overlay: OverlayInjectionMethod) {
+    for expected in GameStartOut::handshake(overlay) {
         assert_eq!(recv::<GameStartOut>(gs).await, expected, "the normal progress + result frames");
     }
 }
@@ -213,7 +223,7 @@ async fn do_stage(names: &PipeNames, pid: u32) {
     let mut api = connect(&names.api_process).await;
     send(&mut api, &ApiProcessIn { register: Some(ProcessRegIn { product_id: 1843, pid, api_version: 33556736, unknown5: 1 }) }).await;
     let out: ApiProcessOut = recv(&mut api).await;
-    assert_eq!(out, ApiProcessOut::registered());
+    assert_eq!(out, ApiProcessOut::registered(OverlayInjectionMethod::Sdk), "Siege on Steam: its SDK loads the overlay");
 
     let mut ipc = connect(&names.ipc).await;
     send(&mut ipc, &IpcReq { init: Some(InitReq { product_id: 1843, pid, api_version: 33556736, ..Default::default() }), ..Default::default() }).await;
@@ -358,9 +368,9 @@ async fn aux_pipe_answers_unos_init_request() {
 async fn game_start_handshake_survives_undecodable_request() {
     let s = start(Duration::ZERO);
     let mut gs = connect(&s.names.game_start).await;
-    // Not protobuf at all: the launcher must still get its handshake.
+    // Not protobuf at all: the launcher must still get its handshake (and nothing is injected on a guess).
     send_raw(&mut gs, &[0xff, 0xff, 0xff]).await;
-    expect_handshake(&mut gs).await;
+    expect_handshake(&mut gs, OverlayInjectionMethod::Sdk).await;
     assert!(s.auth.calls.lock().unwrap().is_empty(), "no tickets, no login");
     s.stop.send(true).unwrap();
 }
@@ -413,8 +423,10 @@ async fn init_sends_and_creates_the_savegame_directory_only_with_a_launcher_dir(
     let want = format!("{}/savegames/prof-1/1843/", launcher.path().to_string_lossy().replace('\\', "/"));
     assert_eq!(init.savegames.unwrap().path, want);
     assert!(launcher.path().join("savegames").join("prof-1").join("1843").is_dir(), "created before replying");
-    // The captured 11–20 settings ride along.
-    assert_eq!(init.unknown15, Some(InitInts::new(Some(1), Some(3))));
+    // The captured 11–20 settings ride along: 15 is the overlay (on, SDK: Siege's Steam launch).
+    assert_eq!(init.overlay, Some(InitInts::new(Some(1), Some(3))));
+    assert_eq!(init.friend_init, Some(FriendInit { friend_list: vec![], is_available: Some(true) }));
+    assert_eq!(init.cross_boot_init, Some(CrossBootInit {}));
     s.stop.send(true).unwrap();
 
     let s = start(Duration::ZERO);
@@ -748,5 +760,63 @@ async fn an_overlay_request_made_before_the_ui_runs_reaches_it_when_it_connects(
     assert!(matches!(next_event(&mut lines).await, DaemonEvent::Snapshot { .. }));
     assert_eq!(next_event(&mut lines).await, DaemonEvent::OverlayShowRequested { section: 3, game_pid: Some(4242) });
     assert!(!s.state.overlay_show_pending(), "delivered once");
+    s.stop.send(true).unwrap();
+}
+
+async fn register(names: &PipeNames, product_id: u32, pid: u32) -> ProcessRegOut {
+    let mut api = connect(&names.api_process).await;
+    send(&mut api, &ApiProcessIn { register: Some(ProcessRegIn { product_id, pid, api_version: 1, unknown5: 1 }) }).await;
+    recv::<ApiProcessOut>(&mut api).await.registered.expect("InitProcessRsp")
+}
+
+/// UNO through `run` (no Steam, its configuration not seen yet): Ubisoft's game starter loads the overlay into the new
+/// process (`Default`), and the process registration and `InitRsp` say the same, so the SDK doesn't load it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_launch_of_uno_has_the_game_starter_load_the_overlay() {
+    let s = start_custom(UNO, |st| st.with_session(direct_session("T")));
+    game_start(&s.names, &game_start_without_steam(Some(UNO))).await; // checks StartGrantedRsp {1: 1, 8: 2}
+    let reg = register(&s.names, UNO, 7).await;
+    assert_eq!((reg.result, reg.overlay_enabled, reg.overlay_injection_method, reg.devmode), (1, 1, 2, 0));
+    let (_ipc, init) = connect_init(&s.names, UNO, 7).await;
+    assert_eq!(init.overlay, Some(InitInts::new(Some(1), Some(2))));
+    assert_eq!(s.state.overlay_injection(), OverlayInjectionMethod::Default);
+    s.stop.send(true).unwrap();
+}
+
+/// A game that connects without asking the game starter: nothing loaded the overlay into it, so its SDK must.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_game_that_skipped_the_game_starter_gets_the_sdk() {
+    let s = start_custom(UNO, |st| st.with_session(direct_session("T")));
+    assert_eq!(register(&s.names, UNO, 7).await.overlay_injection_method, 3);
+    let (_ipc, init) = connect_init(&s.names, UNO, 7).await;
+    assert_eq!(init.overlay, Some(InitInts::new(Some(1), Some(3))));
+    s.stop.send(true).unwrap();
+}
+
+/// What the product's configuration said (kept from an earlier ownership list) beats the fallback: here UNO's says
+/// `sdk` and Siege's (on Steam, normally `sdk`) says nothing, i.e. `Default`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_products_configuration_decides_the_method() {
+    use daisy_daemon::dmx::{OwnedGame, OwnedGames};
+    use daisy_daemon::overlay_method::OverlayMethodCache;
+    let dir = tempfile::tempdir().unwrap();
+    let cache = OverlayMethodCache::in_dir(dir.path());
+    let game = |id: u32, cfg: &str| OwnedGame { product_id: Some(id), configuration: Some(cfg.as_bytes().to_vec()), ..Default::default() };
+    let configs = [game(UNO, "root:\n  overlay_injection_method: sdk\n"), game(SIEGE_PRODUCT_ID, "root:\n  name: l1\n")];
+    cache.record(&OwnedGames { games: configs.to_vec() }).unwrap();
+
+    let c = cache.clone();
+    let s = start_custom(UNO, move |st| st.with_session(direct_session("T")).with_overlay_methods(c));
+    let mut gs = connect(&s.names.game_start).await;
+    send(&mut gs, &game_start_without_steam(Some(UNO))).await;
+    expect_handshake(&mut gs, OverlayInjectionMethod::Sdk).await;
+    assert_eq!(register(&s.names, UNO, 7).await.overlay_injection_method, 3);
+    s.stop.send(true).unwrap();
+
+    let s = start_custom(SIEGE_PRODUCT_ID, move |st| st.with_overlay_methods(cache));
+    let mut gs = connect(&s.names.game_start).await;
+    send(&mut gs, &game_start_in()).await;
+    expect_handshake(&mut gs, OverlayInjectionMethod::Default).await;
+    assert_eq!(register(&s.names, SIEGE_PRODUCT_ID, 7).await.overlay_injection_method, 2);
     s.stop.send(true).unwrap();
 }

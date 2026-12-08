@@ -6,6 +6,8 @@ use std::fmt;
 
 use prost::Message;
 
+pub use crate::overlay_method::OverlayInjectionMethod;
+
 /// Rainbow Six Siege (Steam) product id.
 pub const SIEGE_PRODUCT_ID: u32 = 1843;
 
@@ -202,15 +204,17 @@ pub struct GameStartResultWrap {
     pub result: Option<GameStartResultOut>,
 }
 
-/// `2.1 {1: 1, 2: 0, 8: 3, 9: {1: [steps]}}`
+/// `2.1 {1: 1, 2: 0, 8: method, 9: {1: [steps]}}`: `game_starter.proto`'s `StartGrantedRsp {1: overlayEnabled,
+/// 2: windowedMode, 8: overlayInjectionMethod, 9: hotkeys}` (field names from `UbisoftGameLauncher64.exe`'s descriptor).
 #[derive(Clone, PartialEq, Message)]
 pub struct GameStartResultOut {
     #[prost(uint32, required, tag = "1")]
     pub result: u32,
     #[prost(uint32, required, tag = "2")]
     pub error: u32,
+    /// [`OverlayInjectionMethod::wire`]: `2` makes the game starter load the overlay into the new process.
     #[prost(uint32, required, tag = "8")]
-    pub unknown8: u32,
+    pub overlay_injection_method: u32,
     #[prost(message, optional, tag = "9")]
     pub steps: Option<GameStartStepList>,
 }
@@ -231,14 +235,14 @@ impl GameStartOut {
         }
     }
 
-    pub fn result(steps: Vec<GameStartStep>) -> Self {
+    pub fn result(steps: Vec<GameStartStep>, overlay: OverlayInjectionMethod) -> Self {
         Self {
             push: None,
             result: Some(GameStartResultWrap {
                 result: Some(GameStartResultOut {
-                    result: 1,
+                    result: u32::from(overlay.enabled()),
                     error: 0,
-                    unknown8: 3,
+                    overlay_injection_method: overlay.wire(),
                     steps: Some(GameStartStepList { steps }),
                 }),
             }),
@@ -246,10 +250,10 @@ impl GameStartOut {
     }
 
     /// The three frames the real launcher sends after a successful start, in order.
-    pub fn handshake() -> Vec<Self> {
+    pub fn handshake(overlay: OverlayInjectionMethod) -> Vec<Self> {
         let a = GameStartStep::new(3, 123, 0);
         let b = GameStartStep::new(1, 113, 1);
-        vec![Self::progress(a.clone()), Self::progress(b.clone()), Self::result(vec![b, a])]
+        vec![Self::progress(a.clone()), Self::progress(b.clone()), Self::result(vec![b, a], overlay)]
     }
 }
 
@@ -280,22 +284,31 @@ pub struct ApiProcessOut {
     pub registered: Option<ProcessRegOut>,
 }
 
-/// `13 {1: 1, 3: 1, 4: 3, 6: 0}`
+/// `13 {1: 1, 3: 1, 4: method, 6: 0}`: `UplayDll.proto`'s `InitProcessRsp {1: result, 3: overlayEnabled,
+/// 4: overlayInjectionMethod, 6: devmode}`.
 #[derive(Clone, PartialEq, Message)]
 pub struct ProcessRegOut {
     #[prost(uint32, required, tag = "1")]
     pub result: u32,
     #[prost(uint32, required, tag = "3")]
-    pub unknown3: u32,
+    pub overlay_enabled: u32,
+    /// [`OverlayInjectionMethod::wire`].
     #[prost(uint32, required, tag = "4")]
-    pub unknown4: u32,
+    pub overlay_injection_method: u32,
     #[prost(uint32, required, tag = "6")]
-    pub unknown6: u32,
+    pub devmode: u32,
 }
 
 impl ApiProcessOut {
-    pub fn registered() -> Self {
-        Self { registered: Some(ProcessRegOut { result: 1, unknown3: 1, unknown4: 3, unknown6: 0 }) }
+    pub fn registered(overlay: OverlayInjectionMethod) -> Self {
+        Self {
+            registered: Some(ProcessRegOut {
+                result: 1,
+                overlay_enabled: u32::from(overlay.enabled()),
+                overlay_injection_method: overlay.wire(),
+                devmode: 0,
+            }),
+        }
     }
 }
 
@@ -471,12 +484,16 @@ pub struct InitRsp {
     /// `14 {1: 0}` (meaning unknown).
     #[prost(message, optional, tag = "14")]
     pub unknown14: Option<InitInts>,
-    /// `15 {1: 1, 2: 3}` (meaning unknown).
+    /// `15 {1: enabled, 2: injection method}`: `Overlay {enabled, injectionMethod}` ([`OverlayInjectionMethod`]).
     #[prost(message, optional, tag = "15")]
-    pub unknown15: Option<InitInts>,
+    pub overlay: Option<InitInts>,
     /// `17 {1: "<launcher dir>/savegames/<Account.1>/<product id>/"}`: where the game keeps its saves.
     #[prost(message, optional, tag = "17")]
     pub savegames: Option<InitSavegames>,
+    /// `18 {2: 1}`: `FriendInit {1: friendList, 2: isAvailable}`. The SDK logs an error without it; the list is empty
+    /// (the game asks for friends itself once `friends_service` is up, after `InitReq`).
+    #[prost(message, optional, tag = "18")]
+    pub friend_init: Option<FriendInit>,
     /// `19 {1: 1, 2: 0}` (meaning unknown).
     #[prost(message, optional, tag = "19")]
     pub unknown19: Option<InitInts>,
@@ -486,7 +503,23 @@ pub struct InitRsp {
     /// `22 {1: <the game's UbiServices application id>}`.
     #[prost(message, optional, tag = "22")]
     pub app: Option<InitApp>,
+    /// `23 {}`: `CrossBootInit {1: launchParams}`, empty (the SDK logs an error without it).
+    #[prost(message, optional, tag = "23")]
+    pub cross_boot_init: Option<CrossBootInit>,
 }
+
+/// `InitRsp.18`.
+#[derive(Clone, PartialEq, Message)]
+pub struct FriendInit {
+    #[prost(string, repeated, tag = "1")]
+    pub friend_list: Vec<String>,
+    #[prost(bool, optional, tag = "2")]
+    pub is_available: Option<bool>,
+}
+
+/// `InitRsp.23` (no launch parameters: no cross-boot).
+#[derive(Clone, PartialEq, Message)]
+pub struct CrossBootInit {}
 
 /// `InitRsp.22`.
 #[derive(Clone, PartialEq, Message)]
@@ -545,12 +578,24 @@ impl InitRsp {
             unknown11: Some(InitInts::new(Some(0), None)),
             unknown12: Some(0),
             unknown14: Some(InitInts::new(Some(0), None)),
-            unknown15: Some(InitInts::new(Some(1), Some(3))),
+            overlay: Some(Self::overlay_ints(OverlayInjectionMethod::Sdk)),
             savegames: None,
+            friend_init: Some(FriendInit { friend_list: Vec::new(), is_available: Some(true) }),
             unknown19: Some(InitInts::new(Some(1), Some(0))),
             unknown20: Some(InitInts::new(None, Some(1))),
             app: None,
+            cross_boot_init: Some(CrossBootInit {}),
         }
+    }
+
+    fn overlay_ints(m: OverlayInjectionMethod) -> InitInts {
+        InitInts::new(Some(u32::from(m.enabled())), Some(m.wire()))
+    }
+
+    /// Sets `15 {1: enabled, 2: method}` (the same method the game starter and process registration were told).
+    pub fn with_overlay(mut self, m: OverlayInjectionMethod) -> Self {
+        self.overlay = Some(Self::overlay_ints(m));
+        self
     }
 
     /// Adds `22 {1: app_id}` (the real launcher sends the game's UbiServices application id there).

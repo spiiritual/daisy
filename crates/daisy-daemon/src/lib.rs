@@ -30,6 +30,7 @@ pub mod listen;
 pub mod manifest;
 pub mod notifications;
 pub mod overlay;
+pub mod overlay_method;
 pub mod overlay_proto;
 #[cfg(windows)]
 pub mod overlay_spawn;

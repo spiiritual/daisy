@@ -24,7 +24,8 @@ use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, ListenArgs, 
 use daisy_daemon::listen;
 use daisy_daemon::commands::{self, CommandError, InstallOutcome};
 use daisy_daemon::console::{ensure_console, StdioPrompter};
-use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider, OwnershipObserver, WarmDemux};
+use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGames, OwnedGamesProvider, OwnershipObserver, WarmDemux};
+use daisy_daemon::overlay_method::OverlayMethodCache;
 use daisy_daemon::launch_cache::{self, SessionCache, TokenCache};
 use daisy_daemon::events::{ErrorInfo, Event, EventSink, NdjsonSink, TextSink};
 use daisy_daemon::friends::{self, DmxFriendsProvider};
@@ -122,13 +123,13 @@ fn dmx_from_env() -> Option<DmxClient> {
 
 /// Demux for one launch, if enabled: the game-ticket fetch (`InitRsp.8`) leaves its connection open for Denuvo.
 fn warm_demux() -> Option<Arc<WarmDemux>> {
-    dmx_from_env().map(|c| Arc::new(WarmDemux::new(c)))
+    dmx_from_env().map(|c| Arc::new(recording_overlay_methods(WarmDemux::new(c))))
 }
 
 /// [`warm_demux`] for a launch signed in with one of the stored `accounts`: what demux says such an account owns is
 /// kept in the ownership cache (written then, during the launch; never by an idle listener).
 fn warm_demux_recording(accounts: &[StoredAccount]) -> Option<Arc<WarmDemux>> {
-    let demux = WarmDemux::new(dmx_from_env()?);
+    let demux = recording_overlay_methods(WarmDemux::new(dmx_from_env()?));
     let Some(cache) = daisy_daemon::data_dir().map(|d| OwnershipCache::in_dir(&d)) else { return Some(Arc::new(demux)) };
     let stored: Vec<String> = accounts.iter().map(|a| a.profile_id.clone()).collect();
     let observe: OwnershipObserver = Arc::new(move |profile: &str, products: &[u32]| {
@@ -281,12 +282,47 @@ fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<P
         Some("off") => tracing::warn!("Club disabled (DAISY_CLUB / UPC_LITE_CLUB = off)"),
         _ => state = state.with_club(Arc::new(club::UbiClub::new(web))),
     }
+    if let Some(cache) = overlay_methods() {
+        state = state.with_overlay_methods(cache);
+    }
     match launcher_dir {
         Some(dir) => state.with_launcher_dir(dir),
         None => {
             tracing::warn!("cannot locate daisy-daemon's directory; the game gets no savegame directory");
             state
         }
+    }
+}
+
+/// `<data dir>\overlay-injection.json`: what product configurations say about loading the in-game overlay.
+fn overlay_methods() -> Option<OverlayMethodCache> {
+    daisy_daemon::data_dir().map(|d| OverlayMethodCache::in_dir(&d))
+}
+
+/// Keep what each ownership list `demux` reads says about the overlay (during a launch only, like ownership).
+fn recording_overlay_methods(demux: WarmDemux) -> WarmDemux {
+    let Some(cache) = overlay_methods() else { return demux };
+    demux.with_owned_games_observer(Arc::new(move |games: &OwnedGames| {
+        if let Err(e) = cache.record(games) {
+            tracing::warn!(error = %e, "cannot update the overlay injection cache");
+        }
+    }))
+}
+
+/// `library`'s ownership lists, also kept in the overlay injection cache (so the first launch already knows).
+struct RecordingOwnedGames<'a> {
+    inner: &'a dyn OwnedGamesProvider,
+    cache: Option<OverlayMethodCache>,
+}
+
+#[async_trait::async_trait]
+impl OwnedGamesProvider for RecordingOwnedGames<'_> {
+    async fn owned_games(&self, session: &daisy_daemon::auth::AccountSession) -> Result<OwnedGames, daisy_daemon::dmx::DmxError> {
+        let list = self.inner.owned_games(session).await?;
+        if let Some(Err(e)) = self.cache.as_ref().map(|c| c.record(&list)) {
+            tracing::warn!(error = %e, "library: cannot update the overlay injection cache");
+        }
+        Ok(list)
     }
 }
 
@@ -1188,7 +1224,8 @@ fn direct(cmd: Command) -> ExitCode {
             let Some(store) = account_store() else { return ExitCode::FAILURE };
             let auth = ubiservices(0);
             let dmx = dmx_from_env();
-            let provider = dmx.as_ref().map(|d| d as &dyn OwnedGamesProvider);
+            let recording = dmx.as_ref().map(|d| RecordingOwnedGames { inner: d, cache: overlay_methods() });
+            let provider = recording.as_ref().map(|d| d as &dyn OwnedGamesProvider);
             let ownership = daisy_daemon::data_dir().map(|d| OwnershipCache::in_dir(&d));
             let r = block_on(commands::library(
                 &store,

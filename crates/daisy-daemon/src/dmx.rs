@@ -1238,8 +1238,13 @@ impl DmxSession {
     /// The products the account owns, from `ownership_service`'s `InitializeRsp` if it has been initialized and its
     /// list decoded (no network).
     pub fn owned_product_ids(&self) -> Option<Vec<u32>> {
+        self.listed_games().map(OwnedGames::owned_product_ids)
+    }
+
+    /// The ownership list `ownership_service` already sent (if it initialized successfully); no request.
+    pub fn listed_games(&self) -> Option<&OwnedGames> {
         let o = self.ownership.as_ref().filter(|o| o.init_result == Some(1))?;
-        o.owned.as_ref().map(OwnedGames::owned_product_ids)
+        o.owned.as_ref()
     }
 
     /// Denuvo's game token for `request_token`: an ownership token, then `denuvo_service` (opened once).
@@ -1321,19 +1326,29 @@ pub struct WarmDemux {
     client: DmxClient,
     parked: tokio::sync::Mutex<Option<(DmxSession, std::time::Instant)>>,
     observer: Option<OwnershipObserver>,
+    games_observer: Option<OwnedGamesObserver>,
 }
 
 /// Told an account's owned products (profile id, sorted product ids) whenever a game-ticket exchange has read them.
 pub type OwnershipObserver = Arc<dyn Fn(&str, &[u32]) + Send + Sync>;
 
+/// Told the whole ownership list (configurations included) whenever a game-ticket exchange has read it.
+pub type OwnedGamesObserver = Arc<dyn Fn(&OwnedGames) + Send + Sync>;
+
 impl WarmDemux {
     pub fn new(client: DmxClient) -> Self {
-        Self { client, parked: tokio::sync::Mutex::new(None), observer: None }
+        Self { client, parked: tokio::sync::Mutex::new(None), observer: None, games_observer: None }
     }
 
     /// Report each signed-in account's owned products to `f` (once per game-ticket exchange, ticket or not).
     pub fn with_ownership_observer(mut self, f: OwnershipObserver) -> Self {
         self.observer = Some(f);
+        self
+    }
+
+    /// Hand each ownership list read during a game-ticket exchange to `f` (e.g. the overlay injection cache).
+    pub fn with_owned_games_observer(mut self, f: OwnedGamesObserver) -> Self {
+        self.games_observer = Some(f);
         self
     }
 
@@ -1407,6 +1422,9 @@ impl GameTicketProvider for WarmDemux {
             .unwrap_or_else(|_| Err(DmxError::TimedOut(s.progress.last())));
         if let (Some(observe), Some(owned)) = (&self.observer, s.owned_product_ids()) {
             observe(&session.profile_id, &owned);
+        }
+        if let (Some(observe), Some(games)) = (&self.games_observer, s.listed_games()) {
+            observe(games);
         }
         match r {
             Ok(_) => self.park(s).await,

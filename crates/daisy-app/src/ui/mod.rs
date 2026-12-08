@@ -135,9 +135,9 @@ pub struct Overlay {
     /// The model's `chat_rev` / `club_rev` last shown.
     chat_rev: u64,
     club_rev: u64,
-    /// Channels whose messages were asked for (once per overlay open), and the thread the composer is set up for.
+    /// Channels whose messages were asked for (once per overlay open), and the composer's current placeholder.
     chat_requested: HashSet<String>,
-    composer_for: String,
+    composer_placeholder: String,
     /// The user picked a presence in this run: from then on it is ours, not the daemon's snapshot.
     presence_picked: bool,
     /// Where settings are saved, and what was last written (or loaded), so unchanged settings aren't rewritten.
@@ -205,12 +205,11 @@ impl Overlay {
             ui.set_active_hotkey(h.clone());
         }
         let last_saved = opts.store.as_ref().map(|_| Persisted::capture(&ui));
-        let first_thread = ui.data.threads.first().map(|t| t.name.clone()).unwrap_or_default();
-        let first_thread_id = ui.active_thread.clone();
+        let composer_placeholder = ui.composer_placeholder();
         let inputs = Inputs {
             friend_search: cx.new(|cx| TextInput::new("Search friends", cx)),
             add_friend: cx.new(|cx| TextInput::new("Add friend by Ubisoft name…", cx)),
-            composer: cx.new(|cx| TextInput::new(format!("Message {first_thread}"), cx)),
+            composer: cx.new(|cx| TextInput::new(composer_placeholder.clone(), cx)),
             picker_search: cx.new(|cx| TextInput::new("Search friends", cx)),
         };
         let search = |this: &mut Self, _: &Entity<TextInput>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>| {
@@ -276,7 +275,7 @@ impl Overlay {
             chat_rev: 0,
             club_rev: 0,
             chat_requested: HashSet::new(),
-            composer_for: first_thread_id,
+            composer_placeholder,
             presence_picked: false,
             store: opts.store.clone(),
             last_saved,
@@ -638,10 +637,11 @@ impl Overlay {
     /// and keep the composer's placeholder on its name.
     fn sync_chat_view(&mut self, cx: &mut Context<Self>) {
         let id = self.ui.active_thread.clone();
-        if self.composer_for != id {
-            let name = self.ui.data.thread(&id).map(|t| t.name.clone()).unwrap_or_default();
-            self.inputs.composer.update(cx, |i, cx| i.set_placeholder(format!("Message {name}"), cx));
-            self.composer_for = id.clone();
+        // By text, not thread id: a DM's name can arrive after the thread does (the friends list loads later).
+        let placeholder = self.ui.composer_placeholder();
+        if self.composer_placeholder != placeholder {
+            self.inputs.composer.update(cx, |i, cx| i.set_placeholder(placeholder.clone(), cx));
+            self.composer_placeholder = placeholder;
         }
         if self.preview || !self.model.open || !self.ui.layout.is_open(Panel::Chat) || id.is_empty() {
             return;

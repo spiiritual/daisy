@@ -30,7 +30,7 @@ pub fn parse_steam_id(s: &str) -> Result<String, String> {
     }
 }
 
-fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, AccountError> {
+pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, AccountError> {
     match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| AccountError::Corrupt(format!("{}: {e}", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
@@ -40,7 +40,7 @@ fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, AccountErr
 
 /// Write atomically (a temp file of this process's own, then a rename), so a crash or a concurrent writer never
 /// leaves half a file.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), AccountError> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), AccountError> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

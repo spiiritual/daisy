@@ -268,7 +268,7 @@ mod tests {
         let reg = ApiProcessIn { register: Some(ProcessRegIn { product_id: 1843, pid: 1, api_version: 1, unknown5: 1 }) };
         write_frame(&mut c, &reg.encode_to_vec()).await.unwrap();
         let f = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut c)).await.expect("served").unwrap().unwrap();
-        assert_eq!(ApiProcessOut::decode(f.as_slice()).unwrap(), ApiProcessOut::registered());
+        assert_eq!(ApiProcessOut::decode(f.as_slice()).unwrap(), ApiProcessOut::registered(crate::proto::OverlayInjectionMethod::Sdk));
     }
 
     #[tokio::test(flavor = "multi_thread")]

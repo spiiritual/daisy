@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,6 +19,7 @@ use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::friends::FriendsState;
 use crate::overlay::{OverlayCommand, OverlayRegistry};
+use crate::overlay_method::{self, OverlayMethodCache};
 use crate::profiles::ProfileLookup;
 use crate::proto::*;
 use crate::social::SocialState;
@@ -94,6 +95,11 @@ pub struct AppState {
     overlay_open: Mutex<bool>,
     /// `overlay64.dll` connections and their in-game surfaces (`crate::overlay`).
     overlays: OverlayRegistry,
+    /// What product configurations said about the overlay ([`crate::overlay_method`]).
+    overlay_methods: Option<OverlayMethodCache>,
+    /// This session's overlay injection method: decided once (at `game_start`, or when a game connects without one)
+    /// so the game starter, the process registration and `InitRsp` all say the same.
+    overlay_injection: OnceLock<OverlayInjectionMethod>,
     /// An `OverlayShowReq` that came while no UI was connected, and when: the next UI to connect within
     /// [`PENDING_SHOW_TTL`] gets it.
     pending_show: Mutex<Option<(Instant, DaemonEvent)>>,
@@ -171,6 +177,8 @@ impl AppState {
             next_conn_id: AtomicU64::new(1),
             overlay_open: Mutex::new(false),
             overlays: OverlayRegistry::default(),
+            overlay_methods: None,
+            overlay_injection: OnceLock::new(),
             pending_show: Mutex::new(None),
             events: broadcast::channel(EVENT_BUFFER).0,
             control_clients: Mutex::new(0),
@@ -212,6 +220,33 @@ impl AppState {
 
     pub fn product_id(&self) -> u32 {
         self.product_id
+    }
+
+    /// Read what product configurations said about the overlay from `cache` (when the game starter asks).
+    pub fn with_overlay_methods(mut self, cache: OverlayMethodCache) -> Self {
+        self.overlay_methods = Some(cache);
+        self
+    }
+
+    /// The overlay injection method for a launch through the game starter (`game_start`), decided once per session:
+    /// the product's configuration as last seen, else [`overlay_method::fallback`].
+    pub fn overlay_injection_for_start(&self, product_id: u32, steam_mode: bool) -> OverlayInjectionMethod {
+        *self.overlay_injection.get_or_init(|| {
+            let known = self.overlay_methods.as_ref().and_then(|c| c.get(product_id));
+            let (method, source) = overlay_method::choose(known, product_id, steam_mode);
+            tracing::info!(product_id, steam_mode, ?method, ?source, "overlay injection method");
+            method
+        })
+    }
+
+    /// The method this session's game was started with. A game that connects without having asked the game starter
+    /// gets `SDK`: nothing loaded the overlay into it, so only its SDK can.
+    pub fn overlay_injection(&self) -> OverlayInjectionMethod {
+        *self.overlay_injection.get_or_init(|| {
+            let source = overlay_method::MethodSource::NoGameStarter;
+            tracing::info!(product_id = self.product_id, method = ?OverlayInjectionMethod::Sdk, ?source, "overlay injection method");
+            OverlayInjectionMethod::Sdk
+        })
     }
 
     /// Look players up by name with `p` ("Add friend").
@@ -706,9 +741,17 @@ where
 {
     let (mut r, mut w) = tokio::io::split(stream);
     while let Some(frame) = read_frame(&mut r).await? {
-        // The handshake reply is constant: a field we can't parse must never block the launch.
+        // The handshake reply is fixed but for the overlay method: a field we can't parse must never block the launch.
         state.game_start_seen.store(true, Ordering::SeqCst);
-        match GameStartIn::decode(frame.as_slice()).ok().and_then(|m| m.info().cloned()) {
+        let info = GameStartIn::decode(frame.as_slice()).ok().and_then(|m| m.info().cloned());
+        // Decided before anything else (a small local read, no network): the starter loads the overlay, or not,
+        // while it creates the game process right after this answer.
+        let overlay = match &info {
+            Some(i) => state.overlay_injection_for_start(i.product_id.filter(|&p| p != 0).unwrap_or(state.product_id), i.steam.is_some()),
+            // Unreadable: the configuration's word if known, else the SDK (never inject on a guess).
+            None => state.overlay_injection_for_start(state.product_id, true),
+        };
+        match info {
             Some(info) => {
                 tracing::info!(
                     launcher_build = ?info.launcher_build,
@@ -744,7 +787,7 @@ where
             }
             None => log_unknown("game_start", &frame),
         }
-        for out in GameStartOut::handshake() {
+        for out in GameStartOut::handshake(overlay) {
             write_frame(&mut w, &out.encode_to_vec()).await?;
         }
         // Only now may the game starter create the game process (it waits on `-gamelauncher_wait_handle`).
@@ -777,7 +820,7 @@ where
             // changed shape, rather than leave the game waiting.
             Err(_) => log_unknown("uplay_api_process", &frame),
         }
-        write_frame(&mut w, &ApiProcessOut::registered().encode_to_vec()).await?;
+        write_frame(&mut w, &ApiProcessOut::registered(state.overlay_injection()).encode_to_vec()).await?;
     }
     Ok(())
 }
@@ -883,7 +926,8 @@ where
             let savegames = state.prepare_savegames(&account.profile_id).await;
             let rsp = InitRsp::new(account, state.product_id, vec![state.product_id], ticket)
                 .with_app_id(app_id.as_deref())
-                .with_savegames(savegames);
+                .with_savegames(savegames)
+                .with_overlay(state.overlay_injection());
             reply(&w, &IpcRsp::init(rsp)).await?;
             state.mark_ipc_ready(conn.id);
         } else if let Some(p) = req.product {

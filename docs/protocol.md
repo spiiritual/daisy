@@ -529,9 +529,20 @@ taken) or its accept loop fails, that is logged and the game pipes keep running 
 
 ## In-game surface (`uplay_overlay_ipc_pipe_`)
 `crates/daisy-daemon/src/overlay.rs`, `overlay_proto.rs` (package `mg.protocol.overlay`, field numbers read from the
-installed `overlay64.dll`'s embedded descriptor). The game's `uplay_r2*.dll` loads Ubisoft's signed `overlay64.dll`
-(32-bit games: `overlay.dll`), presumably from the launcher's `InstallDir` (not yet confirmed; without it the SDK logs
-"cannot load overlay DLL" and the game runs without one); the DLL hooks the game's own swap chain and composites
+installed `overlay64.dll`'s embedded descriptor). Ubisoft's signed `overlay64.dll` (32-bit games: `overlay.dll`) gets
+into the game one of two ways, `OverlayInjectionMethod` (`crates/daisy-daemon/src/overlay_method.rs`), sent in
+`StartGrantedRsp.8`, `InitProcessRsp.4` and `InitRsp.15.2`:
+- `SDK` (3): the game's `uplay_r2*.dll` loads it inside `UPC_Init`. The DLL hooks swap chain *creation*, so this only
+  works for games that initialize the SDK before creating their device (Siege); a Unity game like UNO connects and
+  never sends `StartReq`.
+- `Default` (2): Ubisoft's signed game starter (`UbisoftGameLauncher(64).exe`) loads it into the suspended game process
+  it is creating. Daisy loads nothing into the game itself.
+
+The method follows Ubisoft Connect: the product configuration's `overlay_injection_method:` (six of 413 configurations
+have it, all `sdk`, Siege among them), else `Default`. Configurations are kept in `<data dir>\overlay-injection.json`
+from each ownership list (launches and `library`), since `StartGrantedRsp` can't wait for demux; a product not seen yet
+gets `SDK` on Steam or if it is a known `sdk` product, else `Default`. A game that never asked the game starter gets
+`SDK`. The DLL hooks the game's own swap chain and composites
 a BGRA buffer daisy-daemon shares with it. Daisy injects nothing: `daisy-app` draws into that buffer, the game draws
 it, so it shows inside exclusive-fullscreen games without minimizing them or taking focus.
 

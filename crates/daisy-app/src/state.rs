@@ -123,6 +123,23 @@ pub fn clamp(pos: Vec2, size: (f32, f32), vp: (f32, f32), min_top: f32) -> Vec2 
     Vec2::new(x.round(), y.round())
 }
 
+/// The area two rects share.
+fn overlap(a: Rect, b: Rect) -> f32 {
+    let w = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
+    let h = (a.bottom().min(b.bottom()) - a.y.max(b.y)).max(0.0);
+    w * h
+}
+
+/// Sorted, de-duplicated positions from `lo` to `hi` (at least `lo`): every 8px, both ends, and the `extra` in range.
+fn candidates(lo: f32, hi: f32, extra: impl Iterator<Item = f32>) -> Vec<f32> {
+    let hi = hi.max(lo);
+    let grid = (0..).map(|i| lo + 8.0 * i as f32).take_while(|v| *v <= hi);
+    let mut v: Vec<f32> = grid.chain([hi]).chain(extra.filter(|e| (lo..=hi).contains(e))).collect();
+    v.sort_by(f32::total_cmp);
+    v.dedup();
+    v
+}
+
 /// Open panels, their z-order and their remembered positions.
 #[derive(Clone, Debug, Default)]
 pub struct Layout {
@@ -173,43 +190,52 @@ impl Layout {
         clamp(pos, self.size_of(p, vp), vp, TOP)
     }
 
+    /// Where an open panel is on screen (its remembered position, clamped into the viewport).
     fn rect_of(&self, p: Panel, vp: (f32, f32)) -> Option<Rect> {
-        let pos = self.pos.get(&p)?;
-        let (w, h) = self.size_of(p, vp);
-        Some(Rect::new(pos.x, pos.y, w, h))
+        let size = self.size_of(p, vp);
+        let pos = clamp(*self.pos.get(&p)?, size, vp, TOP);
+        Some(Rect::new(pos.x, pos.y, size.0, size.1))
     }
 
-    /// Where a newly opened panel goes: centred if alone, else beside the others on the first free spot.
+    /// Where a newly opened panel goes: centred if alone; else beside the others on the top row; else the first
+    /// free spot anywhere (row by row); and when nothing is free, the spot that covers the open panels the least,
+    /// so it never lands directly on top of one.
     fn find_spot(&self, p: Panel, vp: (f32, f32)) -> Vec2 {
-        let (vw, _) = vp;
+        let (vw, vh) = vp;
         let (w, h) = self.size_of(p, vp);
         let others: Vec<Rect> = self.open.iter().filter(|o| **o != p).filter_map(|o| self.rect_of(*o, vp)).collect();
-        let y = TOP + 12.0;
+        let top = TOP + 12.0;
         if others.is_empty() {
-            return clamp(Vec2::new((vw - w) / 2.0, y), (w, h), vp, TOP);
+            return clamp(Vec2::new((vw - w) / 2.0, top), (w, h), vp, TOP);
         }
-        let free = |x: f32, y: f32| {
-            x >= EDGE
-                && x + w <= vw - EDGE
-                && !others.iter().any(|o| x < o.right() + GAP && x + w + GAP > o.x && y < o.bottom() && y + h > o.y)
+        let fits = |x: f32| x >= EDGE && x + w <= vw - EDGE;
+        let clear = |x: f32, y: f32| {
+            !others.iter().any(|o| x < o.right() + GAP && x + w + GAP > o.x && y < o.bottom() + GAP && y + h + GAP > o.y)
         };
         let right = others.iter().map(Rect::right).fold(f32::MIN, f32::max) + GAP;
-        if free(right, y) {
-            return Vec2::new(right, y);
+        if fits(right) && clear(right, top) {
+            return Vec2::new(right, top);
         }
         let left = others.iter().map(|o| o.x).fold(f32::MAX, f32::min) - GAP - w;
-        if free(left, y) {
-            return Vec2::new(left, y);
+        if fits(left) && clear(left, top) {
+            return Vec2::new(left, top);
         }
-        let mut x = EDGE;
-        while x + w <= vw - EDGE {
-            if free(x, y) {
-                return Vec2::new(x, y);
+        // Candidates: an 8px grid plus the spots flush against each open panel and the viewport edges.
+        let xs = candidates(EDGE, vw - w - EDGE, others.iter().flat_map(|o| [o.right() + GAP, o.x - GAP - w]));
+        let ys = candidates(top, vh - h - EDGE, others.iter().flat_map(|o| [o.y, o.bottom() + GAP]));
+        let spots = || ys.iter().flat_map(|y| xs.iter().map(move |x| (*x, *y)));
+        let spot = spots().find(|(x, y)| clear(*x, *y)).unwrap_or_else(|| {
+            let covered = |x: f32, y: f32| others.iter().map(|o| overlap(Rect::new(x, y, w, h), *o)).sum::<f32>();
+            let mut best = (EDGE, top, f32::MAX);
+            for (x, y) in spots() {
+                let c = covered(x, y);
+                if c < best.2 {
+                    best = (x, y, c);
+                }
             }
-            x += 8.0;
-        }
-        let last = others[others.len() - 1];
-        clamp(Vec2::new(last.x + 36.0, last.y + 36.0), (w, h), vp, TOP)
+            (best.0, best.1)
+        });
+        clamp(Vec2::new(spot.0, spot.1), (w, h), vp, TOP)
     }
 
     pub fn raise(&mut self, p: Panel) {
@@ -821,6 +847,17 @@ impl UiState {
         self.mark_read(id);
     }
 
+    /// The composer's placeholder for the active thread: "Message <partner>" for a DM (their friends-list name),
+    /// "Message <group>" otherwise, plain "Message" with no thread.
+    pub fn composer_placeholder(&self) -> String {
+        let Some(t) = self.data.thread(&self.active_thread) else { return "Message".into() };
+        let name = match &t.kind {
+            ThreadKind::Direct(fid) => self.data.friend(fid).map_or(t.name.as_str(), |f| f.name.as_str()),
+            ThreadKind::Group(_) => t.name.as_str(),
+        };
+        if name.trim().is_empty() { "Message".into() } else { format!("Message {name}") }
+    }
+
     /// Message button on a friend: open the direct thread with them (live, a draft until the first message makes it a
     /// channel) and the Chat panel.
     pub fn open_thread_for(&mut self, friend_id: &str, vp: (f32, f32)) {
@@ -1132,6 +1169,37 @@ mod tests {
             let pos = s.layout.position(p, vp);
             assert!(pos.x >= EDGE && pos.x + p.width() <= vp.0 - EDGE + 0.5, "{p:?} at {pos:?}");
             assert!(pos.y >= TOP);
+        }
+    }
+
+    #[test]
+    fn a_new_panel_never_lands_on_top_of_an_open_one() {
+        let rect = |s: &mut UiState, p: Panel, vp| {
+            let pos = s.layout.position(p, vp);
+            Rect::new(pos.x, pos.y, p.width(), p.estimated_height(vp.1))
+        };
+        // Roomy screen: Chat, then Settings beside it, then Achievements on the other side: nothing overlaps.
+        let mut s = ui();
+        for p in [Panel::Chat, Panel::Settings, Panel::Achievements] {
+            s.layout.toggle(p, VP);
+        }
+        let (c, st, a) = (rect(&mut s, Panel::Chat, VP), rect(&mut s, Panel::Settings, VP), rect(&mut s, Panel::Achievements, VP));
+        assert_eq!(overlap(a, st) + overlap(a, c) + overlap(st, c), 0.0, "{c:?} {st:?} {a:?}");
+
+        // The live UNO case: a 1280x720 game, where the three cannot sit side by side. Achievements used to
+        // cascade 36px off Settings, hiding its toggles; now it takes the least-covered spot and leaves
+        // Settings fully visible.
+        let vp = (1280.0, 720.0);
+        let mut s = ui();
+        for p in [Panel::Chat, Panel::Settings, Panel::Achievements] {
+            s.layout.toggle(p, vp);
+        }
+        let (c, st, a) = (rect(&mut s, Panel::Chat, vp), rect(&mut s, Panel::Settings, vp), rect(&mut s, Panel::Achievements, vp));
+        assert_eq!(overlap(a, st), 0.0, "Achievements {a:?} covers Settings {st:?}");
+        assert!(overlap(a, c) < a.w * a.h / 4.0, "Achievements {a:?} mostly covers Chat {c:?}");
+        assert!(overlap(st, c) < st.w * st.h / 4.0, "Settings {st:?} mostly covers Chat {c:?}");
+        for r in [c, st, a] {
+            assert!(r.x >= EDGE && r.right() <= vp.0 - EDGE && r.y >= TOP && r.bottom() <= vp.1 - EDGE, "{r:?} off screen");
         }
     }
 

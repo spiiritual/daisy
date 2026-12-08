@@ -181,8 +181,10 @@ pub fn draft_id(friend: &str) -> String {
 }
 
 fn thread(ui: &UiState, c: &ChatChannelInfo, me: &str, clock: Clock) -> ChatThread {
+    // A DM is called after the partner (their current friends-list name beats the channel's own metadata name).
     let friend_name = c.other_profile_id.as_deref().and_then(|p| ui.data.friend(p)).map(|f| f.name.clone());
-    let name = c.name.clone().filter(|n| !n.is_empty()).or(friend_name).unwrap_or_else(|| "Chat".into());
+    let own_name = c.name.clone().filter(|n| !n.trim().is_empty());
+    let name = friend_name.or(own_name).unwrap_or_else(|| "Chat".into());
     let kind = match &c.other_profile_id {
         Some(p) => ThreadKind::Direct(p.clone()),
         None => ThreadKind::Group(Vec::new()),
@@ -443,6 +445,28 @@ mod tests {
         assert_eq!(ui.active_thread, "c9", "the selection follows to the real channel");
         apply_chat(&mut ui, &[], "me", clock);
         assert_eq!(ui.active_thread, "");
+    }
+
+    #[test]
+    fn dm_composer_placeholder_names_the_partner() {
+        let mut ui = UiState::new(OverlayData::default());
+        let clock = Clock { now: unix_secs(2026, 12, 8, 20, 0, 0), offset: 0 };
+        assert_eq!(ui.composer_placeholder(), "Message", "no thread");
+        // The live UNO case: the DM's channel metadata carries a generic name and the friends list is not in yet.
+        let dm = ChatChannelInfo { id: "c1".into(), other_profile_id: Some("vx".into()), name: Some("Chat".into()), ..Default::default() };
+        apply_chat(&mut ui, std::slice::from_ref(&dm), "me", clock);
+        assert_eq!(ui.active_thread, "c1");
+        // Then the friends list arrives (the view re-applies chat on it): the partner's name wins.
+        apply_friends(&mut ui, &[info("vx", "VxBoomerxV", PresenceStatus::Online, None)], &[]);
+        assert_eq!(ui.composer_placeholder(), "Message VxBoomerxV", "even before chat is re-applied");
+        apply_chat(&mut ui, std::slice::from_ref(&dm), "me", clock);
+        assert_eq!(ui.data.threads[0].name, "VxBoomerxV");
+        assert_eq!(ui.composer_placeholder(), "Message VxBoomerxV");
+        // A group keeps its own name.
+        let group = ChatChannelInfo { id: "g".into(), name: Some("Squad".into()), ..Default::default() };
+        apply_chat(&mut ui, &[dm, group], "me", clock);
+        ui.select_thread("g");
+        assert_eq!(ui.composer_placeholder(), "Message Squad");
     }
 
     #[test]
