@@ -207,6 +207,33 @@ local function product_state(id)
     return s.products[key]
 end
 
+--- A frontend call's arguments as a table. Millennium 3.6.3 doesn't hand a Lua backend the object given to
+--- `Millennium.callServerMethod`: it passes the object's values as positional arguments, in the sorted (byte) order of
+--- its keys, whatever their order in JS. `{ product_id, name }` arrives as `(name, product_id)`, and `{ enabled = true }`
+--- arrives as `(true)`. `names` are the method's keys in that sorted order. A single table argument (the tests, or
+--- another Millennium) is the object itself; a key it lacks is also looked up by position.
+local function call_args(names, ...)
+    for i = 2, #names do assert(names[i - 1] < names[i], "call_args: names must be sorted") end
+    local n, first = select("#", ...), ...
+    local t = {}
+    if n == 1 and type(first) == "table" then
+        for k, v in pairs(first) do t[k] = v end
+        for i, name in ipairs(names) do
+            if t[name] == nil then t[name] = first[i] end
+        end
+        return t
+    end
+    for i, name in ipairs(names) do t[name] = (select(i, ...)) end
+    return t
+end
+
+--- true / false (or "true" / "false", should a bridge turn booleans into strings); nil for anything else.
+local function bool_arg(v)
+    if v == true or v == "true" then return true end
+    if v == false or v == "false" then return false end
+    return nil
+end
+
 local function product_arg(args)
     local id = args
     if type(args) == "table" then id = args.product_id or args.productId or args[1] end
@@ -461,10 +488,11 @@ end
 
 --- The account daisy-daemon's `listen` plays Steam-owned game `product_id` as, for this Steam user
 --- (`accounts prefer`); an empty profile_id goes back to automatic. Returns { account, account_choice }.
-function SetSteamGameAccount(args)
+function SetSteamGameAccount(...)
+    local args = call_args({ "product_id", "profile_id" }, ...)
     local id = product_arg(args)
     if not id or id > 0x7FFFFFFF then return err("SetSteamGameAccount: missing product_id") end
-    local raw = type(args) == "table" and args.profile_id or nil
+    local raw = args.profile_id
     local accounts, e = list_accounts()
     if not accounts then return err(e) end
     local g = cached_game(id)
@@ -487,8 +515,8 @@ function SetSteamGameAccount(args)
 end
 
 --- Start `daisy-daemon run <product_id>` detached; returns its PID.
-function Launch(args)
-    local id = product_arg(args)
+function Launch(...)
+    local id = product_arg(call_args({ "product_id" }, ...))
     if not id then return err("Launch: missing product_id") end
     local exe = daemon_path()
     if not exe then return err(NO_DAEMON) end
@@ -497,8 +525,12 @@ function Launch(args)
     local run_args = { "run", tostring(id) }
     add_account_arg(run_args, id, ps)
     if ps.installed and type(ps.exe) == "string" and ps.exe ~= "" then
-        -- An install of our own: daisy-daemon's registry lookup won't find it, so name the executable.
+        -- An install of our own: daisy-daemon's registry lookup won't find it, so name the executable, and the folder
+        -- it was installed into (the game's root, which the executable's folder may not be).
         run_args[#run_args + 1] = "--exe"; run_args[#run_args + 1] = ps.exe
+        if type(ps.install_dir) == "string" and ps.install_dir ~= "" then
+            run_args[#run_args + 1] = "--dir"; run_args[#run_args + 1] = ps.install_dir
+        end
     end
     for _, a in ipairs(run_args) do
         if not cli.cmd_arg_ok(a) then return err("Launch: argument not allowed: " .. tostring(a)) end
@@ -521,8 +553,8 @@ function GetStatus()
 end
 
 --- Stop a running game: kill the `run` process tree (daisy-daemon and what it started).
-function Stop(args)
-    local id = product_arg(args)
+function Stop(...)
+    local id = product_arg(call_args({ "product_id" }, ...))
     if not id then return err("Stop: missing product_id") end
     local ps = product_state(id)
     if not refresh_running(id, ps) then return ok({ stopped = false }) end
@@ -666,21 +698,23 @@ local function start_job(id, ps, kind, args, extra)
 end
 
 --- What the install dialog starts from: { dir (an unfinished install's folder, else <root>\<name>), root, resumable }.
-function GetInstallDefaults(args)
+function GetInstallDefaults(...)
+    local args = call_args({ "name", "product_id" }, ...)
     local id = product_arg(args)
     if not id then return err("GetInstallDefaults: missing product_id") end
     local ps, root = product_state(id), default_install_root()
     local resumable = type(ps.pending_dir) == "string" and ps.pending_dir ~= ""
-    local dir = resumable and ps.pending_dir or fs.join(root, cli.safe_game_name(type(args) == "table" and args.name or nil, "Ubisoft " .. id))
+    local dir = resumable and ps.pending_dir or fs.join(root, cli.safe_game_name(args.name, "Ubisoft " .. id))
     return ok({ dir = dir, root = root, resumable = resumable })
 end
 
 --- `install <id> --dir <install_dir> [--account <p>] --json` in the background. The executable comes from the cached
 --- library (`start_exe`), never from the caller. The folder's parent becomes the default root.
-function StartInstall(args)
+function StartInstall(...)
+    local args = call_args({ "install_dir", "product_id" }, ...)
     local id = product_arg(args)
     if not id then return err("StartInstall: missing product_id") end
-    local dir, why = cli.install_dir(type(args) == "table" and args.install_dir or nil)
+    local dir, why = cli.install_dir(args.install_dir)
     if not dir then return err(why) end
     local ps = product_state(id)
     local b = busy(id, ps, "install")
@@ -697,8 +731,8 @@ end
 
 --- `update <id> [--dir <dir>] [--account <p>] --json` in the background (only what changed is downloaded). `--dir`
 --- for a folder this plugin installed into; otherwise daisy-daemon finds the install itself.
-function StartUpdate(args)
-    local id = product_arg(args)
+function StartUpdate(...)
+    local id = product_arg(call_args({ "product_id" }, ...))
     if not id then return err("StartUpdate: missing product_id") end
     local ps = product_state(id)
     local b = busy(id, ps, "update")
@@ -721,8 +755,8 @@ function StartUpdate(args)
 end
 
 --- `uninstall <id> [--dir <dir>] --json` in the background (`--dir` for a folder this plugin installed into).
-function StartUninstall(args)
-    local id = product_arg(args)
+function StartUninstall(...)
+    local id = product_arg(call_args({ "product_id" }, ...))
     if not id then return err("StartUninstall: missing product_id") end
     local ps = product_state(id)
     local b = busy(id, ps, "uninstall")
@@ -737,8 +771,8 @@ function StartUninstall(args)
 end
 
 --- Stop a running job (kills its process tree). An install's `.part` files stay, so the next one resumes.
-function CancelJob(args)
-    local id = product_arg(args)
+function CancelJob(...)
+    local id = product_arg(call_args({ "product_id" }, ...))
     if not id then return err("CancelJob: missing product_id") end
     local ps = product_state(id)
     local running, current = job_running(id, ps)
@@ -755,8 +789,8 @@ end
 --- `{ job }` for `product_id`, or `{ jobs }`: every running or recently finished job. A status: { product_id, kind,
 --- state = running|finished|failed|cancelled, phase, percent, downloaded, download_total, written, bytes_total,
 --- files_done, files_total, bps, install_dir, exe, warnings, failures, error }.
-function GetJobStatus(args)
-    local id = product_arg(args)
+function GetJobStatus(...)
+    local id = product_arg(call_args({ "product_id" }, ...))
     if id then return ok({ job = job_status(id, product_state(id)) }) end
     local jobs = {}
     for key, ps in pairs(load_state().products) do
@@ -801,8 +835,8 @@ end
 
 --- `{ profile_id }` → { url } (a data: URL), or { missing = true } (show the initial). `offline` / `stale`: a newer
 --- picture couldn't be fetched.
-function GetAvatar(args)
-    local p = profile_arg(args)
+function GetAvatar(...)
+    local p = profile_arg(call_args({ "profile_id" }, ...))
     if not p then return err("That isn't a Ubisoft profile id.") end
     local now, idx = os.time(), avatar_index()
     local e = type(idx[p]) == "table" and idx[p] or nil
@@ -933,8 +967,8 @@ end
 --- The frontend's Steam user (App.m_CurrentUser.strSteamID, a SteamID64 string), so `listen` / `accounts prefer` get
 --- the right `--steam-id` even before loginusers.vdf is written. A dormant listener not started with it (another
 --- user, none, or not started here) starts again with it; one serving a game is left alone.
-function SetSteamUser(args)
-    local id = type(args) == "table" and args.steam_id or nil
+function SetSteamUser(...)
+    local id = call_args({ "steam_id" }, ...).steam_id
     if not cli.steam_id_ok(id) then return err("SetSteamUser: steam_id must be a SteamID64 (digits)") end
     frontend_steam_id = id
     local s = load_state()
@@ -1017,7 +1051,8 @@ local function account_command(verb, args)
 end
 
 --- Make a stored account the default (the one daisy-daemon uses when a game doesn't name one).
-function SetDefaultAccount(args)
+function SetDefaultAccount(...)
+    local args = call_args({ "profile_id" }, ...)
     local accounts, e, out = account_command("default", args)
     if not accounts then return err(e) end
     local a = find_account(accounts, profile_arg(args))
@@ -1026,7 +1061,8 @@ function SetDefaultAccount(args)
 end
 
 --- Forget a stored account; games set to play under it go back to the automatic choice.
-function RemoveAccount(args)
+function RemoveAccount(...)
+    local args = call_args({ "profile_id" }, ...)
     local accounts, e, out = account_command("remove", args)
     if not accounts then return err(e) end
     local p = profile_arg(args)
@@ -1048,11 +1084,12 @@ function RemoveAccount(args)
 end
 
 --- Choose which owning account plays `product_id`; an empty profile_id goes back to automatic. Returns { account }.
-function SetGameAccount(args)
+function SetGameAccount(...)
+    local args = call_args({ "product_id", "profile_id" }, ...)
     local id = product_arg(args)
     if not id then return err("SetGameAccount: missing product_id") end
     local ps = product_state(id)
-    local raw = type(args) == "table" and args.profile_id or nil
+    local raw = args.profile_id
     local accounts, e = list_accounts()
     if not accounts then return err(e) end
     local g = cached_game(id)
@@ -1122,10 +1159,9 @@ function GetRuntimeStatus()
 end
 
 --- { enabled = true|false }: starts the administrator step and returns at once ({ started, action }). One at a time.
-function SetRuntimeEnabled(args)
-    local enabled = nil -- (not `args and args.enabled or nil`: that turns false into nil)
-    if type(args) == "table" then enabled = args.enabled end
-    if enabled ~= true and enabled ~= false then return err("SetRuntimeEnabled: `enabled` must be true or false") end
+function SetRuntimeEnabled(...)
+    local enabled = bool_arg(call_args({ "enabled" }, ...).enabled)
+    if enabled == nil then return err("SetRuntimeEnabled: `enabled` must be true or false") end
     local action = enabled and "enable" or "restore"
     local s = load_state()
     if alive(s.runtime_job) then return ok({ already_running = true, action = s.runtime_job.action }) end
@@ -1281,8 +1317,8 @@ function RestartSteam()
 end
 
 --- Frontend log lines end up in Millennium's log for this plugin.
-function Log(args)
-    log("[frontend] " .. tostring(type(args) == "table" and (args.message or "") or tostring(args or "")))
+function Log(...)
+    log("[frontend] " .. tostring(call_args({ "message" }, ...).message or ""))
     return ok()
 end
 

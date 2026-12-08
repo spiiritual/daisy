@@ -25,7 +25,7 @@ param(
     [string]$Version,
     # Remove Daisy (stopping its listener first).
     [switch]$Uninstall,
-    # With -Uninstall: remove the plugin even while Replace Ubisoft Connect is on.
+    # With -Uninstall: remove the plugin even while Replace Ubisoft Connect is on, or when that can't be checked.
     [switch]$Force,
     # Steam's folder. Default: HKCU\Software\Valve\Steam SteamPath, then Program Files (x86)\Steam.
     [string]$SteamDir
@@ -278,12 +278,23 @@ function Install-DaisyFiles([string]$Staging, [string]$Dir) {
     }
 }
 
-# Remove the .old files an earlier update couldn't (its .exe was running then), outside backend\data\.
+# Tidy the .old files of an earlier update or install, outside backend\data\. "<file>.old" (or
+# "<file>.<guid>.old") next to its <file> is a leftover (its .exe was running then): removed. Without its <file> it is
+# all that's left of a swap interrupted between moving the old copy aside and copying the new one: put back.
 function Remove-DaisyLeftovers([string]$Dir) {
     $root = $Dir.TrimEnd('\') + '\'
-    Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -Filter '*.old' -ErrorAction SilentlyContinue |
-        Where-Object { -not (Test-DaisyProtectedPath $_.FullName.Substring($root.Length)) } |
-        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    $olds = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -Filter '*.old' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '\.old$' -and -not (Test-DaisyProtectedPath $_.FullName.Substring($root.Length)) })
+    foreach ($f in $olds) {
+        $target = $f.FullName -replace '(\.[0-9a-f]{32})?\.old$', ''
+        try {
+            if (Test-Path -LiteralPath $target) {
+                Remove-Item -LiteralPath $f.FullName -Force
+            } else {
+                [IO.File]::Move($f.FullName, $target)
+            }
+        } catch {}
+    }
 }
 
 function Get-DaisyProp($Object, [string]$Name) {
@@ -468,9 +479,9 @@ function Install-Daisy([string]$Steam, [string]$Version) {
         }
 
         $from = $null
+        if (Test-Path -LiteralPath $target) { Remove-DaisyLeftovers $target } # (first: it may put plugin.json back)
         if (Test-Path -LiteralPath (Join-Path $target 'plugin.json')) {
             try { $from = [string](Get-DaisyProp ([IO.File]::ReadAllText((Join-Path $target 'plugin.json')) | ConvertFrom-Json) 'version') } catch {}
-            Remove-DaisyLeftovers $target
         }
         Write-DaisyStep "Installing into $target..."
         [void][IO.Directory]::CreateDirectory($target)
@@ -489,12 +500,23 @@ function Uninstall-Daisy([string]$Steam, [bool]$Force) {
         return
     }
     $daemon = Join-Path $target 'bin\daisy-daemon.exe'
-    if (Test-Path -LiteralPath $daemon -PathType Leaf) {
-        if ((Get-DaisyRuntimeActive $daemon) -eq $true -and -not $Force) {
+    $hasDaemon = Test-Path -LiteralPath $daemon -PathType Leaf
+    if (-not $Force) {
+        # Unknown (no daisy-daemon, no answer, an error) counts as on: removing Daisy while it is on leaves Ubisoft
+        # games pointing at a launcher that is gone.
+        $active = if ($hasDaemon) { Get-DaisyRuntimeActive $daemon } else { $null }
+        if ($active -eq $true) {
             throw ('Replace Ubisoft Connect is still ON, so Ubisoft games still start through Daisy. Turn it off first ' +
                 '(Steam > Millennium > Plugins > Daisy > Replace Ubisoft Connect), then run this again. ' +
-                '(-Force removes the plugin anyway.)')
+                '(-Force removes the plugin anyway.) Nothing was removed.')
         }
+        if ($null -eq $active) {
+            $why = if ($hasDaemon) { "daisy-daemon didn't say" } else { "$daemon is missing" }
+            throw ("Couldn't tell whether Replace Ubisoft Connect is on ($why). If it is on, Ubisoft games stop " +
+                'starting once Daisy is gone. If you are sure it is OFF, run this again with -Force. Nothing was removed.')
+        }
+    }
+    if ($hasDaemon) {
         Write-DaisyStep 'Stopping the Daisy listener...'
         try { [void](Invoke-DaisyDaemon $daemon 'listen --stop' 5000) } catch {}
     }

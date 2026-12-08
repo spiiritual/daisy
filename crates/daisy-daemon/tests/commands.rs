@@ -575,6 +575,38 @@ async fn resolve_run_needs_no_network() {
 }
 
 #[test]
+fn run_dir_names_the_install_root_for_an_exe_in_a_subfolder() {
+    let games = tempfile::tempdir().unwrap();
+    let (exe, reg) = install_game(games.path());
+    let root = games.path().join("UNO");
+    let (_d, _s, store) = store();
+    store.save_login(&login("prof-1", "OLD", Some("RM1"))).unwrap();
+    let none: Vec<InstallEntry> = Vec::new();
+
+    // A game the registry doesn't list, started by its absolute --exe: without --dir the root is the exe's folder…
+    let args = RunArgs { product_id: 9999, exe: Some(exe.clone()), ..Default::default() };
+    assert_eq!(commands::resolve_run(&args, &store, &none).unwrap().install_dir, exe.parent().unwrap());
+    // …with --dir it is the real root, and the game still starts in the exe's folder.
+    let args = RunArgs { dir: Some(root.clone()), ..args };
+    let t = commands::resolve_run(&args, &store, &none).unwrap();
+    assert_eq!((t.install_dir.as_path(), t.executable.as_path(), t.working_dir.as_path()), (root.as_path(), exe.as_path(), exe.parent().unwrap()));
+    // A relative --exe is under --dir; no --exe: the executable is found there.
+    let args = RunArgs { product_id: 9999, exe: Some(r"Executables\Exe\UNO.exe".into()), dir: Some(root.clone()), ..Default::default() };
+    assert_eq!(commands::resolve_run(&args, &store, &none).unwrap().executable, exe);
+    let args = RunArgs { product_id: 9999, dir: Some(root.clone()), ..Default::default() };
+    let t = commands::resolve_run(&args, &store, &none).unwrap();
+    assert_eq!((t.executable, t.install_dir), (exe.clone(), root.clone()));
+    // --dir wins over the registry's folder.
+    let elsewhere = games.path().join("Copy");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let args = RunArgs { product_id: 3352, exe: Some(exe.clone()), dir: Some(elsewhere.clone()), ..Default::default() };
+    assert_eq!(commands::resolve_run(&args, &store, &reg).unwrap().install_dir, elsewhere);
+    // A --dir that doesn't exist is an input error.
+    let args = RunArgs { product_id: 3352, dir: Some(games.path().join("missing")), ..Default::default() };
+    assert!(matches!(commands::resolve_run(&args, &store, &reg), Err(CommandError::Input(_))));
+}
+
+#[test]
 fn listings() {
     use daisy_daemon::accounts::StoredAccount;
     use daisy_daemon::games::InstalledGame;

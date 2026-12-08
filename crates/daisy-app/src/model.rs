@@ -66,6 +66,8 @@ pub struct OverlayModel {
     pub connected: bool,
     pub session: Option<SessionSummary>,
     pub active_game_pids: Vec<u32>,
+    /// Bumped whenever `active_game_pids` changes (a game started or ended).
+    pub games_rev: u64,
     /// `None` until the first snapshot.
     pub product_id: Option<u32>,
     /// Whether the overlay window is currently shown (owned by the UI; set via [`OverlayModel::set_open`]).
@@ -120,7 +122,7 @@ impl OverlayModel {
                 // `overlay_open` is the daemon's view; the UI is the authority (the control client re-asserts
                 // `SetOverlayOpen { open: true }` after a reconnect if the overlay is still up).
                 self.session = session;
-                self.active_game_pids = active_game_pids;
+                self.set_game_pids(active_game_pids);
                 self.product_id = Some(product_id);
                 self.set_friends(friends, requests);
                 self.presence = Some(presence);
@@ -168,13 +170,24 @@ impl OverlayModel {
                 Intent::None
             }
             DaemonEvent::GamePidsUpdated { active_game_pids } => {
-                self.active_game_pids = active_game_pids;
+                self.set_game_pids(active_game_pids);
                 Intent::None
             }
             // The daemon echoing our own `SetOverlayOpen`, or its fail-safe close while we were disconnected; the
             // UI stays the authority on whether its window is shown (as for `Snapshot.overlay_open`).
             DaemonEvent::OverlayStateChanged { .. } => Intent::None,
         }
+    }
+
+    fn set_game_pids(&mut self, pids: Vec<u32>) {
+        if pids != self.active_game_pids {
+            self.active_game_pids = pids;
+            self.games_rev += 1;
+        }
+    }
+
+    pub fn game_running(&self) -> bool {
+        !self.active_game_pids.is_empty()
     }
 
     fn set_friends(&mut self, friends: Vec<FriendInfo>, requests: Vec<FriendRequestInfo>) {
@@ -250,8 +263,11 @@ mod tests {
         assert_eq!(m.apply_control(ControlMsg::Event(ev)), Intent::None);
         assert_eq!((m.friends.as_slice(), m.requests.as_slice(), m.friends_rev), ([friend].as_slice(), [req].as_slice(), 2));
 
+        assert!(m.game_running() && m.games_rev == 1);
+        m.apply_control(ControlMsg::Event(DaemonEvent::GamePidsUpdated { active_game_pids: vec![7084] }));
+        assert_eq!(m.games_rev, 1, "same game: no change");
         m.apply_control(ControlMsg::Event(DaemonEvent::GamePidsUpdated { active_game_pids: vec![] }));
-        assert!(m.active_game_pids.is_empty());
+        assert!(!m.game_running() && m.games_rev == 2, "the game ended");
         m.apply_control(ControlMsg::Event(DaemonEvent::SessionUpdated { session: session("New", "") }));
         assert_eq!(m.session, Some(session("New", "")));
         assert_eq!(m.apply_control(ControlMsg::Disconnected), Intent::ConnectionLost);

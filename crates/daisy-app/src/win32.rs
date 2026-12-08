@@ -166,6 +166,16 @@ pub fn foreground_window() -> Option<Hwnd> {
     Hwnd::from_raw(unsafe { GetForegroundWindow() })
 }
 
+/// The window a manual close hands focus back to: the game only if it was in front when the overlay opened (never
+/// yank the user over from another app or monitor); with no game, whatever was in front.
+pub fn restore_target(game: Option<Hwnd>, foreground: Option<Hwnd>, overlay: Hwnd) -> Option<Hwnd> {
+    let fg = foreground.filter(|h| *h != overlay);
+    match game {
+        Some(game) => fg.filter(|h| *h == game),
+        None => fg,
+    }
+}
+
 pub fn window_rect(hwnd: Hwnd) -> Option<Rect> {
     unsafe {
         let mut r: RECT = std::mem::zeroed();
@@ -312,6 +322,16 @@ mod tests {
         assert_eq!(got, r(-8, 0, 1928, 1088));
         let same = outset_for_client(r(10, 10, 50, 50), r(0, 0, 100, 100), r(0, 0, 100, 100));
         assert_eq!(same, r(10, 10, 50, 50));
+    }
+
+    #[test]
+    fn focus_goes_back_to_the_game_only_if_it_was_in_front() {
+        let (game, browser, overlay) = (Hwnd(1), Hwnd(2), Hwnd(3));
+        assert_eq!(restore_target(Some(game), Some(game), overlay), Some(game));
+        assert_eq!(restore_target(Some(game), Some(browser), overlay), None, "the user was elsewhere");
+        assert_eq!(restore_target(Some(game), None, overlay), None);
+        assert_eq!(restore_target(None, Some(browser), overlay), Some(browser));
+        assert_eq!(restore_target(None, Some(overlay), overlay), None);
     }
 
     #[test]

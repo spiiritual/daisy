@@ -107,9 +107,14 @@ async function waitFor(test, timeoutMs, label) {
 }
 
 /** Call the Lua backend (JSON strings back; a failed call is `{ ok: false, error }`). `__DAISY_BACKEND_OVERRIDE`
- * lets a dev harness stand in for it when the bundle is injected over CDP. */
+ * lets a dev harness stand in for it when the bundle is injected over CDP.
+ *
+ * Millennium 3.6.3 passes the object's values to Lua as positional arguments, in sorted key order (main.lua's
+ * call_args). A key whose value is `undefined` would be dropped and shift every later value, so it is sent as `null`,
+ * which keeps its place. */
 async function backend(method, args = {}) {
   const override = window.__DAISY_BACKEND_OVERRIDE;
+  args = Object.fromEntries(Object.entries(args).map(([k, x]) => [k, x === undefined ? null : x]));
   let v;
   try {
     v = override ? await override(method, args) : await Millennium.callServerMethod(PLUGIN, method, args);

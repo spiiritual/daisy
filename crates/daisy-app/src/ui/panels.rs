@@ -239,8 +239,10 @@ impl Overlay {
         let reachable = f.presence != Presence::Offline;
         let keep = self.ui.invited.contains(&f.id);
         let fid = f.id.clone();
-        let dm = icon_btn(sid("dm", &f.id), Icon::Chat, 14., 26.)
-            .on_click(cx.listener(move |this, _, window, cx| this.open_thread_for(&fid, window, cx)));
+        let dm = self.ui.has_panel(Panel::Chat).then(|| {
+            icon_btn(sid("dm", &f.id), Icon::Chat, 14., 26.)
+                .on_click(cx.listener(move |this, _, window, cx| this.open_thread_for(&fid, window, cx)))
+        });
         row(sid("fr", &f.id))
             .when(!reachable, |d| d.opacity(0.45))
             .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f), self.pic(&f.id)))
@@ -250,7 +252,7 @@ impl Overlay {
                 d.child(
                     hbox(6.)
                         .when(!keep, |d| d.opacity(0.).group_hover("row", |s| s.opacity(1.)))
-                        .child(dm)
+                        .children(dm)
                         .child(self.invite_button(&f.id, cx)),
                 )
             })
@@ -292,8 +294,12 @@ impl Overlay {
         let search = self.field(Icon::Search, &self.inputs.friend_search, clear, window, cx);
 
         // Pending squad invite.
-        let invite = self.ui.data.invite.clone().and_then(|inv| {
-            let f = self.ui.data.friend(&inv.from)?.clone();
+        let invite = self.ui.data.invite.clone().map(|inv| {
+            // Not a friend (yet): the name the invite came with.
+            let (name, tint) = match self.ui.data.friend(&inv.from) {
+                Some(f) => (f.name.clone(), f.tint),
+                None => (inv.from_name.clone(), AvatarTint::for_name(&inv.from)),
+            };
             let acts = if inv.joining {
                 tag(true).child(spinner(12.)).child("Joining squad…")
             } else {
@@ -308,12 +314,12 @@ impl Overlay {
             let who = div()
                 .flex()
                 .gap(px(4.))
-                .child(f.name.clone())
+                .child(name.clone())
                 .child(div().text_color(t2()).font_weight(FontWeight::NORMAL).child("invited you"));
             let (bg, ring) = if inv.joining { (acc_a(0.06), acc_a(0.35)) } else { (wa(0.035), hair()) };
             let card = div().flex_none().mx(px(2.)).mb(px(4.)).p(px(12.)).rounded(px(8.)).border_1().bg(bg).border_color(ring);
-            let head = hbox(11.).child(avatar(&f.name, f.tint, 32., None, hex(CARD), self.pic(&f.id)));
-            Some(card.child(head.child(two_lines(who, inv.detail.clone()))).child(div().mt(px(12.)).pl(px(43.)).child(acts)))
+            let head = hbox(11.).child(avatar(&name, tint, 32., None, hex(CARD), self.pic(&inv.from)));
+            card.child(head.child(two_lines(who, inv.detail.clone()))).child(div().mt(px(12.)).pl(px(43.)).child(acts))
         });
 
         // Friend requests (collapsible).
@@ -889,8 +895,11 @@ impl Overlay {
             .child(sec("Overlay").mt(px(2.)))
             .child(self.toggle_row("toasts", Icon::Bell, "Notification toasts", |s| &mut s.toasts, cx))
             .child(set_row("corner", Icon::Corner, "Notification corner").child(corners))
-            .child(self.toggle_row("fps", Icon::Gauge, "FPS counter", |s| &mut s.fps, cx))
-            .child(self.toggle_row("hud", Icon::Pin, "Pinned challenges HUD", |s| &mut s.hud, cx))
+            // No live FPS source or challenges yet: these only do something in the preview.
+            .when(self.ui.demo, |d| {
+                d.child(self.toggle_row("fps", Icon::Gauge, "FPS counter", |s| &mut s.fps, cx))
+                    .child(self.toggle_row("hud", Icon::Pin, "Pinned challenges HUD", |s| &mut s.hud, cx))
+            })
             .child(set_row("hotkey", Icon::Keyboard, "Overlay hotkey").child(hotkey_cap).child(rebind))
             .child(reset);
         let store_link = hbox(10.)

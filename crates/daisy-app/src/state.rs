@@ -518,24 +518,33 @@ impl UiState {
         self.preferred_hotkey.as_ref().unwrap_or(&self.settings.hotkey)
     }
 
-    /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side.
+    /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side (live: Friends).
     pub fn with_default_panels(mut self, vp: (f32, f32)) -> Self {
-        self.layout.set_open(&[Panel::Friends, Panel::Challenges], vp);
+        let panels: Vec<Panel> = [Panel::Friends, Panel::Challenges].into_iter().filter(|p| self.has_panel(*p)).collect();
+        self.layout.set_open(&panels, vp);
         self.layout.reset(vp);
         self
     }
 
     // ----- panels -----
 
+    /// Chat, Challenges, Rewards and Achievements have no live backend yet: only the preview demo has them, so live
+    /// shows nothing but real data (and no message that only looks sent).
+    pub fn has_panel(&self, p: Panel) -> bool {
+        self.demo || matches!(p, Panel::Friends | Panel::Settings | Panel::Picker)
+    }
+
     pub fn toggle_panel(&mut self, p: Panel, vp: (f32, f32)) {
-        if self.layout.toggle(p, vp) && p == Panel::Chat {
+        if self.has_panel(p) && self.layout.toggle(p, vp) && p == Panel::Chat {
             let id = self.active_thread.clone();
             self.mark_read(&id);
         }
     }
 
     pub fn ensure_panel(&mut self, p: Panel, vp: (f32, f32)) {
-        self.layout.open_panel(p, vp);
+        if self.has_panel(p) {
+            self.layout.open_panel(p, vp);
+        }
     }
 
     /// The game asked for the UNO friend picker: it takes over the panel area until sent or cancelled.
@@ -806,6 +815,9 @@ impl UiState {
 
     /// Message button on a friend: open (or start) the direct thread and the Chat panel.
     pub fn open_thread_for(&mut self, friend_id: &str, vp: (f32, f32)) {
+        if !self.has_panel(Panel::Chat) {
+            return;
+        }
         let kind = ThreadKind::Direct(friend_id.into());
         let id = match self.data.threads.iter().find(|t| t.kind == kind) {
             Some(t) => t.id.clone(),
@@ -823,7 +835,7 @@ impl UiState {
     /// Append our message to the active thread and move that thread to the top. Returns false for blank text.
     pub fn send_message(&mut self, text: &str, time: &str) -> bool {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() || !self.has_panel(Panel::Chat) {
             return false;
         }
         let Some(i) = self.data.threads.iter().position(|t| t.id == self.active_thread) else { return false };
@@ -928,6 +940,27 @@ mod tests {
         assert!(s.toasts.is_empty());
         assert!(s.data.fps.is_none());
         assert!(s.data.friends.is_empty() && s.data.threads.is_empty());
+    }
+
+    #[test]
+    fn live_has_no_placeholder_panels() {
+        let mut s = UiState::new(OverlayData::placeholder()).with_default_panels(VP);
+        assert_eq!(s.layout.open, [Panel::Friends], "Friends only, no Challenges beside it");
+        for p in [Panel::Chat, Panel::Challenges, Panel::Rewards, Panel::Achievements] {
+            assert!(!s.has_panel(p), "{p:?}");
+            s.toggle_panel(p, VP);
+            s.ensure_panel(p, VP);
+            assert!(!s.layout.is_open(p), "{p:?} must not open live");
+        }
+        for p in [Panel::Friends, Panel::Settings, Panel::Picker] {
+            assert!(s.has_panel(p), "{p:?}");
+        }
+        s.toggle_panel(Panel::Settings, VP);
+        assert_eq!(s.layout.open, [Panel::Friends, Panel::Settings]);
+        // The preview keeps them all.
+        let p = ui();
+        assert!(Panel::TABS.iter().all(|t| p.has_panel(*t)));
+        assert_eq!(p.with_default_panels(VP).layout.open, [Panel::Friends, Panel::Challenges]);
     }
 
     #[test]
@@ -1145,7 +1178,7 @@ mod tests {
         s.action_result(1, true, "Sent to the game");
         s.close_picker(VP);
         assert_eq!(s.picker, None);
-        assert_eq!(s.layout.open, [Panel::Friends, Panel::Challenges]);
+        assert_eq!(s.layout.open, [Panel::Friends], "live: no Challenges panel");
 
         // Inviting, limited to some friends: offline and disallowed friends can't be picked.
         s.open_live_picker(live_picker(8, PickerPurpose::Invite, &["v", "k", "n"]), VP);
@@ -1173,7 +1206,7 @@ mod tests {
         let mut s = UiState::new(OverlayData::placeholder());
         // The preview's invite has no id: nothing to send.
         assert_eq!(s.respond_invite(true), None);
-        s.data.invite = Some(crate::data::GameInvite { from: "k".into(), detail: "UNO".into(), joining: false, invite_id: Some(5) });
+        s.data.invite = Some(crate::data::GameInvite { from: "k".into(), from_name: "Kestrel_9".into(), detail: "UNO".into(), joining: false, invite_id: Some(5) });
         let cmd = s.respond_invite(true).unwrap();
         assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 1, invite_id: 5, accept: true });
         assert!(s.data.invite.as_ref().unwrap().joining);
@@ -1188,7 +1221,7 @@ mod tests {
         assert!(out.ok);
         assert_eq!(s.data.invite, None);
 
-        s.data.invite = Some(crate::data::GameInvite { from: "k".into(), detail: "UNO".into(), joining: false, invite_id: Some(6) });
+        s.data.invite = Some(crate::data::GameInvite { from: "k".into(), from_name: "Kestrel_9".into(), detail: "UNO".into(), joining: false, invite_id: Some(6) });
         let cmd = s.respond_invite(false).unwrap();
         assert_eq!(cmd, UiCommand::RespondGameInvite { action_id: 3, invite_id: 6, accept: false });
         assert!(!s.data.invite.as_ref().unwrap().joining, "declining shows no spinner");
@@ -1213,6 +1246,15 @@ mod tests {
         s.open_thread_for("k", VP);
         assert_eq!(s.active_thread, "k");
         assert_eq!(s.data.threads.iter().filter(|t| t.id == "k").count(), 1);
+
+        // Live there is no chat backend yet: no Chat panel, no direct message, nothing that only looks sent.
+        let mut live = UiState::new(OverlayData::placeholder()).with_default_panels(VP);
+        assert!(!live.has_panel(Panel::Chat) && live.has_panel(Panel::Friends));
+        live.toggle_panel(Panel::Chat, VP);
+        live.ensure_panel(Panel::Chat, VP);
+        live.open_thread_for("b", VP);
+        assert!(!live.layout.is_open(Panel::Chat));
+        assert!(!live.send_message("on my way", "9:50"));
     }
 
     #[test]

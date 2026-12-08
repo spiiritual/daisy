@@ -168,7 +168,7 @@ impl Persisted {
         }
         let mut open: Vec<Panel> = Vec::new();
         for p in self.open_panels.iter().filter_map(|n| panel_from_name(n)) {
-            if !open.contains(&p) {
+            if !open.contains(&p) && ui.has_panel(p) {
                 open.push(p);
             }
         }
@@ -344,7 +344,7 @@ mod tests {
             r#"{
                 "corner": "BottomRight",
                 "hotkey": {"key": "K"},
-                "open_panels": ["chat", "picker", "radar", "chat"],
+                "open_panels": ["settings", "chat", "challenges", "rewards", "achievements", "picker", "radar", "settings"],
                 "panel_positions": [{"panel": "chat", "x": 50, "y": 200}, {"panel": "radar", "x": 1, "y": 1}],
                 "hud_position": {"x": 1e30, "y": 4}
             }"#,
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(ui.settings.corner, Corner::BottomRight);
         assert!(ui.settings.toasts && ui.settings.hud, "defaults for what is missing");
         assert_eq!(ui.settings.hotkey, HotkeySpec::shift_f2(), "a bare K would hijack typing: refused");
-        assert_eq!(ui.layout.open, [Panel::Chat], "the picker and unknown panels are not restored");
+        assert_eq!(ui.layout.open, [Panel::Settings], "the picker, unknown panels and (live, no backend) Chat / Challenges / Rewards / Achievements are not restored");
         assert_eq!(ui.layout.pos.get(&Panel::Chat), Some(&Vec2::new(50.0, 200.0)));
         assert_eq!(ui.hud_pos, None);
     }
@@ -365,7 +365,7 @@ mod tests {
         ui.open_picker(VP);
         ui.layout.pos.insert(Panel::Picker, Vec2::new(1.0, 2.0));
         let p = Persisted::capture(&ui);
-        assert_eq!(p.open_panels, ["friends", "challenges"]);
+        assert_eq!(p.open_panels, ["friends"]);
         assert!(p.panel_positions.iter().all(|pp| pp.panel != "picker"));
     }
 

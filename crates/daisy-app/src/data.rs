@@ -78,6 +78,8 @@ pub struct Friend {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameInvite {
     pub from: String,
+    /// The sender's name as the invite gave it, for when they aren't in `friends` (yet).
+    pub from_name: String,
     pub detail: String,
     pub joining: bool,
     /// The daemon's id for a live invite (`None`: the preview's placeholder).
@@ -329,6 +331,7 @@ impl OverlayData {
             ],
             invite: Some(GameInvite {
                 from: "k".into(),
+                from_name: "Kestrel_9".into(),
                 detail: "Rainbow Six Siege · ranked squad · 2 of 5".into(),
                 joining: false,
                 invite_id: None,

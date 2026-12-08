@@ -57,7 +57,13 @@ pub fn apply_friends(ui: &mut UiState, friends: &[FriendInfo], requests: &[Frien
 /// What the invite card shows for a live invite.
 pub fn invite(i: &GameInviteInfo) -> GameInvite {
     let game = i.product_name.clone().unwrap_or_else(|| format!("Product {}", i.product_id));
-    GameInvite { from: i.from_profile_id.clone(), detail: format!("{game} · game invite"), joining: false, invite_id: Some(i.invite_id) }
+    GameInvite {
+        from: i.from_profile_id.clone(),
+        from_name: i.from_name.clone(),
+        detail: format!("{game} · game invite"),
+        joining: false,
+        invite_id: Some(i.invite_id),
+    }
 }
 
 /// Show the newest of the daemon's open invites (or none). One being joined keeps its spinner.
@@ -143,6 +149,7 @@ mod tests {
         apply_invites(&mut ui, &[inv(1, "a", Some("UNO"))]);
         let shown = ui.data.invite.clone().unwrap();
         assert_eq!((shown.from.as_str(), shown.detail.as_str(), shown.invite_id), ("a", "UNO · game invite", Some(1)));
+        assert_eq!(shown.from_name, "x", "the card can name a sender who isn't a friend (yet)");
         ui.data.invite.as_mut().unwrap().joining = true;
         apply_invites(&mut ui, &[inv(1, "a", Some("UNO")), inv(2, "b", None)]);
         let shown = ui.data.invite.clone().unwrap();

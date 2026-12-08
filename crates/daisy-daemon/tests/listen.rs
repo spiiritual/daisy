@@ -297,6 +297,88 @@ async fn a_session_serves_only_its_own_product() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn game_pipes_held_at_startup_are_waited_for_not_an_error() {
+    let factory = FakeSessions::new(None);
+    let (names, ctl) = unique_names();
+    // Another process (a launcher, a `run`) has uplay_ipc.
+    let held = ServerOptions::new().first_pipe_instance(true).create(&names.ipc).unwrap();
+    let mut task = tokio::spawn(listen::listen(config(&names, &ctl), factory.clone(), None));
+    wait_status(&ctl, "paused", LONG).await;
+    assert!(timeout(Duration::from_millis(300), &mut task).await.is_err(), "still running, not exited with an error");
+    // Freed: the listener takes the pipes and serves games.
+    drop(held);
+    wait_status(&ctl, "dormant", LONG).await;
+    let (ipc, init) = game_init(&names, UNO, 1).await;
+    assert_eq!(init.result, 1);
+    drop(ipc);
+    wait_status(&ctl, "dormant", LONG).await;
+    stop(&ctl, task).await;
+
+    // `stop` while still waiting ends it at once.
+    let (names, ctl) = unique_names();
+    let held = ServerOptions::new().first_pipe_instance(true).create(&names.game_start).unwrap();
+    let task = tokio::spawn(listen::listen(config(&names, &ctl), FakeSessions::new(None), None));
+    wait_status(&ctl, "paused", LONG).await;
+    stop(&ctl, task).await;
+    drop(held);
+}
+
+fn aux_init(uplay_id: u32) -> daisy_daemon::uplay_aux::Req {
+    daisy_daemon::uplay_aux::Req {
+        request_id: Some(1),
+        init_req: Some(daisy_daemon::uplay_aux::InitReq { uplay_id, dev_args: None }),
+        activate_req: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_uplay_aux_opened_is_provisional_until_the_game_names_its_product() {
+    const AUX_ID: u32 = 9999;
+    let factory = FakeSessions::new(None);
+    let (names, ctl, task) = start(factory.clone(), None).await;
+
+    // uplay_aux first, naming another uplay id than the game's: a session opens for it…
+    let mut aux = connect(&names.aux).await;
+    send(&mut aux, &aux_init(AUX_ID)).await;
+    let _ = recv::<daisy_daemon::uplay_aux::Rsp>(&mut aux).await;
+    assert_eq!(status(&ctl).await, format!("active {AUX_ID}"));
+    // …but the game's own InitReq is not dropped as another game's: the session is replaced by one for it.
+    let (ipc, init) = game_init(&names, UNO, 1).await;
+    assert_eq!((init.result, init.product_id), (1, UNO), "the game's InitReq was served");
+    assert_eq!(factory.started(), 2);
+    assert_eq!(factory.last_request(), listen::SessionRequest { product_id: UNO, account: None, trigger: Trigger::Game });
+    assert_eq!(status(&ctl).await, format!("active {UNO}"));
+    // From then on it is the game's session: uplay_aux is served in it, other games are not.
+    let mut aux = connect(&names.aux).await;
+    send(&mut aux, &aux_init(AUX_ID)).await;
+    let _ = recv::<daisy_daemon::uplay_aux::Rsp>(&mut aux).await;
+    let mut other = connect(&names.ipc).await;
+    send(&mut other, &init_req(SIEGE_PRODUCT_ID, 2)).await;
+    let mut b = [0u8; 1];
+    assert_eq!(timeout(LONG, tokio::io::AsyncReadExt::read(&mut other, &mut b)).await.unwrap().unwrap_or(0), 0, "dropped");
+    assert_eq!((factory.started(), status(&ctl).await), (2, format!("active {UNO}")));
+    drop((ipc, aux));
+    wait_status(&ctl, "dormant", LONG).await;
+
+    // uplay_aux first naming the game's own product: the game's InitReq confirms that session (no second one).
+    let mut aux = connect(&names.aux).await;
+    send(&mut aux, &aux_init(UNO)).await;
+    let _ = recv::<daisy_daemon::uplay_aux::Rsp>(&mut aux).await;
+    let (ipc, init) = game_init(&names, UNO, 3).await;
+    assert_eq!(init.product_id, UNO);
+    assert_eq!(factory.started(), 3, "the session uplay_aux opened serves the game");
+    // Confirmed: another game is now dropped.
+    let mut other = connect(&names.api_process).await;
+    send(&mut other, &ApiProcessIn { register: Some(ProcessRegIn { product_id: SIEGE_PRODUCT_ID, pid: 4, api_version: 1, unknown5: 1 }) }).await;
+    assert_eq!(timeout(LONG, tokio::io::AsyncReadExt::read(&mut other, &mut b)).await.unwrap().unwrap_or(0), 0, "dropped");
+    assert_eq!(factory.started(), 3);
+    drop((ipc, aux));
+    wait_status(&ctl, "dormant", LONG).await;
+    assert_eq!(factory.live_states(), 0);
+    stop(&ctl, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_ends_the_listener_dormant_active_or_paused() {
     // Dormant.
     let factory = FakeSessions::new(None);

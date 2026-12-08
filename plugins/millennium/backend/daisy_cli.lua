@@ -447,15 +447,17 @@ end
 --- `listen --stop` (exits 0 when none runs).
 function M.listen_stop_args() return { "listen", "--stop" } end
 
---- What `listen --status` printed: "dormant", "active" (`active <id>`), "paused" (`paused <pid>`) or "not running";
---- nil for anything else (no daemon, one without --status). Callers treat nil as not running: starting one more is
---- harmless (single-instance).
+--- What `listen --status` printed: "dormant", "active" (`active <id>`), "paused" (`paused`, `paused <pid>` or
+--- `paused <pid>,<pid>...`) or "not running"; nil for anything else (no daemon, one without --status). Callers treat
+--- nil as not running: starting one more is harmless (single-instance).
 function M.listen_state(text)
     for _, line in ipairs(lines(text or "")) do
         local l = line:lower():match("^%s*(.-)%s*$")
-        if l == "dormant" or l == "not running" then return l end
-        local s = l:match("^(active)%s+%S+$") or l:match("^(paused)%s+%d+$")
+        if l == "dormant" or l == "not running" or l == "paused" then return l end
+        local s = l:match("^(active)%s+%S+$")
         if s then return s end
+        local pids = l:match("^paused%s+(%S+)$")
+        if pids and ((pids .. ","):gsub("%d+,", "")) == "" then return "paused" end -- (every item a number)
     end
     return nil
 end

@@ -948,6 +948,66 @@ pub struct SetupEnv<'a> {
     /// The executable copied as `upc.exe` (daisy-daemon itself).
     pub daemon_exe: PathBuf,
     pub installer_url: String,
+    /// Where the original `InstallDir` is found when it already names an older Daisy runtime.
+    pub legacy: LegacyOrigin,
+}
+
+/// What an older, per-user Daisy setup left behind, for when `InstallDir` already names a Daisy runtime (that setup's
+/// `%LOCALAPPDATA%\daisy\runtime`) and there is no machine backup: its backup
+/// (`%LOCALAPPDATA%\daisy\runtime-backup.json`), and Ubisoft Connect's standard folder.
+#[derive(Debug, Clone, Default)]
+pub struct LegacyOrigin {
+    pub user_backup: Option<PathBuf>,
+    /// `%ProgramFiles(x86)%\Ubisoft\Ubisoft Game Launcher`.
+    pub standard_dir: Option<PathBuf>,
+}
+
+impl LegacyOrigin {
+    /// The per-user backup under `data_dir` and the standard folder under `%ProgramFiles(x86)%` (`var` reads the
+    /// environment).
+    pub fn from_env(data_dir: Option<&Path>, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        Self {
+            user_backup: data_dir.map(|d| d.join(BACKUP_FILE)),
+            standard_dir: var("ProgramFiles(x86)").map(|p| PathBuf::from(p).join(STANDARD_LAUNCHER_SUBDIR)),
+        }
+    }
+
+    /// The per-user backup, if there is a readable one (an unreadable one is logged and skipped).
+    fn backup(&self) -> Option<Backup> {
+        let path = self.user_backup.as_deref()?;
+        Backup::load(path).inspect_err(|e| tracing::warn!(error = %e, "setup: ignoring the per-user backup")).ok().flatten()
+    }
+}
+
+/// Where the `InstallDir` a backup records came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginSource {
+    /// `InstallDir` itself (it named Ubisoft Connect, or nothing).
+    InstallDir,
+    /// `InstallDir` named an older Daisy runtime: that setup's per-user backup.
+    LegacyBackup,
+    /// `InstallDir` named an older Daisy runtime and there was no per-user backup: the standard folder.
+    StandardFolder,
+    /// `InstallDir` named an older Daisy runtime and neither of those had anything: nothing to restore.
+    Unknown,
+}
+
+/// The original `InstallDir` to record in a new machine backup. Normally `current`; but a Daisy runtime folder is
+/// never an original: then the per-user backup's original (unless that, too, is a runtime), else the standard Ubisoft
+/// Connect folder if it exists, else nothing.
+pub fn seed_original(current: Option<&str>, legacy_backup: Option<&Backup>, standard_dir: Option<&Path>) -> (Option<String>, OriginSource) {
+    let is_runtime = |v: &str| crate::games::normalize_install_dir(v).is_some_and(|d| is_runtime_dir(&d));
+    if !current.is_some_and(is_runtime) {
+        return (current.map(String::from), OriginSource::InstallDir);
+    }
+    if let Some(b) = legacy_backup.filter(|b| !b.original.as_deref().is_some_and(is_runtime)) {
+        return (b.original.clone(), OriginSource::LegacyBackup);
+    }
+    match standard_dir.filter(|d| d.is_dir() && !is_runtime_dir(d)) {
+        Some(d) => (Some(launcher_install_dir(d)), OriginSource::StandardFolder),
+        None => (None, OriginSource::Unknown),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1187,7 +1247,16 @@ pub async fn setup(source: Source, runtime_dir: &Path, backup_path: &Path, env: 
     let current = env.key.read_install_dir().map_err(|e| registry_err("reading", e))?;
     let backup = Backup::load(backup_path)?;
     let runtime_value = launcher_install_dir(runtime_dir);
-    let original_dir = original_launcher_dir(current.as_deref(), backup.as_ref());
+    // Without a machine backup, what a new one would record (never a Daisy runtime: an older per-user setup's
+    // `InstallDir` is traced back to the Ubisoft Connect folder it replaced).
+    let (seeded, seeded_from) = match &backup {
+        Some(_) => (None, OriginSource::InstallDir),
+        None => seed_original(current.as_deref(), env.legacy.backup().as_ref(), env.legacy.standard_dir.as_deref()),
+    };
+    let original_dir = match &backup {
+        Some(_) => original_launcher_dir(current.as_deref(), backup.as_ref()),
+        None => original_launcher_dir(seeded.as_deref(), None),
+    };
 
     // Never into Ubisoft Connect's own folder (or one inside it), never over somebody else's upc.exe.
     if let Some(ubi) = original_dir.as_deref().filter(|u| is_within(runtime_dir, u)) {
@@ -1255,7 +1324,7 @@ pub async fn setup(source: Source, runtime_dir: &Path, backup_path: &Path, env: 
             }
             b.original.clone()
         }
-        None if already => {
+        None if already && seeded_from != OriginSource::LegacyBackup && seeded_from != OriginSource::StandardFolder => {
             warnings.push(format!(
                 "InstallDir already points at the runtime and there is no backup at {}: --restore will have nothing to put back",
                 backup_path.display()
@@ -1263,17 +1332,30 @@ pub async fn setup(source: Source, runtime_dir: &Path, backup_path: &Path, env: 
             None
         }
         None => {
+            match seeded_from {
+                OriginSource::InstallDir => {}
+                OriginSource::LegacyBackup | OriginSource::StandardFolder => warnings.push(format!(
+                    "InstallDir named an older Daisy runtime ({}); the backup records the Ubisoft Connect folder from {} instead: {:?}",
+                    current.as_deref().unwrap_or_default(),
+                    if seeded_from == OriginSource::LegacyBackup { "that setup's backup" } else { "its standard location" },
+                    seeded
+                )),
+                OriginSource::Unknown => warnings.push(format!(
+                    "InstallDir named an older Daisy runtime ({}) and no Ubisoft Connect folder was found: --restore will remove InstallDir",
+                    current.as_deref().unwrap_or_default()
+                )),
+            }
             let b = Backup {
                 format: 1,
                 key: LAUNCHER_KEY_DISPLAY.into(),
                 value: INSTALL_DIR_VALUE.into(),
-                original: current.clone(),
+                original: seeded.clone(),
                 runtime_install_dir: runtime_value.clone(),
                 created_unix: now_unix(),
             };
             backup_created = b.create(backup_path)?;
             // Lost a race with another setup: use what is on disk.
-            if backup_created { current.clone() } else { Backup::load(backup_path)?.and_then(|b| b.original) }
+            if backup_created { seeded.clone() } else { Backup::load(backup_path)?.and_then(|b| b.original) }
         }
     };
 
@@ -1306,9 +1388,25 @@ pub struct RestoreReport {
 }
 
 /// `setup --restore`: put back the original `InstallDir`, then delete the backup. The runtime folder is left alone.
-pub fn restore(backup_path: &Path, key: &dyn LauncherKey) -> Result<RestoreReport, RuntimeError> {
-    let backup = Backup::load(backup_path)?.ok_or_else(|| RuntimeError::NoBackup(backup_path.to_path_buf()))?;
+///
+/// Without a machine backup, an older per-user setup's backup (`legacy_backup`) is used instead, but only while
+/// `InstallDir` still names a Daisy runtime (that setup's): its original is put back and it is deleted.
+pub fn restore(backup_path: &Path, legacy_backup: Option<&Path>, key: &dyn LauncherKey) -> Result<RestoreReport, RuntimeError> {
     let current = key.read_install_dir().map_err(|e| registry_err("reading", e))?;
+    let (backup_path, backup) = match Backup::load(backup_path)? {
+        Some(b) => (backup_path, b),
+        None => {
+            let names_runtime = current.as_deref().and_then(crate::games::normalize_install_dir).is_some_and(|d| is_runtime_dir(&d));
+            let legacy = legacy_backup.filter(|_| names_runtime).map(|p| Backup::load(p).map(|b| b.map(|b| (p, b)))).transpose()?.flatten();
+            match legacy {
+                Some((p, b)) => {
+                    tracing::info!(backup = %p.display(), "setup --restore: no machine backup; using the older per-user setup's");
+                    (p, b)
+                }
+                None => return Err(RuntimeError::NoBackup(backup_path.to_path_buf())),
+            }
+        }
+    };
     let is_original = match (&current, &backup.original) {
         (Some(c), Some(o)) => c == o || same_dir(c, o),
         (None, None) => true,

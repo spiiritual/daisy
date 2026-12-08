@@ -972,6 +972,7 @@ fn setup_command(args: SetupArgs) -> ExitCode {
         .collect();
     let user_dir_warning = runtime::user_writable_warning(&runtime_dir, &user_dirs);
     let key = runtime::WindowsLauncherKey;
+    let legacy = runtime::LegacyOrigin::from_env(daisy_daemon::data_dir().as_deref(), |k| std::env::var_os(k));
     let text = !args.json;
     let r: Result<serde_json::Value, runtime::RuntimeError> = match args.action {
         SetupAction::Status => runtime::status(&runtime_dir, &backup, &key).map(|s| {
@@ -980,7 +981,7 @@ fn setup_command(args: SetupArgs) -> ExitCode {
             }
             serde_json::json!({ "ok": true, "status": s })
         }),
-        SetupAction::Restore => runtime::restore(&backup, &key).map(|rep| {
+        SetupAction::Restore => runtime::restore(&backup, legacy.user_backup.as_deref(), &key).map(|rep| {
             if text {
                 match &rep.install_dir {
                     Some(d) => println!("Restored InstallDir to {d}."),
@@ -1005,6 +1006,7 @@ fn setup_command(args: SetupArgs) -> ExitCode {
                 signatures: &runtime::Authenticode,
                 daemon_exe,
                 installer_url: runtime::INSTALLER_URL.into(),
+                legacy,
             };
             if text {
                 println!("Setting up the Daisy runtime in {}…", runtime_dir.display());

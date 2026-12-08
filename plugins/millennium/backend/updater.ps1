@@ -281,12 +281,23 @@ function Install-DaisyFiles([string]$Staging, [string]$Dir) {
     }
 }
 
-# Remove the .old files an earlier update couldn't (its .exe was running then), outside backend\data\.
+# Tidy the .old files of an earlier update or install, outside backend\data\. "<file>.old" (or
+# "<file>.<guid>.old") next to its <file> is a leftover (its .exe was running then): removed. Without its <file> it is
+# all that's left of a swap interrupted between moving the old copy aside and copying the new one: put back.
 function Remove-DaisyLeftovers([string]$Dir) {
     $root = $Dir.TrimEnd('\') + '\'
-    Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -Filter '*.old' -ErrorAction SilentlyContinue |
-        Where-Object { -not (Test-DaisyProtectedPath $_.FullName.Substring($root.Length)) } |
-        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+    $olds = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -Filter '*.old' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '\.old$' -and -not (Test-DaisyProtectedPath $_.FullName.Substring($root.Length)) })
+    foreach ($f in $olds) {
+        $target = $f.FullName -replace '(\.[0-9a-f]{32})?\.old$', ''
+        try {
+            if (Test-Path -LiteralPath $target) {
+                Remove-Item -LiteralPath $f.FullName -Force
+            } else {
+                [IO.File]::Move($f.FullName, $target)
+            }
+        } catch {}
+    }
 }
 
 function Get-DaisyProp($Object, [string]$Name) {
@@ -328,11 +339,11 @@ $work = $null
 $from = $null
 $exitCode = 0
 try {
+    Remove-DaisyLeftovers $PluginDir # (first: it may put plugin.json back)
     $manifest = [IO.File]::ReadAllText((Join-Path $PluginDir 'plugin.json')) | ConvertFrom-Json
     $from = [string](Get-DaisyProp $manifest 'version')
     if ($null -eq (ConvertTo-DaisyVersion $from)) { throw "plugin.json's version '$from' isn't X.Y.Z" }
     Write-DaisyStatus @{ state = 'checking'; current = $from }
-    Remove-DaisyLeftovers $PluginDir
     $work = Join-Path ([IO.Path]::GetTempPath()) ('daisy-update-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($work)
 

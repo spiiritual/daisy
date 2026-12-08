@@ -124,9 +124,10 @@ pub struct Overlay {
     vp: (f32, f32),
     fps_seed: u32,
     chat_scroll: ScrollHandle,
-    /// The model's `friends_rev` / `invites_rev` last copied into `ui` (live mode only).
+    /// The model's `friends_rev` / `invites_rev` last copied into `ui` (live mode only), and `games_rev` last acted on.
     friends_rev: u64,
     invites_rev: u64,
+    games_rev: u64,
     /// The user picked a presence in this run: from then on it is ours, not the daemon's snapshot.
     presence_picked: bool,
     /// Where settings are saved, and what was last written (or loaded), so unchanged settings aren't rewritten.
@@ -214,6 +215,13 @@ impl Overlay {
                 InputEvent::Cancel => this.escape(window, cx),
                 InputEvent::Changed => cx.notify(),
             }),
+            // Alt+Tab, Win+D, a click on another app or monitor, a link opening the browser: close at once, so no
+            // click-blocking shade is left over the desktop, and leave focus wherever the user went.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() && this.model.open {
+                    this.dismiss(cx);
+                }
+            }),
         ];
 
         // Toast lifetimes and the (preview) FPS counter.
@@ -246,6 +254,7 @@ impl Overlay {
             chat_scroll: ScrollHandle::new(),
             friends_rev: 0,
             invites_rev: 0,
+            games_rev: 0,
             presence_picked: false,
             store: opts.store.clone(),
             last_saved,
@@ -256,6 +265,10 @@ impl Overlay {
         };
         // The preview's placeholder people (live data asks once the daemon's snapshot arrives).
         overlay.request_avatars();
+        // Live, the hotkey (registered at startup to settle which one works) waits for a game.
+        if !overlay.preview {
+            overlay.sync_hotkey(cx);
+        }
         overlay
     }
 
@@ -381,17 +394,61 @@ impl Overlay {
             }
             Intent::Quit => self.quit(cx),
         }
+        self.sync_game(cx);
         // Game pids / session may have changed what the closed layer shows.
         self.sync_closed_layer(cx);
     }
 
+    /// A game started or ended (live only; the preview has no daemon).
+    fn sync_game(&mut self, cx: &mut Context<Self>) {
+        if self.model.games_rev == self.games_rev {
+            return;
+        }
+        self.games_rev = self.model.games_rev;
+        // A new match / game: everyone can be invited again.
+        self.ui.invited.clear();
+        if !self.model.game_running() {
+            // Nothing left to overlay: don't leave a shade over the desktop.
+            self.dismiss(cx);
+        }
+        self.sync_hotkey(cx);
+    }
+
+    /// Whether the global hotkey should be held: live, only while a game runs, so it is never swallowed on the desktop.
+    fn hotkey_wanted(&self) -> bool {
+        self.preview || self.model.game_running()
+    }
+
+    /// Register or release the global hotkey to match [`Overlay::hotkey_wanted`].
+    fn sync_hotkey(&mut self, cx: &mut Context<Self>) {
+        let want = self.hotkey_wanted();
+        if self.ui.capturing_hotkey || want == self.hotkey.is_some() {
+            return;
+        }
+        if !want {
+            tracing::info!("no game running: overlay hotkey released");
+            self.hotkey = None;
+            return;
+        }
+        let spec = self.ui.settings.hotkey.clone();
+        match register_hotkey(&spec, &self.hotkey_tx) {
+            Ok(h) => {
+                tracing::info!(hotkey = %spec.label(), "game running: overlay hotkey registered");
+                self.hotkey = Some(h);
+            }
+            Err(e) => {
+                tracing::warn!("{e}");
+                let sub = format!("{} is in use by another app · pick another in Settings", spec.label());
+                self.push_toast(Toast::new(ToastKind::Info, "Overlay hotkey is off", sub), true, cx);
+            }
+        }
+    }
+
     /// The rect to cover (the game's client area, else the primary monitor) and the window to restore focus to.
     fn target(&self, game_pid: Option<u32>) -> (win32::Rect, Option<Hwnd>) {
-        let pids = self.model.candidate_pids(game_pid);
-        match win32::find_game_window(&pids) {
-            Some(game) => (win32::client_rect_on_screen(game).unwrap_or_else(win32::primary_monitor_rect), Some(game)),
-            None => (win32::primary_monitor_rect(), win32::foreground_window().filter(|h| *h != self.hwnd)),
-        }
+        let game = win32::find_game_window(&self.model.candidate_pids(game_pid));
+        let rect = game.and_then(win32::client_rect_on_screen).unwrap_or_else(win32::primary_monitor_rect);
+        (rect, win32::restore_target(game, win32::foreground_window(), self.hwnd))
     }
 
     pub fn open(&mut self, source: TriggerSource, game_pid: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
@@ -434,11 +491,22 @@ impl Overlay {
         .detach();
     }
 
+    /// Close by the user's hand (Esc, the hotkey, the shade, ...): focus goes back to where it was on open.
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.close_with(true, cx);
+    }
+
+    /// Close because the user went elsewhere (or the game is gone): leave focus where it is now.
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        self.close_with(false, cx);
+    }
+
+    fn close_with(&mut self, restore_focus: bool, cx: &mut Context<Self>) {
         if !self.model.open {
             return;
         }
-        tracing::info!(restore_to = ?self.restore_to, "closing overlay");
+        let restore_to = self.restore_to.take().filter(|_| restore_focus);
+        tracing::info!(?restore_to, "closing overlay");
         self.model.set_open(false, None);
         self.send(UiCommand::SetOverlayOpen { open: false });
         self.ui.popover = false;
@@ -459,7 +527,6 @@ impl Overlay {
 
         // Deferred like in `open`: these Win32 calls re-enter the window procedure.
         let overlay = self.hwnd;
-        let restore_to = self.restore_to.take();
         cx.spawn(async move |_this, _cx| {
             win32::set_click_through(overlay, true);
             if !keep {
@@ -663,7 +730,7 @@ impl Overlay {
                 }
             }
         }
-        if self.hotkey.is_none() {
+        if self.hotkey.is_none() && self.hotkey_wanted() {
             let old = self.ui.settings.hotkey.clone();
             match register_hotkey(&old, &self.hotkey_tx) {
                 Ok(h) => self.hotkey = Some(h),
@@ -674,6 +741,8 @@ impl Overlay {
                 }
             }
         }
+        // A new hotkey picked with no game running was only checked: release it until one starts.
+        self.sync_hotkey(cx);
         cx.notify();
     }
 
@@ -909,7 +978,7 @@ impl Overlay {
     /// The prototype's demo strip: a squad invite, an achievement, and a friend coming online.
     fn preview_toasts(&mut self, cx: &mut Context<Self>) {
         let detail = "Rainbow Six Siege · casual squad · 1 of 5";
-        self.ui.data.invite = Some(GameInvite { from: "v".into(), detail: detail.into(), joining: false, invite_id: None });
+        self.ui.data.invite = Some(GameInvite { from: "v".into(), from_name: "Vireo".into(), detail: detail.into(), joining: false, invite_id: None });
         if let Some(f) = self.ui.data.friend_mut("n") {
             f.presence = Presence::Online;
             f.status = "Online · just now".into();

@@ -190,7 +190,7 @@ impl Overlay {
             .child(measure(&self.measured, view, store::bar))
             // Brand: the mark only, no wordmark.
             .child(div().flex().items_center().mr(px(12.)).child(mark(20.)))
-            .children(tabs.map(|(p, i)| self.tab(p, i, cx)))
+            .children(tabs.into_iter().filter(|(p, _)| self.ui.has_panel(*p)).map(|(p, i)| self.tab(p, i, cx)))
             .child(div().w(px(1.)).h(px(20.)).bg(hair()).mx(px(8.)))
             .child(me)
             .child(close)

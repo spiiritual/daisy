@@ -201,12 +201,15 @@ fn prefer_args(mut rest: impl Iterator<Item = String>, json: bool) -> Result<Acc
     }
 }
 
-/// `run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]`
+/// `run <product_id> [--account <id_or_name>] [--exe <path>] [--dir <install_dir>] [--bind-stub-pipes] [-- <game args>…]`
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunArgs {
     pub product_id: u32,
     pub account: Option<String>,
     pub exe: Option<PathBuf>,
+    /// The game's install root (its saves, manifest…), when `--exe` is in a subfolder of it (`Executables\Exe`)
+    /// or the registry doesn't list the game.
+    pub dir: Option<PathBuf>,
     pub bind_stub_pipes: bool,
     /// Everything after `--`, passed to the game as is.
     pub game_args: Vec<String>,
@@ -265,8 +268,10 @@ Direct use:
   daisy-daemon friends [--account <id_or_name>] [--json]
                                                 list an account's friends and friend requests (signs in; asks
                                                 demux, appearing invisible)
-  daisy-daemon run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]
-                                                start an installed game signed in with a stored account
+  daisy-daemon run <product_id> [--account <id_or_name>] [--exe <path>] [--dir <install_dir>] [--bind-stub-pipes]
+                   [-- <game args>…]
+                                                start an installed game signed in with a stored account; --dir: the
+                                                game's install root (default: the registry's, else --exe's folder)
   daisy-daemon verify <product_id> [--dir <path>] [--json]
                                                 check an installed game's files against its uplay_install.manifest
                                                 (offline, read-only); exit 0 = OK, 3 = problems found, 1 = error
@@ -450,6 +455,7 @@ impl Command {
                     match a.as_str() {
                         "--account" => run.account = Some(value("--account", &mut rest)?),
                         "--exe" => run.exe = Some(value("--exe", &mut rest)?.into()),
+                        "--dir" => run.dir = Some(value("--dir", &mut rest)?.into()),
                         "--bind-stub-pipes" => run.bind_stub_pipes = true,
                         "--" => run.game_args = rest.by_ref().collect(),
                         p if product.is_none() && !p.starts_with('-') => product = Some(product_id("run", p)?),
@@ -468,9 +474,21 @@ impl Command {
             "update" => Ok(Command::Update(product_args("update", rest, true)?)),
             "setup" => Ok(Command::Setup(setup_args(rest)?)),
             "listen" => Ok(Command::Listen(listen_args(rest)?)),
-            _ => Ok(Command::Serve(Cli::parse(args))),
+            _ if launcher_args(&args) => Ok(Command::Serve(Cli::parse(args))),
+            other => Err(usage(format!("unknown command {other:?} (launcher mode needs a -upc_… or -uplay_… flag)"))),
         }
     }
+}
+
+/// Arguments the Ubisoft launcher chain passed (launcher mode): any `-upc_…` / `-uplay_…` flag, known or one a
+/// launcher update added, or nothing but `--bind-stub-pipes`. Anything else (a mistyped subcommand, `--version`) is
+/// a usage error rather than holding the launcher pipes for minutes.
+fn launcher_args(args: &[String]) -> bool {
+    let launcher_flag = |a: &String| {
+        let a = a.to_ascii_lowercase();
+        a.starts_with("-upc_") || a.starts_with("-uplay_")
+    };
+    args.iter().any(launcher_flag) || args.iter().all(|a| a == "--bind-stub-pipes")
 }
 
 #[cfg(test)]
@@ -489,8 +507,20 @@ mod tests {
         assert!(cli.steam_mode && cli.game_starter && cli.bind_stub_pipes);
         assert_eq!(cli.ignored, vec!["-x".to_string()]);
         assert_eq!(parse(&[]).unwrap(), Command::Serve(Cli::default()));
-        // Anything that isn't a subcommand keeps the never-fail launcher behaviour.
+        // Anything with a launcher flag keeps the never-fail launcher behaviour, unknown words and flags included.
         assert!(matches!(parse(&["whatever", "-upc_uplay_id", "3352"]).unwrap(), Command::Serve(c) if c.uplay_id == Some(3352)));
+        assert!(matches!(parse(&["-uplay_new_flag_from_an_update", "x"]).unwrap(), Command::Serve(c) if c.ignored.len() == 2));
+        assert!(matches!(parse(&["-UPC_GAME_STARTER"]).unwrap(), Command::Serve(_)));
+        assert!(matches!(parse(&["--bind-stub-pipes"]).unwrap(), Command::Serve(c) if c.bind_stub_pipes));
+    }
+
+    #[test]
+    fn a_mistyped_command_is_a_usage_error_not_launcher_mode() {
+        for args in [&["lisen"][..], &["--version"], &["-v"], &["lisen", "--stop"], &["--bind-stub-pipes", "lisen"], &["upc_uplay_id"]] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        let e = parse(&["lisen"]).unwrap_err();
+        assert!(e.0.contains("\"lisen\""), "{e}");
     }
 
     #[test]
@@ -555,10 +585,21 @@ mod tests {
                 product_id: 3352,
                 account: Some("Bob".into()),
                 exe: Some(r"D:\x\UNO.exe".into()),
+                dir: None,
                 bind_stub_pipes: true,
                 game_args: vec!["-a".into(), "--b".into()],
             })
         );
+        assert_eq!(
+            parse(&["run", "3352", "--exe", r"D:\G\Executables\Exe\G.exe", "--dir", r"D:\G"]).unwrap(),
+            Command::Run(RunArgs {
+                product_id: 3352,
+                exe: Some(r"D:\G\Executables\Exe\G.exe".into()),
+                dir: Some(r"D:\G".into()),
+                ..Default::default()
+            })
+        );
+        assert!(parse(&["run", "3352", "--dir"]).is_err());
         assert!(parse(&["run"]).is_err());
         assert!(parse(&["run", "uno"]).is_err());
         assert!(parse(&["run", "3352", "--account"]).is_err());

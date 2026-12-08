@@ -12,6 +12,7 @@ reads stdout to EOF, which is how Millennium's own implementation behaves (so a 
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -355,6 +356,54 @@ class CliHelpers(unittest.TestCase):
         self.assertFalse(games[0]["owned"])
 
 
+class FrontendBackendContract(unittest.TestCase):
+    """Millennium 3.6.3 calls main.lua's functions with the frontend object's values as positional arguments, in its
+    keys' sorted order. Every `backend('X', { keys })` in index.js must therefore meet `function X(...)` binding exactly
+    those keys, sorted, through call_args."""
+
+    def exported(self):
+        lua = (BACKEND / "main.lua").read_text(encoding="utf-8")
+        out = {}
+        for m in re.finditer(r"^function (\w+)\((.*?)\)\n(.*?)(?=^function |\Z)", lua, re.S | re.M):
+            name, params, body = m.groups()
+            c = re.search(r"call_args\(\{([^}]*)\}", body)
+            out[name] = (params, [s.strip().strip('"') for s in c.group(1).split(",")] if c else None)
+        return out
+
+    def test_every_frontend_call_matches_the_backends_parameters(self):
+        js = (BACKEND.parent / "frontend" / "index.js").read_text(encoding="utf-8")
+        exported = self.exported()
+        calls = re.findall(r"backend\('(\w+)'(?:,\s*\{([^}]*)\})?", js)
+        calls += [(m, "profile_id: id") for m in re.findall(r"accountAction\('(\w+)'", js)]  # accountAction sends { profile_id }
+        self.assertGreater(len(calls), 20)
+        for method, obj in calls:
+            keys = sorted(re.findall(r"(\w+)\s*:", obj or ""))
+            self.assertIn(method, exported, f"the frontend calls {method}, which main.lua doesn't export")
+            params, names = exported[method]
+            if keys:
+                self.assertEqual((params, names), ("...", keys), f"{method}: the frontend sends {keys}")
+        for name, (params, names) in exported.items():
+            if names is None:
+                self.assertEqual(params, "", f"{name} takes arguments only through call_args")
+            else:
+                self.assertEqual(params, "...", name)
+                self.assertEqual(names, sorted(names), f"{name}: call_args names must be in sorted order")
+
+    def test_the_live_findings_this_is_built_on(self):
+        # What Millennium 3.6.3 did in the live client (GetInstallDefaults, probed over CDP): keys sorted whatever the JS
+        # order, a lone key's value passed bare, null kept in place, undefined dropped. call_args reads exactly that.
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        lua = new_lua()
+        MillenniumMocks(lua, Path(d.name), lambda cmd: "").install()
+        g = lua.globals()
+        lua.execute((BACKEND / "main.lua").read_text(encoding="utf-8"))
+        name_first = json.loads(g.GetInstallDefaults("Zed Probe", 1843))
+        self.assertTrue(name_first["dir"].endswith("Zed Probe"), name_first)
+        self.assertTrue(json.loads(g.GetInstallDefaults(None, 1843))["dir"].endswith("Ubisoft 1843"))
+        self.assertFalse(json.loads(g.GetInstallDefaults(1843, "Zed Probe"))["ok"], "the old, unsorted reading")
+
+
 class MillenniumMocks:
     """Just enough of Millennium's Lua modules for main.lua."""
 
@@ -434,6 +483,13 @@ class LoadsMainLua(unittest.TestCase):
     def tearDown(self):
         if hasattr(self, "tmp"):
             self.tmp.cleanup()
+
+    @staticmethod
+    def millennium(fn, **kwargs):
+        """Call exported `fn` the way Millennium 3.6.3 does for `callServerMethod(plugin, fn, kwargs)` (checked in the
+        live client): the object's values as positional arguments in its keys' sorted order, `null` (None) keeping its
+        place. Returns the decoded JSON answer."""
+        return json.loads(fn(*[kwargs[k] for k in sorted(kwargs)]))
 
 
 class MainLua(LoadsMainLua):
@@ -668,7 +724,7 @@ class Jobs(LoadsMainLua):
 
     def start(self):
         lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": str(self.fake)})
-        self.lua, self.g, self.bdir = lua, g, bdir
+        self.lua, self.g, self.bdir, self.mocks = lua, g, bdir, mocks
         self.dir = str(self.fake_dir / "games" / "Assassin's Creed Unity")
         return g
 
@@ -746,11 +802,12 @@ class Jobs(LoadsMainLua):
         self.assertEqual((game["installed"], game["install_dir"], game["exe"]), (True, self.dir, exe))
         self.assertNotIn("job", game)
         self.assertNotIn("pending_dir", self.state()["products"]["720"])
-        # PLAY: `run` gets the executable, since the registry doesn't know this folder.
+        # PLAY: `run` gets the executable and the install folder, since the registry doesn't know this folder.
         self.calls.clear()
         r = json.loads(g.Launch(self.t(product_id=720)))
         self.assertTrue(r["ok"], r)
-        self.assertTrue(any("'run','720','--exe','" + exe.replace("'", "''") + "'" in c for c in self.calls), self.calls)
+        q = lambda s: "'" + s.replace("'", "''") + "'"
+        self.assertTrue(any(f"'run','720','--exe',{q(exe)},'--dir',{q(self.dir)}" in c for c in self.calls), self.calls)
         p = self.state()["products"]["720"]
         self.assertEqual((p["pid"], p["start"].isdigit()), (r["pid"], True), "PID + start time, like every spawn")
 
@@ -991,7 +1048,9 @@ class Jobs(LoadsMainLua):
             return next(c for c in self.calls if "Start-Process" in c)
 
         self.assertIn(f"'run','4000','--account','{self.P2}'", launched_with(4000), "the chosen account")
-        self.assertIn(f"'run','3352','--account','{self.P3}'", launched_with(3352), "the only owner")
+        uno = launched_with(3352)
+        self.assertIn(f"'run','3352','--account','{self.P3}'", uno, "the only owner")
+        self.assertNotIn("'--dir'", uno, "not our install: daisy-daemon finds it (no --exe, no --dir)")
         self.assertNotIn("--account", launched_with(9999), "nobody stored owns it: daisy-daemon decides")
         # Removing an account refreshes the cache: the game it was chosen for goes back to the default.
         self.assertTrue(json.loads(g.RemoveAccount(self.t(profile_id=self.P2)))["ok"])
@@ -1085,6 +1144,59 @@ class Jobs(LoadsMainLua):
         self.assertNotIn("steam_account", self.state()["products"]["1843"])
         lib = {x["product_id"]: x for x in json.loads(g.GetLibrary())["games"]}
         self.assertNotIn("steam_account", lib[1843], "one owner left: no picker")
+
+    def test_every_call_the_way_millennium_makes_it(self):
+        # Millennium 3.6.3 hands main.lua positional arguments in sorted key order, so a backend reading only
+        # `args.<key>` saw nothing: INSTALL failed, the picker reset to automatic and the install folder lost its name.
+        m, sid = self.millennium, "76561198000000001"
+        self.accounts((self.P1, "One", True), (self.P2, "Two", False))
+        self.library({"product_id": 720, "name": "Assassin's Creed Unity", "owned": True, "installed": False, "accounts": [self.P1],
+                      "start_exe": "Bin\\game.exe"},
+                     {"product_id": 4000, "name": "Both", "owned": True, "installed": True, "install_dir": "C:\\g\\Both", "accounts": [self.P1, self.P2]},
+                     {"product_id": 1843, "name": "Siege", "owned": True, "installed": False, "steam_app_id": 359550, "accounts": [self.P1, self.P2]})
+        g = self.start()
+        g.GetLibrary()
+        # (name, product_id)
+        d = m(g.GetInstallDefaults, product_id=720, name="Assassin's Creed® Unity")
+        self.assertEqual(d["dir"], os.path.join(d["root"], "Assassin's Creed Unity"))
+        d = m(g.GetInstallDefaults, product_id=720, name=None)  # (a JS undefined is sent as null)
+        self.assertEqual(d["dir"], os.path.join(d["root"], "Ubisoft 720"))
+        # (product_id, profile_id): the chosen account is kept, "" goes back to automatic.
+        r = m(g.SetGameAccount, product_id=4000, profile_id=self.P2)
+        self.assertEqual((r["ok"], r["account"], r["account_choice"]), (True, self.P2, self.P2))
+        self.assertEqual(self.state()["products"]["4000"]["account"], self.P2)
+        r = m(g.SetGameAccount, product_id=4000, profile_id="")
+        self.assertEqual((r["ok"], r["account"], r.get("account_choice")), (True, self.P1, None))
+        self.assertEqual(m(g.SetGameAccount, product_id=4000, profile_id="x; calc")["error"], "That isn't a Ubisoft profile id.")
+        # (steam_id), then (product_id, profile_id) for a Steam-owned game.
+        self.assertEqual(m(g.SetSteamUser, steam_id=sid)["steam_id"], sid)
+        self.assertFalse(m(g.SetSteamUser, steam_id="1 & calc")["ok"])
+        r = m(g.SetSteamGameAccount, product_id=1843, profile_id=self.P2)
+        self.assertEqual((r["ok"], r["account_choice"]), (True, self.P2), r)
+        self.assertIn(f"accounts prefer 1843 {self.P2} --steam-id {sid}", self.daemon_calls())
+        # (product_id) alone: the bare value.
+        self.assertIsNone(m(g.GetJobStatus, product_id=720).get("job"))
+        self.assertEqual(m(g.Stop, product_id=4000), {"ok": True, "stopped": False})
+        self.assertFalse(m(g.CancelJob, product_id=720)["cancelled"])
+        self.assertEqual(m(g.StartUpdate, product_id=720)["error"], "This game isn't installed. Click INSTALL instead.")
+        # (install_dir, product_id)
+        self.script("install", STARTED, "SLEEP 120")
+        r = m(g.StartInstall, product_id=720, install_dir=self.dir)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["install_dir"], self.dir)
+        self.wait(lambda s: s["state"] == "running")
+        self.assertTrue(m(g.CancelJob, product_id=720)["cancelled"])
+        self.assertIn(f'install 720 --dir "{self.dir}" --account {self.P1} --json', (self.fake_dir / "calls.txt").read_text())
+        self.assertFalse(m(g.StartInstall, product_id=720, install_dir="games\\relative")["ok"])
+        # (profile_id)
+        self.assertTrue(m(g.SetDefaultAccount, profile_id=self.P2)["ok"])
+        self.assertIn(f"accounts default {self.P2}", self.daemon_calls())
+        self.assertEqual(m(g.RemoveAccount, profile_id="..\\x")["error"], "That isn't a Ubisoft profile id.")
+        self.assertTrue(m(g.RemoveAccount, profile_id=self.P1)["ok"])
+        self.assertIn(f"accounts remove {self.P1}", self.daemon_calls())
+        # (message)
+        self.assertTrue(m(g.Log, message="hello from the frontend")["ok"])
+        self.assertIn(("info", "[daisy] [frontend] hello from the frontend"), self.mocks.logs)
 
     def test_steam_owned_game_with_a_daemon_without_accounts_prefer(self):
         # An older daisy-daemon (no `accounts prefer`): the picker still shows the automatic choice, saving fails cleanly.
@@ -1675,14 +1787,23 @@ class RuntimeLua(FakeSpawns):
         self.assertIn("too long", r["error"])
         self.assertTrue(any(c.startswith("taskkill /PID 7001") for c in self.calls))
 
-    def test_only_true_or_false(self):
+    def test_only_true_or_false_however_millennium_passes_it(self):
         g = self.start()
-        for bad in ("true", 1, None, "enable", self.lua.table_from([True])):
-            r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=bad)))
+        t = self.lua.table_from
+        # Millennium 3.6.3 turns `{ enabled: true }` into the bare value; a table (the tests, another Millennium) too.
+        for good, action in ((True, "enable"), ("true", "enable"), (False, "restore"), ("false", "restore"),
+                             (t({"enabled": True}), "enable"), (t({"enabled": False}), "restore"), (t({"enabled": "false"}), "restore"),
+                             (t([True]), "enable"), (t([False]), "restore")):
+            r = self.j(g.SetRuntimeEnabled(good))
+            self.assertEqual((r["ok"], r.get("action")), (True, action), good)
+            self.alive.clear()  # that administrator step is over
+        spawned = self.spawned
+        for bad in ((), (None,), (1,), (0,), ("enable",), ("",), ("True",), ("yes",), (t({}),), (t({"enabled": 1}),),
+                    (t({"enabled": "maybe"}),), (t({"enabled": t([True])}),), (t({"enabled": None}),), (t([None]),)):
+            r = self.j(g.SetRuntimeEnabled(*bad))
             self.assertFalse(r["ok"], bad)
-        self.assertFalse(self.j(g.SetRuntimeEnabled(None))["ok"])
-        self.assertFalse(self.j(g.SetRuntimeEnabled("true"))["ok"])
-        self.assertEqual(self.spawned, 0)
+            self.assertIn("must be true or false", r["error"])
+        self.assertEqual(self.spawned, spawned, "nothing started for a refused value")
 
     def test_no_command_injection_through_the_daemon_path(self):
         import base64
@@ -2092,7 +2213,10 @@ class ListenerLua(FakeSpawns):
                            ("paused 1234", "paused"), ("not running", "not running"),
                            ("2026-12-08T02:54:04Z  INFO daisy_daemon: listen\r\nactive 720\r\n", "active"),
                            ("error: unexpected argument '--status'", None), ("", None), (None, None),
-                           ("paused x", None), ("active", None), ("dormant yes", None)):
+                           ("paused x", None), ("active", None), ("dormant yes", None),
+                           ("paused", "paused"), (" PAUSED \r\n", "paused"), ("paused 12,34", "paused"), ("paused 1,2,3", "paused"),
+                           ("paused 12,", None), ("paused ,12", None), ("paused 12,,34", None), ("paused 12,x", None),
+                           ("paused 12, 34", None), ("paused,12", None)):
             self.assertEqual(cli.listen_state(text), want, text)
         for text, want in (("exit 0\r\n", 0), ("exit 3", 3), ("exit -1", -1), ("timeout 4242", None), ("", None)):
             self.assertEqual(cli.run_wait_exit_code(text), want, text)
@@ -2385,6 +2509,26 @@ class ReleaseServer:
 
 class SelfUpdateLibrary(unittest.TestCase):
     """updater.ps1's version, URL and zip-entry rules (its functions, dot-sourced)."""
+
+    def test_leftovers_are_removed_or_put_back(self):
+        # Remove-DaisyLeftovers (shared with install.ps1): an .old next to its file was a running .exe (removed); an
+        # .old without its file is what an interrupted swap left (put back); backend\data\ is never touched.
+        guid = "0123456789abcdef0123456789abcdef"
+        files = {"bin/daisy-daemon.exe": "new", "bin/daisy-daemon.exe.old": "was running",
+                 f"bin/daisy-daemon.exe.{guid}.old": "was running too",
+                 "backend/main.lua.old": "the only copy", f"plugin.json.{guid}.old": "the only manifest",
+                 "backend/data/state.json.old": "user data", "backend/data/avatars/p1.txt.old": "user data",
+                 "notes.old.txt": "not an .old", "x.OLDER": "not an .old either"}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "daisy it's"
+            for rel, text in files.items():
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(text)
+            ps_json(f"Remove-DaisyLeftovers '{str(root).replace(chr(39), chr(39) * 2)}'; '[]'")
+            after = {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob("*") if p.is_file()}
+        self.assertEqual(after, {"bin/daisy-daemon.exe": "new", "backend/main.lua": "the only copy", "plugin.json": "the only manifest",
+                                 "backend/data/state.json.old": "user data", "backend/data/avatars/p1.txt.old": "user data",
+                                 "notes.old.txt": "not an .old", "x.OLDER": "not an .old either"})
 
     def test_version_compare(self):
         pairs = [["0.1.0", "0.2.0"], ["0.2.0", "0.1.0"], ["0.10.0", "0.2.0"], ["0.2.0", "0.10.0"], ["v1.2.3", "1.2.3"],
@@ -2983,6 +3127,45 @@ class PublicInstaller(unittest.TestCase):
         code, out = self.install("-Uninstall", "-Force", env=self.env(FAKE_ARGV_LOG=str(log), FAKE_SETUP_JSON=on))
         self.assertEqual(code, 0, out)
         self.assertFalse(self.target.exists())
+
+    def test_uninstall_refuses_when_it_cant_tell_whether_replace_is_on(self):
+        import shutil
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        daemon = self.target / "bin" / "daisy-daemon.exe"
+        log = Path(self.tmp.name) / "argv.log"
+        env = self.env(FAKE_ARGV_LOG=str(log))
+        env.pop("FAKE_SETUP_JSON", None)  # the stand-in then answers `{}`: no status
+        for case, prepare, why in (("no status", lambda: shutil.copy(self.fake_exe, daemon), "daisy-daemon didn't say"),
+                                   ("not a program", lambda: None, "daisy-daemon didn't say"),  # the zip's stand-in file
+                                   ("missing", lambda: daemon.unlink(), "is missing")):
+            with self.subTest(case):
+                self.assertEqual(self.install()[0], 0)
+                prepare()
+                log.unlink(missing_ok=True)
+                code, out = self.install("-Uninstall", env=env)
+                self.assertEqual(code, 1, out)
+                self.assertIn("Couldn't tell whether Replace Ubisoft Connect is on", out)
+                self.assertIn(why, out)
+                self.assertIn("run this again with -Force", out)
+                self.assertIn("Nothing was removed", out)
+                self.assertTrue((self.target / "plugin.json").exists())
+                self.assertNotIn(["listen", "--stop"], self.argv_log(log), "nothing stopped either")
+        # Sure it is off: -Force removes it without asking daisy-daemon (here: missing) anything.
+        code, out = self.install("-Uninstall", "-Force", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.target.exists())
+
+    def test_an_interrupted_swap_is_repaired_before_the_next_install(self):
+        self.server.release("0.1.0", release_zip("0.1.0"))
+        self.server.release("0.2.0", release_zip("0.2.0"), name="daisy-v0.2.0-windows-x64.zip")
+        self.assertEqual(self.install("-Version", "0.1.0")[0], 0)
+        # Killed between moving plugin.json aside and copying the new one: only plugin.json.old is left.
+        (self.target / "plugin.json").rename(self.target / "plugin.json.old")
+        code, out = self.install()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Updated v0.1.0 -> Daisy v0.2.0", out, "the old manifest was put back first")
+        self.assertEqual(json.loads((self.target / "plugin.json").read_text())["version"], "0.2.0")
+        self.assertEqual(sorted(p.name for p in self.target.rglob("*.old")), [])
 
     def test_piped_to_iex_it_leaves_the_session_alone(self):
         self.server.release("0.2.0", release_zip("0.2.0"))

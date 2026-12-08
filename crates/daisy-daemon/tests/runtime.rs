@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use daisy_daemon::commands::find_game_launcher;
 use daisy_daemon::launcher_registry::launcher_install_dir;
 use daisy_daemon::runtime::{
-    self, nsis, Backup, MemoryLauncherKey, RangeFetcher, RuntimeError, RuntimeManifest, SetupEnv, SetupReport,
+    self, nsis, Backup, LegacyOrigin, MemoryLauncherKey, RangeFetcher, RuntimeError, RuntimeManifest, SetupEnv, SetupReport,
     SignatureCheck, Source, BACKUP_FILE, RUNTIME_FILES, RUNTIME_MANIFEST, UPC_EXE,
 };
 use flate2::write::DeflateEncoder;
@@ -219,7 +219,7 @@ fn fake_ubisoft_connect(w: &World) -> PathBuf {
 }
 
 fn env<'a>(key: &'a MemoryLauncherKey, cdn: &'a MockCdn, sigs: &'a FakeSigs, w: &World) -> SetupEnv<'a> {
-    SetupEnv { key, fetcher: cdn, signatures: sigs, daemon_exe: w.daemon.clone(), installer_url: URL.into() }
+    SetupEnv { key, fetcher: cdn, signatures: sigs, daemon_exe: w.daemon.clone(), installer_url: URL.into(), legacy: LegacyOrigin::default() }
 }
 
 /// `setup` into `dir` with every file properly signed.
@@ -466,7 +466,7 @@ async fn restore_puts_the_original_back_and_removes_the_backup() {
     let (w, key, cdn) = (world(), uc_key(), cdn());
     setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
 
-    let rep = runtime::restore(&w.backup, &key).unwrap();
+    let rep = runtime::restore(&w.backup, None, &key).unwrap();
     assert_eq!(rep.install_dir.as_deref(), Some(UC_DIR));
     assert!(rep.registry_changed);
     assert_eq!(key.get().as_deref(), Some(UC_DIR));
@@ -474,7 +474,7 @@ async fn restore_puts_the_original_back_and_removes_the_backup() {
     assert!(w.runtime.join("uplay_r264.dll").exists(), "the runtime folder is left alone");
 
     // Nothing left to restore.
-    assert_eq!(runtime::restore(&w.backup, &key).unwrap_err().kind(), "no_backup");
+    assert_eq!(runtime::restore(&w.backup, None, &key).unwrap_err().kind(), "no_backup");
 
     // Setup again after a restore: a fresh backup of the (restored) original.
     setup(Source::Auto, &w, &key, &cdn).await.unwrap();
@@ -486,7 +486,7 @@ async fn restore_of_no_original_value_deletes_it() {
     let (w, key) = (world(), MemoryLauncherKey::with(None));
     setup(Source::Cdn, &w, &key, &cdn()).await.unwrap();
     assert!(key.get().is_some());
-    assert_eq!(runtime::restore(&w.backup, &key).unwrap().install_dir, None);
+    assert_eq!(runtime::restore(&w.backup, None, &key).unwrap().install_dir, None);
     assert_eq!(key.get(), None);
 }
 
@@ -496,7 +496,7 @@ async fn restore_refuses_when_something_else_changed_install_dir() {
     setup(Source::Cdn, &w, &key, &cdn()).await.unwrap();
     overwrite(&key, "E:/Ubisoft/");
     let writes = key.write_count();
-    let err = runtime::restore(&w.backup, &key).unwrap_err();
+    let err = runtime::restore(&w.backup, None, &key).unwrap_err();
     assert_eq!(err.kind(), "changed_elsewhere");
     assert!(err.to_string().contains("E:/Ubisoft/"));
     assert_eq!(key.get().as_deref(), Some("E:/Ubisoft/"));
@@ -505,8 +505,130 @@ async fn restore_refuses_when_something_else_changed_install_dir() {
 
     // Already back at the original (e.g. Ubisoft Connect reinstalled to the same place): just drop the backup.
     overwrite(&key, UC_DIR);
-    assert!(!runtime::restore(&w.backup, &key).unwrap().registry_changed);
+    assert!(!runtime::restore(&w.backup, None, &key).unwrap().registry_changed);
     assert!(!w.backup.exists());
+}
+
+/// An older Daisy's per-user setup: a runtime in `<root>\LocalAppData\daisy\runtime` that `InstallDir` names, and
+/// (if `original`) that setup's backup of the Ubisoft Connect folder it replaced.
+struct Legacy {
+    runtime: PathBuf,
+    backup: PathBuf,
+}
+
+fn legacy_setup(w: &World, original: Option<&str>) -> Legacy {
+    let data = w.root.join("LocalAppData").join("daisy");
+    let runtime = data.join("runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(runtime.join(RUNTIME_MANIFEST), "{}").unwrap();
+    let backup = data.join(BACKUP_FILE);
+    if let Some(o) = original {
+        let b = Backup {
+            format: 1,
+            key: runtime::LAUNCHER_KEY_DISPLAY.into(),
+            value: "InstallDir".into(),
+            original: Some(o.into()),
+            runtime_install_dir: launcher_install_dir(&runtime),
+            created_unix: 1,
+        };
+        assert!(b.create(&backup).unwrap());
+    }
+    Legacy { runtime, backup }
+}
+
+fn legacy_env<'a>(key: &'a MemoryLauncherKey, cdn: &'a MockCdn, sigs: &'a FakeSigs, w: &World, legacy: LegacyOrigin) -> SetupEnv<'a> {
+    SetupEnv { legacy, ..env(key, cdn, sigs, w) }
+}
+
+#[tokio::test]
+async fn migrating_from_a_legacy_per_user_runtime_records_ubisoft_connect_never_the_old_runtime() {
+    let (w, cdn, sigs) = (world(), cdn(), FakeSigs::default());
+    let uc = fake_ubisoft_connect(&w);
+    // The older setup's backup, written the way it wrote paths (backslashes).
+    let uc_original = format!(r"{}\", uc.display());
+    let old = legacy_setup(&w, Some(&uc_original));
+    let key = key_for(&old.runtime);
+    let legacy = LegacyOrigin { user_backup: Some(old.backup.clone()), standard_dir: None };
+
+    let rep = runtime::setup(Source::Auto, &w.runtime, &w.backup, &legacy_env(&key, &cdn, &sigs, &w, legacy.clone())).await.unwrap();
+    // The machine backup records the Ubisoft Connect folder the old setup replaced, not the old runtime.
+    assert_eq!(backup_original(&w).as_deref(), Some(uc_original.as_str()));
+    assert_eq!(rep.original_install_dir.as_deref(), Some(uc_original.as_str()));
+    assert!(rep.backup_created && rep.registry_changed);
+    assert!(rep.warnings.iter().any(|m| m.contains("older Daisy runtime")), "{:?}", rep.warnings);
+    // `auto` found the real Ubisoft Connect folder through it, and copied the runtime from there.
+    assert_eq!(rep.source, Some(Source::Local));
+    assert_eq!(cdn.request_count(), 0);
+    assert_eq!(key.get(), Some(rt_value(&w)));
+    assert!(old.backup.exists(), "the old backup is left as it was");
+
+    // Restore: back to the real Ubisoft Connect folder, not the old runtime.
+    let r = runtime::restore(&w.backup, legacy.user_backup.as_deref(), &key).unwrap();
+    assert_eq!(key.get().as_deref(), Some(uc_original.as_str()));
+    assert!(r.registry_changed && !w.backup.exists());
+    assert_eq!(r.backup_removed, w.backup);
+}
+
+#[tokio::test]
+async fn a_legacy_runtime_without_its_backup_falls_back_to_the_standard_folder_then_to_nothing() {
+    let (w, cdn, sigs) = (world(), cdn(), FakeSigs::default());
+    let old = legacy_setup(&w, None);
+    let standard = w.root.join("Program Files (x86)").join(runtime::STANDARD_LAUNCHER_SUBDIR);
+
+    // No standard folder either: nothing is recorded (restore removes InstallDir), with a warning.
+    let key = key_for(&old.runtime);
+    let legacy = LegacyOrigin { user_backup: Some(old.backup.clone()), standard_dir: Some(standard.clone()) };
+    let rep = runtime::setup(Source::Cdn, &w.runtime, &w.backup, &legacy_env(&key, &cdn, &sigs, &w, legacy.clone())).await.unwrap();
+    assert_eq!(backup_original(&w), None, "never the old runtime");
+    assert!(rep.warnings.iter().any(|m| m.contains("no Ubisoft Connect folder")), "{:?}", rep.warnings);
+    runtime::restore(&w.backup, None, &key).unwrap();
+    assert_eq!(key.get(), None);
+
+    // Ubisoft Connect in its standard folder: that is recorded.
+    fs::create_dir_all(&standard).unwrap();
+    let key = key_for(&old.runtime);
+    runtime::setup(Source::Cdn, &w.runtime, &w.backup, &legacy_env(&key, &cdn, &sigs, &w, legacy)).await.unwrap();
+    assert_eq!(backup_original(&w), Some(launcher_install_dir(&standard)));
+    runtime::restore(&w.backup, None, &key).unwrap();
+    assert_eq!(key.get(), Some(launcher_install_dir(&standard)));
+
+    // An old backup whose original is itself a Daisy runtime is no better than none.
+    let w2 = world();
+    let old2 = legacy_setup(&w2, Some(&launcher_install_dir(&old.runtime)));
+    let key = key_for(&old2.runtime);
+    let legacy = LegacyOrigin { user_backup: Some(old2.backup.clone()), standard_dir: Some(standard.clone()) };
+    runtime::setup(Source::Cdn, &w2.runtime, &w2.backup, &legacy_env(&key, &cdn, &sigs, &w2, legacy)).await.unwrap();
+    assert_eq!(backup_original(&w2), Some(launcher_install_dir(&standard)));
+
+    // A real Ubisoft Connect InstallDir is still recorded as is, whatever the old setup left behind.
+    let w3 = world();
+    let key = uc_key();
+    let legacy = LegacyOrigin { user_backup: Some(old2.backup.clone()), standard_dir: Some(standard) };
+    runtime::setup(Source::Cdn, &w3.runtime, &w3.backup, &legacy_env(&key, &cdn, &sigs, &w3, legacy)).await.unwrap();
+    assert_eq!(backup_original(&w3).as_deref(), Some(UC_DIR));
+}
+
+#[tokio::test]
+async fn restore_without_a_machine_backup_uses_the_legacy_per_user_one() {
+    let w = world();
+    let uc_original = r"C:\daisy-test-no-such-dir-7f3a91\Ubisoft Game Launcher\";
+    let old = legacy_setup(&w, Some(uc_original));
+    let key = key_for(&old.runtime);
+
+    // InstallDir still names the old runtime and only the old setup's backup exists: that one is restored.
+    let r = runtime::restore(&w.backup, Some(&old.backup), &key).unwrap();
+    assert_eq!(key.get().as_deref(), Some(uc_original));
+    assert_eq!((r.install_dir.as_deref(), r.registry_changed), (Some(uc_original), true));
+    assert_eq!(r.backup_removed, old.backup);
+    assert!(!old.backup.exists());
+
+    // InstallDir not a Daisy runtime (Ubisoft Connect already back): the old backup isn't touched.
+    let w2 = world();
+    let old = legacy_setup(&w2, Some(uc_original));
+    assert_eq!(runtime::restore(&w.backup, Some(&old.backup), &uc_key()).unwrap_err().kind(), "no_backup");
+    assert!(old.backup.exists());
+    // Neither backup: nothing to restore.
+    assert_eq!(runtime::restore(&w.backup, None, &key_for(&old.runtime)).unwrap_err().kind(), "no_backup");
 }
 
 #[tokio::test]
@@ -529,7 +651,7 @@ async fn unelevated_setup_fails_fast_before_downloading_or_writing_anything() {
 
     // Restore without elevation: same kind of error, nothing changed, backup kept.
     let unelevated = MemoryLauncherKey { deny_writes: true, ..MemoryLauncherKey::with(Some(&rt_value(&w))) };
-    let err = runtime::restore(&w.backup, &unelevated).unwrap_err();
+    let err = runtime::restore(&w.backup, None, &unelevated).unwrap_err();
     assert_eq!(err, RuntimeError::NeedsElevation { action: format!(r"restoring {}\InstallDir", runtime::LAUNCHER_KEY_DISPLAY) });
     assert!(err.to_string().contains("administrator"));
     assert_eq!(unelevated.get(), Some(rt_value(&w)));

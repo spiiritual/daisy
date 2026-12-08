@@ -503,6 +503,12 @@ async fn feed(kind: Kind, path: Arc<str>, mut server: NamedPipeServer, tx: mpsc:
     }
 }
 
+/// A pipe creation failed because the pipe exists (`first_pipe_instance`: `ERROR_ACCESS_DENIED`) or all its
+/// instances are busy (`ERROR_PIPE_BUSY`): another process serves it.
+fn pipes_held(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 231))
+}
+
 /// Bind the game pipes (failing if any exists: another launcher, or `run`, has them).
 fn bind_game_pipes(names: &PipeNames, tx: &mpsc::Sender<Accepted>, cap: Duration) -> io::Result<JoinSet<()>> {
     let mut set = JoinSet::new();
@@ -657,6 +663,11 @@ struct Active {
     /// A game has connected (a `prewarm` session is unclaimed until then: its first connection is checked against
     /// its product).
     claimed: bool,
+    /// `product_id` was named by the game itself (`uplay_ipc`, `uplay_api_process` or `game_start`); only then are
+    /// other products' connections dropped. A prewarm and a session `uplay_aux` opened are not: `uplay_aux`'s
+    /// `InitReq` may name another uplay id than the game's, so the first of those other pipes to name a product
+    /// either confirms it or replaces the session with one for that product.
+    confirmed: bool,
     tasks: JoinSet<()>,
     /// Game connections, plus the `daisy-app` control pipe's accept loop (whose connections are its own).
     conns: JoinSet<()>,
@@ -699,7 +710,8 @@ impl Active {
         let (st, grace, poll) = (state.clone(), cfg.grace, cfg.poll);
         let end = Box::pin(async move { lifecycle::wait_for_exit(&st, grace, startup, poll).await });
         tracing::info!(product_id = req.product_id, trigger = ?req.trigger, ms = started.elapsed().as_millis() as u64, "listen: game session started");
-        Some(Self { state, product_id: req.product_id, claimed: req.trigger != Trigger::Prewarm, tasks, conns, overlay, end })
+        let claimed = req.trigger != Trigger::Prewarm;
+        Some(Self { state, product_id: req.product_id, claimed, confirmed: claimed, tasks, conns, overlay, end })
     }
 
     fn serve<S>(&mut self, kind: Kind, path: Arc<str>, stream: S)
@@ -850,22 +862,33 @@ async fn watched_exit(w: &mut Option<PidWatch>) {
 const BUSY_SESSION: &str = "busy a game session is active";
 
 /// Serve the game pipes dormant until a game connects; see the module docs. Returns on `stop` or when the
-/// `watch_pid` process has exited. An `Err` means it could not start: the control pipe or a game pipe is taken
-/// (another listener, or a launcher), or `watch_pid` can't be watched.
+/// `watch_pid` process has exited. Game pipes another process holds at startup are waited for (status `paused`),
+/// as after a pause. An `Err` means it could not start: the control pipe is taken (another listener), a game pipe
+/// could not be created for another reason, or `watch_pid` can't be watched.
 pub async fn listen(cfg: ListenConfig, factory: Arc<dyn SessionFactory>, watch_pid: Option<u32>) -> io::Result<ListenExit> {
     let watched = watch_pid.map(PidWatch::new).transpose()?;
     let security = Arc::new(PipeSecurity::current_user()?);
     let ctl_first = security.create(&cfg.ctl_pipe, true)?;
     let (ctl_tx, ctl_rx) = mpsc::channel(8);
     let (acc_tx, acc_rx) = mpsc::channel(16);
-    let feeds = bind_game_pipes(&cfg.pipes, &acc_tx, cfg.retry_cap)?;
+    // Another process (a launcher, a `run`, a game's own stub) holding the game pipes: wait for them like after a
+    // pause instead of failing, so the listener is up (and answers `stop`/`status`) once they are free.
+    let (feeds, mut next) = match bind_game_pipes(&cfg.pipes, &acc_tx, cfg.retry_cap) {
+        Ok(feeds) => {
+            tracing::info!(ctl = %cfg.ctl_pipe, ?watch_pid, "listen: dormant; the game pipes are up");
+            (feeds, Next::Dormant)
+        }
+        Err(e) if pipes_held(&e) => {
+            tracing::warn!(ctl = %cfg.ctl_pipe, ?watch_pid, error = %e, "listen: the game pipes are taken by another process; waiting for them");
+            (JoinSet::new(), Next::Rebind)
+        }
+        Err(e) => return Err(e),
+    };
     let (ctl_stop, stop) = watch::channel(false);
     let ctl = CtlService { path: Arc::from(cfg.ctl_pipe.as_str()), security, tx: ctl_tx, read_limit: cfg.ctl_read_timeout, retry_cap: cfg.retry_cap, stop };
     let mut background = JoinSet::new();
     background.spawn(ctl.supervise(ctl_first));
-    tracing::info!(ctl = %cfg.ctl_pipe, ?watch_pid, "listen: dormant; the game pipes are up");
     let mut l = Listener { cfg, factory, ctl_rx, acc_tx, acc_rx, feeds, peeks: JoinSet::new(), watched, exit_after_session: None };
-    let mut next = Next::Dormant;
     let exit = loop {
         next = match next {
             Next::Dormant => l.dormant().await,
@@ -937,6 +960,8 @@ impl Listener {
                     tracing::info!(product_id, pipe = %p.path, "listen: a game connected");
                     // On failure the connection drops; the game carries on as it would without a launcher.
                     if let Some(mut a) = Active::start(&self.cfg, self.factory.as_ref(), &req) {
+                        // uplay_aux's uplay id may not be the game's: provisional until the game names its own.
+                        a.confirmed = p.kind != Kind::Aux;
                         a.serve(p.kind, p.path, p.stream);
                         return Next::Active(Box::new(a));
                     }
@@ -996,7 +1021,7 @@ impl Listener {
                 }
                 Some(r) = self.peeks.join_next(), if !self.peeks.is_empty() => {
                     let Ok(Some(p)) = r else { continue };
-                    if a.claimed {
+                    if a.confirmed {
                         if p.foreign_to(a.product_id) {
                             tracing::warn!(pipe = %p.path, product_id = ?p.named, serving = a.product_id, "listen: a connection for another game during a session; dropped");
                         } else {
@@ -1004,17 +1029,34 @@ impl Listener {
                         }
                         continue;
                     }
+                    // The product isn't the game's own word yet (a prewarm, or a session uplay_aux opened).
                     let Some(product_id) = p.session_product() else {
-                        tracing::info!(pipe = %p.path, "listen: a new connection named no product; dropped");
+                        if a.claimed {
+                            // A game is running: requests naming no product are its own, as in any session.
+                            a.serve(p.kind, p.path, p.stream);
+                        } else {
+                            tracing::info!(pipe = %p.path, "listen: a new connection named no product; dropped");
+                        }
                         continue;
                     };
-                    if product_id == a.product_id {
+                    if p.kind == Kind::Aux {
+                        // uplay_aux's uplay id may not be the game's: it neither confirms nor changes the product.
                         a.claimed = true;
                         a.serve(p.kind, p.path, p.stream);
                         continue;
                     }
-                    // Prewarmed for another game: start over for this one.
-                    tracing::info!(prewarmed = a.product_id, product_id, "listen: a different game connected; replacing the prewarmed session");
+                    if product_id == a.product_id {
+                        a.claimed = true;
+                        a.confirmed = true;
+                        a.serve(p.kind, p.path, p.stream);
+                        continue;
+                    }
+                    // Opened for another product (a prewarm, or uplay_aux's uplay id): start over for this one.
+                    if a.claimed {
+                        tracing::info!(provisional = a.product_id, product_id, pipe = %p.path, "listen: the game named another product than uplay_aux did; replacing the session");
+                    } else {
+                        tracing::info!(prewarmed = a.product_id, product_id, "listen: a different game connected; replacing the prewarmed session");
+                    }
                     a.teardown(self.cfg.overlay.grace).await;
                     let trigger = if p.kind == Kind::GameStart { Trigger::GameStart } else { Trigger::Game };
                     let req = SessionRequest { product_id, account: None, trigger };

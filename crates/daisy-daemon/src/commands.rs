@@ -431,8 +431,19 @@ pub async fn sign_in<S: SecretStore>(
 }
 
 /// `run`'s local part: the game, its executable and the account, from the registry and the account index only.
+/// `--dir` names the install root instead of the registry (a relative `--exe` is then under it, and without `--exe`
+/// the executable is looked for there), so a game whose exe is in a subfolder (`Executables\Exe`) or that the
+/// registry doesn't list still gets its real root as `-upc_working_directory`.
 pub fn resolve_run<S: SecretStore>(args: &RunArgs, store: &AccountStore<S>, registry: &dyn InstallRegistry) -> Result<RunTarget, CommandError> {
-    let game = games::find(registry, args.product_id)?;
+    let game = match &args.dir {
+        Some(dir) => {
+            if !dir.is_dir() {
+                return Err(CommandError::Input(format!("--dir {}: no such directory", dir.display())));
+            }
+            Some(InstalledGame { product_id: args.product_id, install_dir: dir.clone(), executable: games::resolve_executable(dir) })
+        }
+        None => games::find(registry, args.product_id)?,
+    };
     let executable = resolve_run_executable(args, game.as_ref())?;
     let account = store.resolve(args.account.as_deref())?;
     let working_dir = executable.parent().map(PathBuf::from).unwrap_or_default();
