@@ -2,9 +2,9 @@
 //!
 //! One transparent, borderless, topmost window laid over the game. Open: interactive top bar + free-floating
 //! panels, focused so `Esc` works. Closed: the window turns click-through and non-activating and only draws the
-//! FPS pill, the pinned-challenges HUD and toasts (or hides entirely when there is nothing to draw).
+//! pinned-challenges HUD and toasts (or hides entirely when there is nothing to draw).
 //!
-//! - [`chrome`]: backdrop, top bar, presence popover, FPS pill, HUD, toasts.
+//! - [`chrome`]: backdrop, top bar, presence popover, HUD, toasts.
 //! - [`panels`]: the panel shell and Friends / Chat / Challenges / Rewards / Achievements / Settings / UNO picker.
 //! - [`theme`]: tokens, icons, small components. [`input`]: the text field.
 
@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use daisy_app::data::{GameInvite, OverlayData, Presence};
+use daisy_app::data::{GameInvite, OverlayData, Presence, ThreadKind};
 use daisy_app::hotkey::{Hotkey, HotkeyReject, HotkeySpec, Mods};
 use daisy_app::model::{self, Intent, OverlayModel, TriggerSource};
 use daisy_app::settings_store::{Persisted, SettingsStore};
@@ -48,7 +48,6 @@ pub struct Measured {
     pub hud: Option<(f32, f32)>,
     pub me_button: Option<Rect>,
     pub bar: Option<Rect>,
-    pub fps: Option<Rect>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,12 +121,17 @@ pub struct Overlay {
     closed_layer_shown: bool,
     /// Last laid-out viewport in logical px.
     vp: (f32, f32),
-    fps_seed: u32,
     chat_scroll: ScrollHandle,
     /// The model's `friends_rev` / `invites_rev` last copied into `ui` (live mode only), and `games_rev` last acted on.
     friends_rev: u64,
     invites_rev: u64,
     games_rev: u64,
+    /// The model's `chat_rev` / `club_rev` last shown.
+    chat_rev: u64,
+    club_rev: u64,
+    /// Channels whose messages were asked for (once per overlay open), and the thread the composer is set up for.
+    chat_requested: HashSet<String>,
+    composer_for: String,
     /// The user picked a presence in this run: from then on it is ours, not the daemon's snapshot.
     presence_picked: bool,
     /// Where settings are saved, and what was last written (or loaded), so unchanged settings aren't rewritten.
@@ -170,16 +174,10 @@ impl Overlay {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Placeholder data (and its pinned challenge, FPS counter, ...) only in the preview demo: over a real game the
-        // closed layer must stay empty until real toasts / pins exist.
-        let mut ui = if opts.preview {
-            let mut ui = UiState::preview();
-            ui.data.fps = Some(144);
-            ui
-        } else {
-            UiState::new(OverlayData::default())
-        }
-        .with_default_panels(vp);
+        // Placeholder data (and its pinned challenge) only in the preview demo: over a real game the closed layer must
+        // stay empty until real toasts exist.
+        let ui = if opts.preview { UiState::preview() } else { UiState::new(OverlayData::default()) };
+        let mut ui = ui.with_default_panels(vp);
         if let Some(saved) = &opts.saved {
             saved.apply(&mut ui, vp);
         }
@@ -189,6 +187,7 @@ impl Overlay {
         }
         let last_saved = opts.store.as_ref().map(|_| Persisted::capture(&ui));
         let first_thread = ui.data.threads.first().map(|t| t.name.clone()).unwrap_or_default();
+        let first_thread_id = ui.active_thread.clone();
         let inputs = Inputs {
             friend_search: cx.new(|cx| TextInput::new("Search friends", cx)),
             add_friend: cx.new(|cx| TextInput::new("Add friend by Ubisoft name…", cx)),
@@ -224,7 +223,7 @@ impl Overlay {
             }),
         ];
 
-        // Toast lifetimes and the (preview) FPS counter.
+        // Toast lifetimes.
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(225)).await;
             if this.update_in(cx, |this, _window, cx| this.tick(cx)).is_err() {
@@ -250,11 +249,14 @@ impl Overlay {
             panel_gen: HashMap::new(),
             closed_layer_shown: false,
             vp,
-            fps_seed: 0x2545_f491,
             chat_scroll: ScrollHandle::new(),
             friends_rev: 0,
             invites_rev: 0,
             games_rev: 0,
+            chat_rev: 0,
+            club_rev: 0,
+            chat_requested: HashSet::new(),
+            composer_for: first_thread_id,
             presence_picked: false,
             store: opts.store.clone(),
             last_saved,
@@ -300,6 +302,10 @@ impl Overlay {
             .chain(d.friends.iter().map(|f| f.id.as_str()))
             .chain(d.requests.iter().map(|r| r.id.as_str()))
             .chain(d.invite.iter().map(|i| i.from.as_str()))
+            .chain(d.threads.iter().filter_map(|t| match &t.kind {
+                ThreadKind::Direct(id) => Some(id.as_str()),
+                ThreadKind::Group(_) => None,
+            }))
             .chain(self.ui.toasts.iter().filter_map(|t| t.friend.as_deref()))
             .filter(|id| avatars::valid_profile_id(id) && !self.avatars_requested.contains(*id))
             .map(str::to_string)
@@ -382,6 +388,7 @@ impl Overlay {
                 }
             }
             Intent::InviteReceived(invite) => self.invite_received(&invite, cx),
+            Intent::ChatMessage(message) => self.chat_message(&message, cx),
             Intent::ActionResult { action_id, action: _, ok, message } => self.action_result(action_id, ok, &message, cx),
             Intent::ConnectionLost => {
                 if let Some(t) = self.ui.fail_pending() {
@@ -395,8 +402,52 @@ impl Overlay {
             Intent::Quit => self.quit(cx),
         }
         self.sync_game(cx);
+        self.sync_chat_view(cx);
         // Game pids / session may have changed what the closed layer shows.
         self.sync_closed_layer(cx);
+    }
+
+    /// Live, while the open Chat panel shows a channel: load its messages if none are, tell Ubisoft it has been read,
+    /// and keep the composer's placeholder on its name.
+    fn sync_chat_view(&mut self, cx: &mut Context<Self>) {
+        let id = self.ui.active_thread.clone();
+        if self.composer_for != id {
+            let name = self.ui.data.thread(&id).map(|t| t.name.clone()).unwrap_or_default();
+            self.inputs.composer.update(cx, |i, cx| i.set_placeholder(format!("Message {name}"), cx));
+            self.composer_for = id.clone();
+        }
+        if self.preview || !self.model.open || !self.ui.layout.is_open(Panel::Chat) || id.is_empty() {
+            return;
+        }
+        if self.model.chat_unloaded(&id) && self.chat_requested.insert(id.clone()) {
+            self.send(UiCommand::LoadChatMessages { channel_id: id.clone() });
+        }
+        if let Some(message_id) = self.model.ack_chat(&id) {
+            self.send(UiCommand::AckChatChannel { channel_id: id, message_id });
+            self.sync_live();
+            cx.notify();
+        }
+    }
+
+    /// A new chat message: scroll to it if its thread is on show, else a subtle toast (not for our own).
+    fn chat_message(&mut self, m: &daisy_ipc::ChatMessageInfo, cx: &mut Context<Self>) {
+        let on_show = self.model.open && self.ui.layout.is_open(Panel::Chat) && self.ui.active_thread == m.channel_id;
+        if on_show || m.channel_id == self.ui.active_thread {
+            self.chat_scroll.scroll_to_bottom();
+        }
+        if on_show || self.model.is_me(&m.author_id) {
+            return;
+        }
+        let who = match self.ui.data.thread(&m.channel_id) {
+            Some(t) if matches!(t.kind, ThreadKind::Direct(_)) => t.name.clone(),
+            Some(t) => {
+                let author = self.ui.data.friend(&m.author_id).map_or("Someone", |f| f.name.as_str());
+                format!("{author} · {}", t.name)
+            }
+            None => self.ui.data.friend(&m.author_id).map_or_else(|| "New message".into(), |f| f.name.clone()),
+        };
+        let toast = Toast::new(ToastKind::Chat, who, m.text.clone()).with_friend(m.author_id.clone()).with_thread(m.channel_id.clone());
+        self.push_toast(toast, false, cx);
     }
 
     /// A game started or ended (live only; the preview has no daemon).
@@ -476,6 +527,8 @@ impl Overlay {
         // retry backoff has run out.
         self.avatars_requested.clear();
         self.request_avatars();
+        // Channels that came up empty last time may have messages now.
+        self.chat_requested.clear();
         cx.notify();
 
         // Win32 calls that synchronously re-enter GPUI's window procedure (WM_SIZE, WM_ACTIVATE, ...) must not run
@@ -551,11 +604,7 @@ impl Overlay {
     /// The closed layer only draws over a running game (or in preview), and only when it has something to show.
     fn closed_layer_has_content(&self) -> bool {
         let game = self.preview || !self.model.active_game_pids.is_empty();
-        game && (!self.ui.toasts.is_empty() || self.ui.hud_visible() || self.fps_shown())
-    }
-
-    fn fps_shown(&self) -> bool {
-        self.ui.settings.fps && self.ui.data.fps.is_some()
+        game && (!self.ui.toasts.is_empty() || self.ui.hud_visible())
     }
 
     /// While closed: show the click-through layer when it has content, hide the window when it does not.
@@ -600,6 +649,7 @@ impl Overlay {
             }
         }
         self.ui.toggle_panel(p, self.vp);
+        self.sync_chat_view(cx);
         cx.notify();
     }
 
@@ -759,28 +809,20 @@ impl Overlay {
     }
 
     fn click_toast(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(p) = self.ui.dismiss_toast(id).and_then(|t| t.opens) {
+        let Some(t) = self.ui.dismiss_toast(id) else { return };
+        if let Some(thread) = t.thread.filter(|th| self.ui.data.thread(th).is_some()) {
+            self.ui.select_thread(&thread);
+            self.chat_scroll.scroll_to_bottom();
+        }
+        if let Some(p) = t.opens {
             self.show_panel(p);
         }
+        self.sync_chat_view(cx);
         cx.notify();
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let mut changed = self.ui.expire_toasts(Instant::now());
-        if let Some(fps) = self.ui.data.fps.filter(|_| self.preview && self.ui.settings.fps) {
-            // xorshift jitter around 144 (141 while the overlay is up, like the prototype).
-            self.fps_seed ^= self.fps_seed << 13;
-            self.fps_seed ^= self.fps_seed >> 17;
-            self.fps_seed ^= self.fps_seed << 5;
-            let target: i32 = if self.model.open { 141 } else { 144 };
-            let next = target + (self.fps_seed % 5) as i32 - 2;
-            let next = ((fps as i32 + next) / 2).max(1) as u32;
-            if next != fps {
-                self.ui.data.fps = Some(next);
-                changed = true;
-            }
-        }
-        if changed {
+        if self.ui.expire_toasts(Instant::now()) {
             cx.notify();
             self.sync_closed_layer(cx);
         }
@@ -796,12 +838,23 @@ impl Overlay {
                 self.invites_rev = self.model.invites_rev;
                 live::apply_invites(&mut self.ui, &self.model.invites);
             }
-            if self.model.friends_rev != self.friends_rev {
+            let friends_changed = self.model.friends_rev != self.friends_rev;
+            if friends_changed {
                 self.friends_rev = self.model.friends_rev;
                 live::apply_friends(&mut self.ui, &self.model.friends, &self.model.requests);
                 if let Some(p) = self.model.presence.filter(|_| !self.presence_picked) {
                     self.ui.presence = live::presence_from_ipc(p);
                 }
+            }
+            // Thread names come from the friends list too.
+            if friends_changed || self.model.chat_rev != self.chat_rev {
+                self.chat_rev = self.model.chat_rev;
+                let me = self.model.session.as_ref().map(|s| s.profile_id.clone()).unwrap_or_default();
+                live::apply_chat(&mut self.ui, &self.model.chat_channels, &me, live::Clock::now());
+            }
+            if self.model.club_rev != self.club_rev {
+                self.club_rev = self.model.club_rev;
+                live::apply_club(&mut self.ui, &self.model.club);
             }
         }
         self.request_avatars();
@@ -824,6 +877,14 @@ impl Overlay {
             Some(PendingAction::RespondInvite { accept: true, .. }) if ok => {
                 self.close(cx);
                 self.push_toast(outcome.toast, true, cx);
+            }
+            // Sent: the message itself is the confirmation. Clear the composer if it still holds what was sent.
+            Some(PendingAction::SendChat { thread, text }) if ok => {
+                let composer = self.inputs.composer.read(cx).text().trim().to_string();
+                if thread == self.ui.active_thread && composer == text {
+                    self.inputs.composer.update(cx, |i, cx| i.clear(cx));
+                }
+                self.chat_scroll.scroll_to_bottom();
             }
             _ => self.push_toast(outcome.toast, true, cx),
         }
@@ -873,11 +934,17 @@ impl Overlay {
         }
     }
 
+    /// Live, the message goes to Ubisoft through the daemon and the composer keeps it until that worked (the message
+    /// itself shows when it comes back); the preview adds it locally.
     fn send_message(&mut self, cx: &mut Context<Self>) {
         let text = self.inputs.composer.read(cx).text().to_string();
-        if self.ui.send_message(&text, &now_hm()) {
-            self.inputs.composer.update(cx, |i, cx| i.clear(cx));
-            self.chat_scroll.scroll_to_bottom();
+        if self.preview {
+            if self.ui.send_message(&text, &now_hm()) {
+                self.inputs.composer.update(cx, |i, cx| i.clear(cx));
+                self.chat_scroll.scroll_to_bottom();
+            }
+        } else if let Some(cmd) = self.ui.send_chat(&text) {
+            self.send(cmd);
         }
         cx.notify();
     }
@@ -885,6 +952,29 @@ impl Overlay {
     fn select_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.ui.select_thread(id);
         self.after_thread_change(window, cx);
+    }
+
+    // ----- rewards / challenges -----
+
+    /// Redeem: a free reward at once; one that costs Units asks to confirm first.
+    fn redeem_click(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.ui.ask_redeem(id) {
+            self.confirm_redeem(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn confirm_redeem(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.ui.redeem(id) {
+            self.send(cmd);
+        }
+        cx.notify();
+    }
+
+    /// Fetch level, challenges, rewards and achievements again.
+    fn refresh_club(&mut self, cx: &mut Context<Self>) {
+        self.send(UiCommand::RefreshClub);
+        cx.notify();
     }
 
     fn open_thread_for(&mut self, friend: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -896,8 +986,7 @@ impl Overlay {
     }
 
     fn after_thread_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.ui.data.thread(&self.ui.active_thread).map(|t| t.name.clone()).unwrap_or_default();
-        self.inputs.composer.update(cx, |i, cx| i.set_placeholder(format!("Message {name}"), cx));
+        self.sync_chat_view(cx);
         self.chat_scroll.scroll_to_bottom();
         let f = self.inputs.composer.read(cx).focus_handle(cx);
         window.focus(&f, cx);
@@ -1080,9 +1169,6 @@ impl Overlay {
             let p = self.ui.hud_position(self.vp);
             obs.push(Rect::new(p.x, p.y, self.ui.hud_size.0, self.ui.hud_size.1));
         }
-        if self.fps_shown() {
-            obs.push(m.fps.unwrap_or(Rect::new(20.0, 20.0, 84.0, 28.0)));
-        }
         if self.model.open {
             obs.extend(m.bar);
             if let Some(me) = m.me_button.filter(|_| self.ui.popover) {
@@ -1145,7 +1231,6 @@ impl Render for Overlay {
             .text_color(theme::fg())
             .when(self.preview, |d| d.child(chrome::backdrop()))
             .when(open, |d| d.child(self.render_shade(cx)).children(self.render_panels(window, cx)).child(self.render_bar(cx)))
-            .when(self.fps_shown(), |d| d.child(self.render_fps(cx)))
             .when(self.ui.hud_visible(), |d| d.child(self.render_hud(cx)))
             .when(open && self.ui.popover, |d| d.child(self.render_popover(cx)))
             .child(self.render_toasts(cx))
@@ -1182,8 +1267,5 @@ pub mod store {
     }
     pub fn bar(m: &mut Measured, r: Rect) -> bool {
         rect(&mut m.bar, r)
-    }
-    pub fn fps(m: &mut Measured, r: Rect) -> bool {
-        rect(&mut m.fps, r)
     }
 }

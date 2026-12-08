@@ -39,6 +39,40 @@ pub const STATE_VERSION: u32 = 4;
 const READ_BUF: usize = 1024 * 1024;
 /// How often a `.part`'s URL may be asked for again after the CDN refused it.
 const URL_RETRIES: u8 = 2;
+/// How often one slice is tried again after the network dropped (beyond [`CdnClient`]'s own quick retries), waiting
+/// [`network_retry_delay`] first: rides out a Wi-Fi hiccup or a router restart (about 1.5 minutes in all) instead of
+/// failing the install.
+const NETWORK_RETRIES: u8 = 6;
+
+/// The pause before network retry `n` (1-based): 2 s, 4 s, 8 s, 16 s, then 30 s.
+fn network_retry_delay(n: u8) -> Duration {
+    Duration::from_secs((1u64 << n.min(5)).min(30))
+}
+
+type SliceTask = (usize, Vec<String>, Result<u64, TaskError>);
+
+/// Download slice `i` (after `delay`) and write it into every `.part` that needs it.
+fn spawn_slice(set: &mut JoinSet<SliceTask>, i: usize, mirrors: Vec<String>, d: &Download, cdn: &CdnClient, parts: &Arc<Vec<PathBuf>>, delay: Duration) {
+    let (spec, writes, cdn, parts) = (d.spec.clone(), d.writes.clone(), cdn.clone(), parts.clone());
+    set.spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let data = match cdn.fetch_slice(&mirrors, &spec).await {
+            Ok(d) => d,
+            Err(e) => return (i, mirrors, Err(TaskError::Cdn(e))),
+        };
+        let written = tokio::task::spawn_blocking(move || {
+            for (p, off) in &writes {
+                write_at(&parts[*p], *off, &data).map_err(|e| TaskError::Io(parts[*p].clone(), e))?;
+            }
+            Ok(data.len() as u64 * writes.len() as u64)
+        })
+        .await
+        .unwrap_or_else(|e| Err(TaskError::Io(PathBuf::new(), io::Error::other(e.to_string()))));
+        (i, mirrors, written)
+    });
+}
 
 // ───────────────────────────── errors ─────────────────────────────
 
@@ -576,7 +610,8 @@ async fn run_downloads(
     let mut queue: VecDeque<usize> = (0..plan.downloads.len()).collect();
     let mut ready: VecDeque<(usize, Vec<String>)> = VecDeque::new();
     let mut retries = vec![0u8; plan.downloads.len()];
-    let mut set: JoinSet<(usize, Result<u64, TaskError>)> = JoinSet::new();
+    let mut drops = vec![0u8; plan.downloads.len()];
+    let mut set: JoinSet<SliceTask> = JoinSet::new();
     let concurrency = concurrency.max(1);
     let to_write: u64 = plan.downloads.iter().map(|d| d.spec.size * d.writes.len() as u64).sum();
     let mut c = Counters {
@@ -628,23 +663,7 @@ async fn run_downloads(
         }
         while set.len() < concurrency {
             let Some((i, mirrors)) = ready.pop_front() else { break };
-            let d = &plan.downloads[i];
-            let (spec, writes, cdn, parts) = (d.spec.clone(), d.writes.clone(), cdn.clone(), parts.clone());
-            set.spawn(async move {
-                let data = match cdn.fetch_slice(&mirrors, &spec).await {
-                    Ok(d) => d,
-                    Err(e) => return (i, Err(TaskError::Cdn(e))),
-                };
-                let written = tokio::task::spawn_blocking(move || {
-                    for (p, off) in &writes {
-                        write_at(&parts[*p], *off, &data).map_err(|e| TaskError::Io(parts[*p].clone(), e))?;
-                    }
-                    Ok(data.len() as u64 * writes.len() as u64)
-                })
-                .await
-                .unwrap_or_else(|e| Err(TaskError::Io(PathBuf::new(), io::Error::other(e.to_string()))));
-                (i, written)
-            });
+            spawn_slice(&mut set, i, mirrors, &plan.downloads[i], cdn, &parts, Duration::ZERO);
         }
         let Some(joined) = set.join_next().await else {
             if queue.is_empty() && ready.is_empty() {
@@ -652,7 +671,7 @@ async fn run_downloads(
             }
             continue;
         };
-        let (i, result) = joined.map_err(join_err)?;
+        let (i, mirrors, result) = joined.map_err(join_err)?;
         match result {
             Ok(written) => {
                 let d = &plan.downloads[i];
@@ -674,6 +693,13 @@ async fn run_downloads(
                 tracing::info!(attempt = retries[i], "cdn refused a signed URL; asking download_service again");
                 urls.invalidate(std::slice::from_ref(&plan.downloads[i].cdn_path));
                 queue.push_front(i);
+            }
+            Err(TaskError::Cdn(e)) if e.is_transient() && drops[i] < NETWORK_RETRIES => {
+                drops[i] += 1;
+                let delay = network_retry_delay(drops[i]);
+                tracing::warn!(error = %e, attempt = drops[i], delay_s = delay.as_secs(), "cdn: network trouble; trying the slice again after a pause");
+                // Same mirrors: a URL the CDN rejects on the retry is asked for again by the arm above.
+                spawn_slice(&mut set, i, mirrors, &plan.downloads[i], cdn, &parts, delay);
             }
             Err(e) => {
                 set.abort_all();

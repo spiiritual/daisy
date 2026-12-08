@@ -19,6 +19,7 @@ use daisy_daemon::account_choice::{self, AccountPrefs, OwnershipCache};
 use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager, StoredAccount};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use daisy_daemon::cdn::CdnClient;
+use daisy_daemon::{chat, club};
 use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, ListenArgs, RunArgs, SetupAction, SetupArgs, USAGE};
 use daisy_daemon::listen;
 use daisy_daemon::commands::{self, CommandError, InstallOutcome};
@@ -163,6 +164,11 @@ fn spawn_friends(state: &Arc<AppState>) {
     if let Some(f) = friends_after_init(state) {
         drop(tokio::spawn(f));
     }
+    // Launcher mode and `run` serve one game per process: their session ends with the process (and `state.close()`
+    // stops these with it).
+    for f in chat_and_club_after_init(state) {
+        state.spawn(f);
+    }
 }
 
 /// [`spawn_friends`]'s work as a future (the listener owns it per game session); `None` when friends are off.
@@ -183,6 +189,37 @@ fn friends_after_init(state: &Arc<AppState>) -> Option<impl Future<Output = ()> 
 
 /// Friends start this long after the pipes even if no game sends `InitReq`.
 const FRIENDS_START_FALLBACK: Duration = Duration::from_secs(90);
+
+/// Chat (channels plus the live notification websocket) and the Club panel for a game session, as futures the
+/// session owns (aborted with it). Like friends, neither touches the network before the game's `InitReq` is answered,
+/// so they never compete with the launch or the Denuvo activation. Each is off when its backend is (see
+/// [`app_state`]).
+fn chat_and_club_after_init(state: &Arc<AppState>) -> Vec<std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>> {
+    let mut out: Vec<std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>> = Vec::new();
+    if state.chat().backend().is_some() {
+        let st = state.clone();
+        out.push(Box::pin(after_game_init(state, "chat", async move {
+            chat::run(st, Arc::new(daisy_daemon::notifications::UbiNotifications::default())).await
+        })));
+    }
+    if state.club().backend().is_some() {
+        let st = state.clone();
+        out.push(Box::pin(after_game_init(state, "club", club::run(st))));
+    }
+    out
+}
+
+/// `f`, once the game's `InitReq` has been answered (or after [`FRIENDS_START_FALLBACK`] if it never is).
+fn after_game_init(state: &Arc<AppState>, what: &'static str, f: impl Future<Output = ()> + Send + 'static) -> impl Future<Output = ()> + Send + 'static {
+    let state = state.clone();
+    async move {
+        let waited = std::time::Instant::now();
+        let initialized = tokio::time::timeout(FRIENDS_START_FALLBACK, state.wait_for_game_init()).await.is_ok();
+        tracing::info!(initialized, waited_ms = waited.elapsed().as_millis() as u64, "{what}: starting after the game's InitReq");
+        drop(state);
+        f.await
+    }
+}
 
 /// UbiServices under the configured base URL and application id (`DAISY_UBI_URL`, `DAISY_UBI_APP_ID`).
 fn ubiservices(product_id: u32) -> Arc<UbiServicesAuth> {
@@ -233,7 +270,17 @@ fn app_state(auth: Arc<UbiServicesAuth>, product_id: u32, launcher_dir: Option<P
         }
     };
     // The same UbiServices client resolves names for "add friend".
-    let state = AppState::new(auth.clone(), avatars, product_id).with_profiles(auth);
+    let mut state = AppState::new(auth.clone(), avatars, product_id).with_profiles(auth);
+    // Chat and the Club share one HTTP client; neither makes a request until the session's tasks start them.
+    let web = Arc::new(daisy_daemon::ubiapi::UbiApi::default());
+    match env_var("CHAT").as_deref() {
+        Some("off") => tracing::warn!("chat disabled (DAISY_CHAT / UPC_LITE_CHAT = off)"),
+        _ => state = state.with_chat(Arc::new(chat::ChannelService::new(web.clone()))),
+    }
+    match env_var("CLUB").as_deref() {
+        Some("off") => tracing::warn!("Club disabled (DAISY_CLUB / UPC_LITE_CLUB = off)"),
+        _ => state = state.with_club(Arc::new(club::UbiClub::new(web))),
+    }
     match launcher_dir {
         Some(dir) => state.with_launcher_dir(dir),
         None => {
@@ -580,6 +627,13 @@ impl listen::SessionFactory for ListenSessions {
                             guard.state.set_session(chosen.session);
                             guard.result.send_replace(Some(true));
                         }
+                        // Every stored account failed (all remember-me tickets expired, say): a game started from Steam
+                        // still signs in with its Steam ticket, as without stored accounts.
+                        Err(e) if guard.state.fall_back_to_steam() => {
+                            tracing::warn!(error = %e, "listen: no stored account could sign in; using the game's Steam ticket");
+                            // The Steam sign-in releases InitReq itself, signed in or not.
+                            guard.result.send_replace(Some(true));
+                        }
                         Err(e) => tracing::error!(error = %e, "listen: sign-in failed; the game is answered signed out"),
                     }
                 });
@@ -600,6 +654,9 @@ impl listen::SessionFactory for ListenSessions {
             }
         };
         if let Some(f) = friends_after_init(&state) {
+            tasks.spawn(f);
+        }
+        for f in chat_and_club_after_init(&state) {
             tasks.spawn(f);
         }
         listen::SessionParts { state, tasks, overlay: overlay_launcher() }
@@ -975,7 +1032,7 @@ fn setup_command(args: SetupArgs) -> ExitCode {
     let legacy = runtime::LegacyOrigin::from_env(daisy_daemon::data_dir().as_deref(), |k| std::env::var_os(k));
     let text = !args.json;
     let r: Result<serde_json::Value, runtime::RuntimeError> = match args.action {
-        SetupAction::Status => runtime::status(&runtime_dir, &backup, &key).map(|s| {
+        SetupAction::Status => runtime::status(&runtime_dir, &backup, &key, std::env::current_exe().ok().as_deref()).map(|s| {
             if text {
                 print!("{}", format_status(&s));
             }
@@ -1088,6 +1145,9 @@ fn format_status(st: &runtime::Status) -> String {
         st.install_dir.as_deref().unwrap_or("(not set)"),
         if st.active { "yes" } else { "no" }
     );
+    if st.upc_outdated {
+        s += "  upc.exe there is an older daisy-daemon: run setup again to update it.\n";
+    }
     if st.backup_present {
         s += &format!(
             "Backup {}: --restore puts back {}\n",

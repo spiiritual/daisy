@@ -48,6 +48,32 @@ def ps_decode(cmd):
     return base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le")
 
 
+def argv_quote(s):
+    """daisy_cli.argv_quote in Python: one argument as CommandLineToArgvW splits it back."""
+    if s and not any(c in s for c in ' \t\n\v"'):
+        return s
+    out, bs = '"', 0
+    for c in s:
+        if c == "\\":
+            bs += 1
+        else:
+            out += "\\" * (bs * 2 + 1 if c == '"' else bs) + c
+            bs = 0
+    return out + "\\" * (bs * 2) + '"'
+
+
+def ps_q(s):
+    """daisy_cli.ps_quote in Python."""
+    for q in ("'", "‘", "’", "‚", "‛"):
+        s = s.replace(q, q + q)
+    return "'" + s + "'"
+
+
+def ps_args(*args):
+    """What spawn_command / run_wait_command put after Start-Process: ONE string of argv-quoted arguments."""
+    return "-ArgumentList " + ps_q(" ".join(argv_quote(str(a)) for a in args))
+
+
 def lua_to_py(v):
     if lupa.lua_type(v) != "table":
         return v
@@ -109,12 +135,16 @@ class CliHelpers(unittest.TestCase):
 
     def test_spawn_command(self):
         exe = "C:\\Program Files (x86)\\it's \u2019\\daisy-daemon.exe"
-        cmd = self.cli.spawn_command(exe, self.lua.table_from(["run", "3352", "--exe", "D:\\a'b"]))
+        cmd = self.cli.spawn_command(exe, self.lua.table_from(["run", "3352", "--exe", "D:\\a'b", "--dir", "D:\\Games\\Tom Clancy's \u2018x\u2019\\"]))
         self.assertTrue(cmd.startswith("powershell.exe ") and '"' not in cmd, "nothing for cmd.exe to misparse")
+        # ONE -ArgumentList string, quoted for CommandLineToArgvW (Windows PowerShell 5.1 joins a list unquoted).
         self.assertEqual(ps_decode(cmd),
             "$p = Start-Process -FilePath 'C:\\Program Files (x86)\\it''s \u2019\u2019\\daisy-daemon.exe' "
-            "-ArgumentList 'run','3352','--exe','D:\\a''b' -WorkingDirectory 'C:\\Program Files (x86)\\it''s \u2019\u2019' "
+            "-ArgumentList 'run 3352 --exe D:\\a''b --dir \"D:\\Games\\Tom Clancy''s \u2018\u2018x\u2019\u2019\\\\\"' "
+            "-WorkingDirectory 'C:\\Program Files (x86)\\it''s \u2019\u2019' "
             "-WindowStyle Hidden -PassThru; [string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()")
+        self.assertEqual(self.cli.argv_line(self.lua.table_from(["a", "", 'say "hi"', "C:\\x y\\", "\\\\srv\\s"])),
+                         'a "" "say \\"hi\\"" "C:\\x y\\\\" \\\\srv\\s')
         login = ps_decode(self.cli.spawn_command("C:\\Daisy's\\daisy-daemon.exe", self.lua.table_from(["login"]), True))
         self.assertIn("-FilePath 'C:\\Daisy''s\\daisy-daemon.exe' -ArgumentList 'login'", login)
         self.assertNotIn("Hidden", login, "the sign-in window must be visible")
@@ -806,8 +836,7 @@ class Jobs(LoadsMainLua):
         self.calls.clear()
         r = json.loads(g.Launch(self.t(product_id=720)))
         self.assertTrue(r["ok"], r)
-        q = lambda s: "'" + s.replace("'", "''") + "'"
-        self.assertTrue(any(f"'run','720','--exe',{q(exe)},'--dir',{q(self.dir)}" in c for c in self.calls), self.calls)
+        self.assertTrue(any(ps_args("run", 720, "--exe", exe, "--dir", self.dir) in c for c in self.calls), self.calls)
         p = self.state()["products"]["720"]
         self.assertEqual((p["pid"], p["start"].isdigit()), (r["pid"], True), "PID + start time, like every spawn")
 
@@ -1047,14 +1076,14 @@ class Jobs(LoadsMainLua):
             self.assertFalse([c for c in self.calls if "accounts --json" in c], "Launch reads the cached account list")
             return next(c for c in self.calls if "Start-Process" in c)
 
-        self.assertIn(f"'run','4000','--account','{self.P2}'", launched_with(4000), "the chosen account")
+        self.assertIn(ps_args("run", 4000, "--account", self.P2), launched_with(4000), "the chosen account")
         uno = launched_with(3352)
-        self.assertIn(f"'run','3352','--account','{self.P3}'", uno, "the only owner")
-        self.assertNotIn("'--dir'", uno, "not our install: daisy-daemon finds it (no --exe, no --dir)")
+        self.assertIn(ps_args("run", 3352, "--account", self.P3), uno, "the only owner")
+        self.assertNotIn("--dir", uno, "not our install: daisy-daemon finds it (no --exe, no --dir)")
         self.assertNotIn("--account", launched_with(9999), "nobody stored owns it: daisy-daemon decides")
         # Removing an account refreshes the cache: the game it was chosen for goes back to the default.
         self.assertTrue(json.loads(g.RemoveAccount(self.t(profile_id=self.P2)))["ok"])
-        self.assertIn(f"'run','4000','--account','{self.P1}'", launched_with(4000), "the cache saw the removal")
+        self.assertIn(ps_args("run", 4000, "--account", self.P1), launched_with(4000), "the cache saw the removal")
         self.assertTrue(json.loads(g.RemoveAccount(self.t(profile_id=self.P3)))["ok"])
         self.assertNotIn("--account", launched_with(3352), "its only owner is gone")
         self.accounts((self.P1, "One", True), (self.P2, "Two", False), (self.P3, "Three", False))
@@ -1449,16 +1478,22 @@ class Win32Spawn(unittest.TestCase):
         w = new_lua(ffi=False).eval('require("win32")')
         self.assertFalse(w.available)
 
-    def launch(self, ffi):
-        """main.lua's Launch of product 3352 with the stand-in daemon; returns (ms, result, calls, globals)."""
+    def launch(self, ffi, product=None):
+        """main.lua's Launch of product 3352 with the stand-in daemon; returns (ms, result, calls, globals).
+        `product`: its state.json entry beforehand (an install of our own)."""
         calls = []
 
         def exec_fn(cmd):
             calls.append(ps_decode(cmd))
             return real_exec(cmd)
 
+        def prepare(lua):
+            if product is not None:
+                (Path(loader.tmp.name) / "data").mkdir()
+                (Path(loader.tmp.name) / "data" / "state.json").write_text(json.dumps({"products": {"3352": product}}), encoding="utf-8")
+
         loader = LoadsMainLua()
-        lua, g, _, bdir = loader.load(exec_fn, {"daemon_path": str(self.exe)}, ffi=ffi)
+        lua, g, _, bdir = loader.load(exec_fn, {"daemon_path": str(self.exe)}, ffi=ffi, prepare=prepare)
         self.addCleanup(loader.tearDown)
         self.assertTrue(json.loads(g.GetAccounts())["ok"])  # the account list Launch reads is cached now
         calls.clear()
@@ -1526,6 +1561,33 @@ class Win32Spawn(unittest.TestCase):
         self.pids.append(int(out[1]))
         self.assertLess(time.perf_counter() - t0, 10, "PowerShell start-up + 0.5 s, never the child's 60 s")
         self.assertIsNone(self.cli.run_wait_exit_code(" ".join(out)))
+
+    def test_powershell_fallback_children_see_exactly_the_arguments(self):
+        # Real Windows PowerShell 5.1 (Start-Process, the path without the FFI): a list given to -ArgumentList is
+        # joined with spaces and nothing re-quoted, so a game folder with a space arrives split in two ...
+        self.log.unlink(missing_ok=True)
+        game = "C:\\Users\\x\\AppData\\Local\\daisy\\games\\Tom Clancy's Rainbow Six\u00ae Siege\\"
+        naive = (f"Start-Process -FilePath {ps_q(str(self.exe))} -ArgumentList 'naive','--dir',{ps_q(game)} -WindowStyle Hidden "
+                 "-Wait")
+        subprocess.run(PS + ["-Command", naive], capture_output=True, timeout=60)
+        self.assertEqual(self.argv_logged("naive"), ["naive", "--dir", "C:\\Users\\x\\AppData\\Local\\daisy\\games\\Tom",
+                                                     "Clancy's", "Rainbow", "Six\u00ae", "Siege\\"], "the bug, for real")
+        # ... while spawn_command / run_wait_command hand over one CommandLineToArgvW-quoted string: exact argv.
+        args = ["echo", "--dir", game] + ARGV_CASES
+        out = real_exec(self.cli.spawn_command(str(self.exe), self.lua.table_from(args)))
+        pid, start = self.cli.parse_pid_start(out)
+        self.assertTrue(pid and start, out)
+        self.assertEqual(self.argv_logged("echo", want=args), args)
+        args = ["waited", "--exe", game + "Bin\\game.exe"] + ARGV_CASES
+        out = real_exec(self.cli.run_wait_command(str(self.exe), self.lua.table_from(args), 20000))
+        self.assertEqual(self.cli.run_wait_exit_code(out), 0, out)
+        self.assertEqual(self.argv_logged("waited", want=args), args)
+        # main.lua's Launch without the FFI, of a game Daisy installed into such a folder: run / --exe / --dir intact.
+        exe = game + "Bin\\RainbowSix.exe"
+        _, r, calls, _, _ = self.launch(ffi=False, product={"installed": True, "exe": exe, "install_dir": game})
+        self.assertTrue(any("Start-Process" in c for c in calls), "the PowerShell fallback")
+        self.assertEqual(self.argv_logged("run", want=["run", "3352", "--exe", exe, "--dir", game]),
+                         ["run", "3352", "--exe", exe, "--dir", game])
 
     def test_declarations_already_there_dont_turn_the_ffi_off(self):
         lua = new_lua()
@@ -1956,12 +2018,12 @@ class ListenerLua(FakeSpawns):
 
     def exec_fn(self, cmd):
         script = ps_decode(cmd)
-        if "'--stop'" in script:  # run_wait_command: `listen --stop`, waited for at most 2 s
+        if ps_args("listen", "--stop") in script:  # run_wait_command: `listen --stop`, waited for at most 2 s
             self.calls.append(cmd)
             self.stop_scripts.append(script)
             self.listening = False
             return "exit 0\r\n"
-        if "'--watch-pid'" in script:
+        if " --watch-pid " in script:
             self.listening = True
         return super().exec_fn(cmd)
 
@@ -1993,7 +2055,7 @@ class ListenerLua(FakeSpawns):
         return g
 
     def starts(self):
-        return [s for s in self.spawns if "'--watch-pid'" in s]
+        return [s for s in self.spawns if "-ArgumentList 'listen --watch-pid " in s]
 
     def stops(self):
         return self.stop_scripts
@@ -2015,7 +2077,7 @@ class ListenerLua(FakeSpawns):
                     self.assertEqual(self.asked("accounts --json"), 1 if active else 0, "switch off: nothing else asked")
                     if want:
                         s = self.starts()[0]
-                        self.assertIn(f"-ArgumentList 'listen','--watch-pid','{self.STEAM_PID}'", s)
+                        self.assertIn(ps_args("listen", "--watch-pid", self.STEAM_PID), s)
                         self.assertIn("-WindowStyle Hidden", s)
                         self.assertIn(self.ps_path(self.exe), s)
                     self.plugin.on_unload()
@@ -2031,7 +2093,7 @@ class ListenerLua(FakeSpawns):
         self.active, self.accounts = True, [self.P1]
         g = self.start(loginusers=LOGINUSERS)
         self.assertEqual(len(self.starts()), 1)
-        self.assertIn(f"-ArgumentList 'listen','--watch-pid','{self.STEAM_PID}','--steam-id','{me}'", self.starts()[0],
+        self.assertIn(ps_args("listen", "--watch-pid", self.STEAM_PID, "--steam-id", me), self.starts()[0],
                       "the most recent user in loginusers.vdf")
         # The frontend reports the same user: nothing to do.
         r = self.j(g.SetSteamUser(self.lua_table(steam_id=me)))
@@ -2041,7 +2103,7 @@ class ListenerLua(FakeSpawns):
         r = self.j(g.SetSteamUser(self.lua_table(steam_id=other)))
         self.assertTrue(r["listener_restarted"])
         self.assertEqual((len(self.starts()), len(self.stops())), (2, 1))
-        self.assertIn(f"'--steam-id','{other}'", self.starts()[-1])
+        self.assertIn(f" --steam-id {other}'", self.starts()[-1])
         # One serving a game is never stopped under it.
         self.serving = "active 1843"
         r = self.j(g.SetSteamUser(self.lua_table(steam_id=me)))
@@ -2089,10 +2151,10 @@ class ListenerLua(FakeSpawns):
         r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
         self.assertEqual(r["action"], "restore")
         self.assertEqual(len(self.stops()), 1)
-        self.assertIn("'listen','--stop'", self.stops()[0])
+        self.assertIn(ps_args("listen", "--stop"), self.stops()[0])
         self.assertIn(".WaitForExit(2000)", self.stops()[0], "never waits long (Steam may be shutting down)")
         self.assertIn("Start-Process", ps_decode(self.calls[-1]))
-        self.assertIn("'--stop'", ps_decode(self.calls[-2]), "stopped before the restore step is started")
+        self.assertIn(ps_args("listen", "--stop"), ps_decode(self.calls[-2]), "stopped before the restore step is started")
         # The script gets Steam's PID, to start the listener again itself if the restore doesn't happen.
         self.assertIn("-ListenWatchPid", self.spawns[-1])
         self.assertIn(str(self.STEAM_PID), self.spawns[-1])

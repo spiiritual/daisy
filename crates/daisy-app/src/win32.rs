@@ -162,6 +162,46 @@ pub fn primary_monitor_rect() -> Rect {
     }
 }
 
+/// The local time zone's current offset from UTC in seconds (local minus UTC, rounded to the minute).
+pub fn utc_offset_secs() -> i64 {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let secs = |t: SYSTEMTIME| {
+        let f = |v: u16| i64::from(v);
+        crate::live::unix_secs(f(t.wYear), f(t.wMonth), f(t.wDay), f(t.wHour), f(t.wMinute), f(t.wSecond))
+    };
+    // SAFETY: both only fill the struct they are given.
+    let (local, utc) = unsafe {
+        let (mut l, mut u) = (std::mem::zeroed(), std::mem::zeroed());
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+        (l, u)
+    };
+    ((secs(local) - secs(utc)) as f64 / 60.0).round() as i64 * 60
+}
+
+/// The primary monitor's effective DPI (96 = 100%): per monitor, else the system's, else 96.
+pub fn primary_monitor_dpi() -> u32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let (mut x, mut y) = (0u32, 0u32);
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y) == 0 && x > 0 {
+            return x;
+        }
+        match GetDpiForSystem() {
+            0 => 96,
+            dpi => dpi,
+        }
+    }
+}
+
+/// Physical pixels → GPUI's logical pixels at `dpi` (96 = 100%; an unknown 0 counts as 100%).
+pub fn to_logical(physical: i32, dpi: u32) -> f32 {
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    physical as f32 / scale
+}
+
 pub fn foreground_window() -> Option<Hwnd> {
     Hwnd::from_raw(unsafe { GetForegroundWindow() })
 }
@@ -332,6 +372,17 @@ mod tests {
         assert_eq!(restore_target(Some(game), None, overlay), None);
         assert_eq!(restore_target(None, Some(browser), overlay), Some(browser));
         assert_eq!(restore_target(None, Some(overlay), overlay), None);
+    }
+
+    #[test]
+    fn physical_pixels_scale_to_logical() {
+        // A 1920-px-wide monitor at 100 / 125 / 150 / 200 % scaling.
+        for (dpi, logical) in [(96, 1920.0), (120, 1536.0), (144, 1280.0), (192, 960.0)] {
+            assert_eq!(to_logical(1920, dpi), logical, "dpi {dpi}");
+        }
+        assert_eq!(to_logical(1080, 144), 720.0);
+        assert_eq!(to_logical(1920, 0), 1920.0, "unknown DPI: 100%");
+        assert!(primary_monitor_dpi() >= 96);
     }
 
     #[test]

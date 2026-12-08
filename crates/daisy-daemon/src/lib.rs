@@ -6,7 +6,9 @@ pub mod accounts;
 pub mod auth;
 pub mod avatars;
 pub mod cdn;
+pub mod chat;
 pub mod cli;
+pub mod club;
 pub mod commands;
 #[cfg(windows)]
 pub mod console;
@@ -26,6 +28,7 @@ pub mod library;
 pub mod lifecycle;
 pub mod listen;
 pub mod manifest;
+pub mod notifications;
 #[cfg(windows)]
 pub mod overlay_spawn;
 pub mod pipes;
@@ -33,6 +36,7 @@ pub mod profiles;
 pub mod proto;
 pub mod runtime;
 pub mod social;
+pub mod ubiapi;
 pub mod uninstall;
 pub mod uplay_aux;
 pub mod verify;

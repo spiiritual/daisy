@@ -1,5 +1,5 @@
-//! What the panels show. Friends, requests and presence are live ([`crate::live`]); chat, challenges, rewards and
-//! achievements are not served by `dmx` yet, so only the preview shows them ([`OverlayData::placeholder`]).
+//! What the panels show: live, everything comes from `daisy-daemon` through [`crate::live`]; the `--preview` demo
+//! uses [`OverlayData::placeholder`].
 
 /// A friend's (or our own) presence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,15 +153,19 @@ impl ChallengeTab {
 pub struct Challenge {
     pub id: String,
     pub title: String,
+    /// What to do, when Ubisoft says more than the title (empty: nothing to add).
+    pub desc: String,
     pub current: u64,
     pub target: u64,
     pub xp: u64,
     pub meta: Option<String>,
+    /// Ubisoft counts it as completed (even if the counter says otherwise).
+    pub completed: bool,
 }
 
 impl Challenge {
     pub fn done(&self) -> bool {
-        self.current >= self.target
+        self.completed || self.current >= self.target
     }
     /// 0.0..=1.0
     pub fn fraction(&self) -> f32 {
@@ -181,6 +185,7 @@ pub struct Challenges {
     pub weekly_resets: String,
     pub limited_ends: String,
     pub limited_ends_short: String,
+    pub core_note: String,
 }
 
 impl Challenges {
@@ -198,7 +203,7 @@ impl Challenges {
         match tab {
             ChallengeTab::Weekly => &self.weekly_resets,
             ChallengeTab::Limited => &self.limited_ends,
-            ChallengeTab::Core => "Season-long goals",
+            ChallengeTab::Core => &self.core_note,
         }
     }
 }
@@ -207,7 +212,10 @@ impl Challenges {
 pub enum RewardState {
     Ready,
     Claimed,
+    /// Unlocks at a level.
     Locked { level: u32, needed: u32 },
+    /// Locked, with nothing more said about why.
+    Unavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +226,10 @@ pub struct Reward {
     /// Units; 0 = free.
     pub cost: u64,
     pub state: RewardState,
+    /// E.g. "Legendary".
+    pub rarity: Option<String>,
+    /// What the daemon needs back to redeem it (live only).
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +237,17 @@ pub struct Achievement {
     pub title: String,
     pub desc: String,
     pub when: String,
+    /// `(progress, target)` of a locked one that counts something.
+    pub progress: Option<(u64, u64)>,
+}
+
+/// Where the Club data (level, challenges, rewards, achievements) stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClubStatus {
+    /// The level / XP / Units are known (never shown as "Level 0" before they are).
+    pub ready: bool,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -264,8 +287,7 @@ pub struct OverlayData {
     pub units: u64,
     pub rewards: Vec<Reward>,
     pub achievements: Achievements,
-    /// FPS counter source (no game hooks yet, so only the preview fills it).
-    pub fps: Option<u32>,
+    pub club: ClubStatus,
 }
 
 impl OverlayData {
@@ -300,13 +322,14 @@ impl OverlayData {
             ChatEntry::Message { from, time: time.into(), text: text.into() }
         }
         fn ch(id: &str, title: &str, current: u64, target: u64, xp: u64, meta: Option<&str>) -> Challenge {
-            Challenge { id: id.into(), title: title.into(), current, target, xp, meta: meta.map(Into::into) }
+            let (desc, meta) = (String::new(), meta.map(Into::into));
+            Challenge { id: id.into(), title: title.into(), desc, current, target, xp, meta, completed: false }
         }
         fn rw(id: &str, title: &str, sub: &str, cost: u64, state: RewardState) -> Reward {
-            Reward { id: id.into(), title: title.into(), sub: sub.into(), cost, state }
+            Reward { id: id.into(), title: title.into(), sub: sub.into(), cost, state, rarity: None, source: None }
         }
         fn ach(title: &str, desc: &str, when: &str) -> Achievement {
-            Achievement { title: title.into(), desc: desc.into(), when: when.into() }
+            Achievement { title: title.into(), desc: desc.into(), when: when.into(), progress: None }
         }
         fn thread(id: &str, name: &str, kind: ThreadKind, unread: u32, entries: Vec<ChatEntry>) -> ChatThread {
             ChatThread { id: id.into(), name: name.into(), kind, unread, entries }
@@ -381,6 +404,7 @@ impl OverlayData {
                 weekly_resets: "Resets in 2d 4h".into(),
                 limited_ends: "Event ends Dec 7".into(),
                 limited_ends_short: "Ends in 18h".into(),
+                core_note: "Season-long goals".into(),
             },
             units: 1240,
             rewards: vec![
@@ -405,7 +429,7 @@ impl OverlayData {
                 ],
                 hidden: 3,
             },
-            fps: None,
+            club: ClubStatus { ready: true, loading: false, error: None },
         }
     }
 }
@@ -449,11 +473,15 @@ mod tests {
 
     #[test]
     fn challenge_fraction_is_clamped() {
-        let c = Challenge { id: "x".into(), title: "t".into(), current: 9, target: 3, xp: 1, meta: None };
+        let c = Challenge { id: "x".into(), title: "t".into(), desc: String::new(), current: 9, target: 3, xp: 1, meta: None, completed: false };
         assert_eq!(c.fraction(), 1.0);
         assert!(c.done());
-        let z = Challenge { target: 0, current: 0, ..c };
+        let z = Challenge { target: 0, current: 0, ..c.clone() };
         assert_eq!(z.fraction(), 1.0);
+        // Ubisoft's word counts even when the counter lags behind.
+        let early = Challenge { current: 1, target: 3, completed: true, ..c };
+        assert!(early.done());
+        assert!(!Challenge { completed: false, ..early }.done());
     }
 
     #[test]

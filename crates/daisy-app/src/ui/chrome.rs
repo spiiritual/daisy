@@ -1,5 +1,5 @@
-//! Everything around the panels: the preview backdrop, the shade, the top pill bar, the presence popover, the FPS
-//! pill, the pinned-challenges HUD and the toast stack.
+//! Everything around the panels: the preview backdrop, the shade, the top pill bar, the presence popover, the
+//! pinned-challenges HUD and the toast stack.
 
 use std::time::Duration;
 
@@ -190,7 +190,7 @@ impl Overlay {
             .child(measure(&self.measured, view, store::bar))
             // Brand: the mark only, no wordmark.
             .child(div().flex().items_center().mr(px(12.)).child(mark(20.)))
-            .children(tabs.into_iter().filter(|(p, _)| self.ui.has_panel(*p)).map(|(p, i)| self.tab(p, i, cx)))
+            .children(tabs.map(|(p, i)| self.tab(p, i, cx)))
             .child(div().w(px(1.)).h(px(20.)).bg(hair()).mx(px(8.)))
             .child(me)
             .child(close)
@@ -253,25 +253,6 @@ impl Overlay {
                         el.opacity(d).top(px(top - 3. * (1. - d)))
                     }),
             )
-    }
-
-    pub(super) fn render_fps(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        surf()
-            .absolute()
-            .left(px(20.))
-            .top(px(20.))
-            .h(px(28.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .px(px(11.))
-            .text_size(px(12.))
-            .font_weight(W550)
-            .child(measure(&self.measured, cx.entity().downgrade(), store::fps))
-            .child(div().size(px(6.)).rounded_full().bg(hex(ONLINE)))
-            .child(self.ui.data.fps.unwrap_or_default().to_string())
-            .child(div().text_color(t3()).font_weight(W450).child("FPS"))
     }
 
     /// Pinned challenges HUD: visible open or closed; draggable by its header while the overlay is open.
@@ -356,7 +337,7 @@ impl Overlay {
             .into_any_element()
     }
 
-    /// The toast stack in the chosen corner, nudged clear of the HUD, FPS pill and (when open) the bar.
+    /// The toast stack in the chosen corner, nudged clear of the HUD and (when open) the bar.
     pub(super) fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let corner = self.ui.settings.corner;
         let place = state::place_toasts(corner, self.vp, &self.toast_obstacles());

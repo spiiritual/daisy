@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use daisy_app::data::{fmt_thousands, AvatarTint, ChallengeTab, ChatEntry, Friend, Presence, RewardState, Sender, ThreadKind};
+use daisy_app::data::{fmt_thousands, AvatarTint, ChallengeTab, ChatEntry, Friend, Presence, Reward, RewardState, Sender, ThreadKind};
 use daisy_app::state::{Corner, Panel, PinResult, Settings, Toast, ToastKind, UNO_PRODUCT_ID};
 use gpui::{
     div, prelude::*, px, relative, Animation, AnimationExt, AnyElement, Context, Div, ElementId, Entity, Focusable,
@@ -239,10 +239,8 @@ impl Overlay {
         let reachable = f.presence != Presence::Offline;
         let keep = self.ui.invited.contains(&f.id);
         let fid = f.id.clone();
-        let dm = self.ui.has_panel(Panel::Chat).then(|| {
-            icon_btn(sid("dm", &f.id), Icon::Chat, 14., 26.)
-                .on_click(cx.listener(move |this, _, window, cx| this.open_thread_for(&fid, window, cx)))
-        });
+        let dm = icon_btn(sid("dm", &f.id), Icon::Chat, 14., 26.)
+            .on_click(cx.listener(move |this, _, window, cx| this.open_thread_for(&fid, window, cx)));
         row(sid("fr", &f.id))
             .when(!reachable, |d| d.opacity(0.45))
             .child(avatar(&f.name, f.tint, 30., Some(f.presence), hex(0x1a1c1f), self.pic(&f.id)))
@@ -252,7 +250,7 @@ impl Overlay {
                 d.child(
                     hbox(6.)
                         .when(!keep, |d| d.opacity(0.).group_hover("row", |s| s.opacity(1.)))
-                        .children(dm)
+                        .child(dm)
                         .child(self.invite_button(&f.id, cx)),
                 )
             })
@@ -398,10 +396,11 @@ impl Overlay {
 
     // ===================================================================== Chat
 
-    fn thread_avatar(&self, kind: &ThreadKind, size: f32, ring: Hsla) -> Div {
+    /// A thread's picture: the friend's (or, for someone not on the list, `name`'s initial), or a group's first two.
+    fn thread_avatar(&self, kind: &ThreadKind, name: &str, size: f32, ring: Hsla) -> Div {
         let person = |id: &str, size, presence: bool| match self.ui.data.friend(id) {
             Some(f) => avatar(&f.name, f.tint, size, presence.then_some(f.presence), ring, self.pic(&f.id)),
-            None => avatar("?", AvatarTint::Steel, size, None, ring, self.pic(id)),
+            None => avatar(name, AvatarTint::for_name(id), size, None, ring, self.pic(id)),
         };
         match kind {
             ThreadKind::Direct(fid) => person(fid, size, true),
@@ -462,7 +461,7 @@ impl Overlay {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .map(|d| if sel { d.bg(wa(0.065)) } else { d.hover(|s| s.bg(wa(0.035))) })
-                .child(self.thread_avatar(&t.kind, 32., if sel { hex(0x1d1f22) } else { hex(CARD) }))
+                .child(self.thread_avatar(&t.kind, &t.name, 32., if sel { hex(0x1d1f22) } else { hex(CARD) }))
                 .child(vbox().flex_1().min_w_0().child(top).child(bottom))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_thread(&id, window, cx)))
         });
@@ -479,13 +478,21 @@ impl Overlay {
             .child(vbox().id("conv-list").flex_1().min_h_0().overflow_y_scroll().children(convs));
 
         let Some(t) = self.ui.data.thread(&active).cloned() else {
-            return div().flex().flex_1().child(conv_col).into_any_element();
+            // No conversations yet.
+            let close = self.close_btn(Panel::Chat, cx);
+            let head = self.handle("thh-empty", Panel::Chat, cx).h(px(66.)).pr(px(14.)).child(spacer()).child(close);
+            let empty = center().flex_1().flex_col().gap(px(6.)).pb(px(66.)).text_color(t3()).child(icon(Icon::Chat, 22.)).child(
+                div().text_size(px(13.)).text_color(t2()).child("No conversations yet"),
+            );
+            let empty = empty.child(div().text_size(px(12.)).child("Message a friend from the Friends panel"));
+            return div().flex().flex_1().min_h_0().child(conv_col).child(vbox().flex_1().child(head).child(empty)).into_any_element();
         };
         let (status, head_action) = match &t.kind {
             ThreadKind::Direct(fid) => match self.ui.data.friend(fid) {
                 Some(f) => (f.status.clone(), self.invite_button(&f.id, cx).into_any_element()),
                 None => (String::new(), div().into_any_element()),
             },
+            ThreadKind::Group(ids) if ids.is_empty() => ("Group chat".to_string(), div().into_any_element()),
             ThreadKind::Group(ids) => {
                 let names: Vec<String> = ids.iter().filter_map(|i| self.ui.data.friend(i)).map(|f| f.name.clone()).collect();
                 let members = tag(false).child(format!("{} members", ids.len() + 1));
@@ -501,16 +508,29 @@ impl Overlay {
             .pr(px(14.))
             .border_b_1()
             .border_color(hair())
-            .child(self.thread_avatar(&t.kind, 34., hex(CARD)))
+            .child(self.thread_avatar(&t.kind, &t.name, 34., hex(CARD)))
             .child(two_lines(t.name.clone(), status))
             .child(spacer())
             .child(head_action)
             .child(div().ml(px(-4.)).child(close));
 
-        // Messages.
+        // Messages, kept to the bottom. The preview's are all from today; live stamps carry their own day.
         let rule = || div().flex_1().h(px(1.)).bg(hair());
-        let today = hbox(12.).mt_auto().text_size(px(11.)).text_color(t3()).child(rule()).child("Today").child(rule());
-        let mut msgs: Vec<AnyElement> = vec![today.into_any_element()];
+        let top = if self.preview {
+            hbox(12.).mt_auto().text_size(px(11.)).text_color(t3()).child(rule()).child("Today").child(rule())
+        } else {
+            div().mt_auto()
+        };
+        let mut msgs: Vec<AnyElement> = vec![top.into_any_element()];
+        if t.entries.is_empty() {
+            let note = hbox(8.).justify_center().text_size(px(12.)).text_color(t3());
+            let note = if !self.preview && self.model.chat_unloaded(&t.id) {
+                note.child(spinner(12.)).child("Loading messages…")
+            } else {
+                note.child(format!("This is the start of your conversation with {}", t.name))
+            };
+            msgs.push(note.into_any_element());
+        }
         let mut prev: Option<(&Sender, &String)> = None;
         for (i, e) in t.entries.iter().enumerate() {
             match e {
@@ -539,7 +559,9 @@ impl Overlay {
                         Sender::Me => (self.ui.data.self_name.clone(), AvatarTint::Me, self.self_pic()),
                         Sender::Friend(id) => match self.ui.data.friend(id) {
                             Some(f) => (f.name.clone(), f.tint, self.pic(id)),
-                            None => ("?".into(), AvatarTint::Steel, self.pic(id)),
+                            // Not on the friends list: a direct thread is named after them.
+                            None if t.kind == ThreadKind::Direct(id.clone()) => (t.name.clone(), AvatarTint::for_name(id), self.pic(id)),
+                            None => ("Ubisoft player".into(), AvatarTint::Steel, self.pic(id)),
                         },
                     };
                     let lead = if cont { div().w(px(28.)).flex_none() } else { avatar(&name, tint, 28., None, hex(CARD), pic).mt(px(2.)) };
@@ -567,15 +589,18 @@ impl Overlay {
 
         let has_text = !self.inputs.composer.read(cx).text().trim().is_empty();
         let composer_focused = self.inputs.composer.read(cx).focus_handle(cx).is_focused(window);
-        let send = center()
-            .id("send")
-            .size(px(30.))
-            .flex_none()
-            .rounded(px(4.))
-            .when(has_text, |d| d.bg(hex(0xEDEDEF)).text_color(hex(0x111111)).cursor_pointer())
-            .when(!has_text, |d| d.bg(wa(0.07)).text_color(t3()))
-            .child(icon_w(Icon::Send, 14., 2.))
-            .on_click(cx.listener(|this, _, _, cx| this.send_message(cx)));
+        // Live, one message at a time: the button waits for Ubisoft.
+        let sending = !self.preview && self.ui.chat_sending(&t.id);
+        let send = center().id("send").size(px(30.)).flex_none().rounded(px(4.));
+        let send = if sending {
+            send.bg(wa(0.07)).text_color(t2()).child(spinner(13.))
+        } else {
+            send.when(has_text, |d| d.bg(hex(0xEDEDEF)).text_color(hex(0x111111)).cursor_pointer())
+                .when(!has_text, |d| d.bg(wa(0.07)).text_color(t3()))
+                .child(icon_w(Icon::Send, 14., 2.))
+                .on_click(cx.listener(|this, _, _, cx| this.send_message(cx)))
+        };
+        let hint = if sending { "Sending…" } else { "Enter to send" };
         let composer = hbox(10.)
             .flex_none()
             .mt(px(8.))
@@ -590,7 +615,7 @@ impl Overlay {
             .border_color(wa(if composer_focused { 0.2 } else { 0.08 }))
             .text_size(px(13.5))
             .child(self.inputs.composer.clone())
-            .child(div().text_size(px(11.)).text_color(t3()).whitespace_nowrap().child("Enter to send"))
+            .child(div().text_size(px(11.)).text_color(t3()).whitespace_nowrap().child(hint))
             .child(send);
         let messages = vbox().id("msgs").track_scroll(&self.chat_scroll).flex_1().min_h_0().overflow_y_scroll();
 
@@ -610,35 +635,104 @@ impl Overlay {
             .into_any_element()
     }
 
+    // ===================================================================== Club (Challenges / Rewards / Achievements)
+
+    /// Live: refresh the Club data from Ubisoft (a spinner while it runs). Nothing in the preview, which has no daemon.
+    fn refresh_btn(&self, p: Panel, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.preview {
+            return None;
+        }
+        Some(if self.ui.data.club.loading {
+            center().size(px(28.)).flex_none().text_color(t3()).child(spinner(13.)).into_any_element()
+        } else {
+            icon_btn(sid("refresh", p.label()), Icon::Refresh, 14., 28.)
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_club(cx)))
+                .into_any_element()
+        })
+    }
+
+    /// A panel header's extras: the game's title (if `game`), then the refresh button.
+    fn club_extra(&self, p: Panel, game: bool, cx: &Context<Self>) -> Option<AnyElement> {
+        let game = self.game_label().filter(|_| game);
+        let refresh = self.refresh_btn(p, cx);
+        match (game, refresh) {
+            (g, None) => g,
+            (g, Some(r)) => Some(hbox(6.).children(g).child(r).into_any_element()),
+        }
+    }
+
+    /// Live: why there is nothing (yet) to show — the first fetch running, or a failed one (with Retry). `None` once
+    /// the data is there and the last fetch worked.
+    fn club_notice(&self, p: Panel, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.preview {
+            return None;
+        }
+        let st = &self.ui.data.club;
+        if let Some(e) = &st.error {
+            let retry = if st.loading {
+                center().size(px(26.)).flex_none().text_color(t3()).child(spinner(12.)).into_any_element()
+            } else {
+                btn(sid("retry", p.label()), Btn::Soft)
+                    .h(px(26.))
+                    .text_size(px(12.))
+                    .child("Retry")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_club(cx)))
+                    .into_any_element()
+            };
+            let what = if st.ready { "Couldn't refresh from Ubisoft Connect" } else { "Couldn't load from Ubisoft Connect" };
+            let text = vbox().flex_1().min_w_0().child(t1(what)).child(div().mt(px(2.)).text_size(px(12.)).text_color(t2()).child(e.clone()));
+            let card = hbox(10.).flex_none().items_start().mx(px(2.)).mb(px(8.)).p(px(12.)).rounded(px(8.)).bg(wa(0.035));
+            let card = card.border_1().border_color(hair());
+            return Some(card.child(div().mt(px(1.)).text_color(t2()).child(icon(Icon::Alert, 16.))).child(text).child(retry).into_any_element());
+        }
+        (!st.ready).then(|| {
+            let d = hbox(8.).flex_none().justify_center().py(px(28.)).text_size(px(12.5)).text_color(t2());
+            d.child(spinner(13.)).child("Loading from Ubisoft Connect…").into_any_element()
+        })
+    }
+
+    /// A quiet line for a list with nothing in it.
+    fn empty_note(text: impl Into<SharedString>) -> AnyElement {
+        div().flex().flex_none().justify_center().py(px(24.)).text_size(px(12.)).text_color(t3()).child(text.into()).into_any_element()
+    }
+
     // ===================================================================== Challenges
 
     fn challenges(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let ch = &self.ui.data.challenges;
-        let tab = self.ui.challenge_tab;
-        let level_frac = if ch.xp_next == 0 { 1.0 } else { ch.xp as f32 / ch.xp_next as f32 };
-        let xp = format!("{} / {} XP", fmt_thousands(ch.xp), fmt_thousands(ch.xp_next));
-        let level = stat_head(format!("Level {}", ch.level), fg_hi(), true, xp, level_frac).pb(px(2.));
+        let club = &self.ui.data.club;
+        let tabs = self.ui.challenge_tabs();
+        let tab = self.ui.shown_challenge_tab();
+        // The level only once Ubisoft said what it is (never a made-up "Level 0").
+        let level = club.ready.then(|| {
+            let level_frac = if ch.xp_next == 0 { 1.0 } else { ch.xp as f32 / ch.xp_next as f32 };
+            let xp = format!("{} / {} XP", fmt_thousands(ch.xp), fmt_thousands(ch.xp_next));
+            stat_head(format!("Level {}", ch.level), fg_hi(), true, xp, level_frac).pb(px(2.))
+        });
+        let notice = self.club_notice(Panel::Challenges, cx);
 
-        let seg = div().flex().flex_none().mt(px(18.)).mx(px(2.)).mb(px(6.)).p(px(3.)).rounded(px(6.)).bg(wa(0.04));
-        let seg = seg.children(ChallengeTab::ALL.map(|t| {
-            center()
-                .id(sid("chtab", t.label()))
-                .flex_1()
-                .h(px(28.))
-                .rounded(px(4.))
-                .text_size(px(12.5))
-                .font_weight(W500)
-                .cursor_pointer()
-                .when(t == tab, |d| d.bg(wa(0.09)).text_color(fg_hi()))
-                .when(t != tab, |d| d.text_color(t2()).hover(|s| s.text_color(hex(0xffffff))))
-                .child(t.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.ui.challenge_tab = t;
-                    cx.notify();
-                }))
-        }));
+        let seg = (tabs.len() > 1).then(|| {
+            let seg = div().flex().flex_none().mt(px(18.)).mx(px(2.)).mb(px(6.)).p(px(3.)).rounded(px(6.)).bg(wa(0.04));
+            seg.children(tabs.iter().map(|&t| {
+                center()
+                    .id(sid("chtab", t.label()))
+                    .flex_1()
+                    .h(px(28.))
+                    .rounded(px(4.))
+                    .text_size(px(12.5))
+                    .font_weight(W500)
+                    .cursor_pointer()
+                    .when(t == tab, |d| d.bg(wa(0.09)).text_color(fg_hi()))
+                    .when(t != tab, |d| d.text_color(t2()).hover(|s| s.text_color(hex(0xffffff))))
+                    .child(t.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ui.challenge_tab = t;
+                        cx.notify();
+                    }))
+            }))
+        });
 
-        let items: Vec<_> = ch
+        let mut items: Vec<AnyElement> = ch
             .tab(tab)
             .iter()
             .map(|c| {
@@ -679,6 +773,7 @@ impl Overlay {
                     meta.extend([div().child("·"), div().child(m.clone())]);
                 }
                 let name = t1(c.title.clone()).flex_1().when(done, |d| d.text_color(t2()));
+                let desc = (!c.desc.is_empty()).then(|| t2_line(c.desc.clone()).mt(px(2.)));
                 div()
                     .id(sid("cl", &c.id))
                     .flex_none()
@@ -688,20 +783,69 @@ impl Overlay {
                     .rounded(px(6.))
                     .hover(|s| s.bg(wa(0.035)))
                     .child(hbox(10.).child(name).child(right))
+                    .children(desc)
                     .child(div().mt(px(9.)).child(progress(c.fraction(), if pinned || done { acc() } else { wa(0.82) })))
                     .child(hbox(7.).mt(px(7.)).text_size(px(11.5)).text_color(t3()).children(meta))
+                    .into_any_element()
             })
             .collect();
+        if items.is_empty() && notice.is_none() {
+            items.push(Self::empty_note("No challenges right now"));
+        }
 
-        let limited = (tab == ChallengeTab::Limited).then(|| sec(ch.limited_ends_short.clone()).mt(px(8.)).child(div()));
+        let short = &ch.limited_ends_short;
+        let limited = (tab == ChallengeTab::Limited && !short.is_empty()).then(|| sec(short.clone()).mt(px(8.)).child(div()));
         let footer = ch.footer(tab).to_string();
         let body = column()
-            .child(self.header(Panel::Challenges, "Challenges", self.game_label(), cx))
-            .child(scroll("ch-body").child(level).child(seg).children(limited).children(items));
+            .child(self.header(Panel::Challenges, "Challenges", self.club_extra(Panel::Challenges, true, cx), cx))
+            .child(scroll("ch-body").children(level).children(notice).children(seg).children(limited).children(items));
+        if footer.is_empty() {
+            return body.into_any_element();
+        }
         with_foot(body, foot().child(footer))
     }
 
     // ===================================================================== Rewards
+
+    /// A ready reward's button: Redeem (asks to confirm when it costs Units), waiting for Ubisoft, or what's missing.
+    fn reward_action(&self, r: &Reward, units: u64, cx: &Context<Self>) -> Option<AnyElement> {
+        let id = r.id.clone();
+        let cost = fmt_thousands(r.cost);
+        Some(if self.ui.redeem_pending(&r.id) {
+            btn(sid("redeeming", &r.id), Btn::Disabled).child(spinner(11.)).child("Redeeming…").into_any_element()
+        } else if self.ui.confirm_redeem.as_deref() == Some(r.id.as_str()) {
+            // The confirmation strip under the row takes over.
+            return None;
+        } else if r.cost > units {
+            btn(sid("need", &r.id), Btn::Disabled).child(format!("Need {} more", fmt_thousands(r.cost - units))).into_any_element()
+        } else if r.cost > 0 {
+            btn(sid("redeem", &r.id), Btn::Soft)
+                .child(format!("Redeem ({cost} Units)"))
+                .on_click(cx.listener(move |this, _, _, cx| this.redeem_click(&id, cx)))
+                .into_any_element()
+        } else {
+            btn(sid("redeem", &r.id), Btn::White)
+                .child("Claim")
+                .on_click(cx.listener(move |this, _, _, cx| this.redeem_click(&id, cx)))
+                .into_any_element()
+        })
+    }
+
+    /// The second step of redeeming a reward that costs Units: "Confirm — Spend N Units?" or Cancel.
+    fn redeem_confirm(&self, r: &Reward, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.ui.confirm_redeem.as_deref() != Some(r.id.as_str()) || self.ui.redeem_pending(&r.id) {
+            return None;
+        }
+        let id = r.id.clone();
+        let confirm = btn(sid("confirm", &r.id), Btn::White)
+            .child(format!("Confirm — Spend {} Units?", fmt_thousands(r.cost)))
+            .on_click(cx.listener(move |this, _, _, cx| this.confirm_redeem(&id, cx)));
+        let cancel = btn(sid("cancel", &r.id), Btn::Ghost).child("Cancel").on_click(cx.listener(|this, _, _, cx| {
+            this.ui.cancel_redeem();
+            cx.notify();
+        }));
+        Some(hbox(6.).flex_none().pl(px(54.)).pb(px(10.)).child(confirm).child(cancel).into_any_element())
+    }
 
     fn rewards(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let units = self.ui.data.units;
@@ -715,47 +859,44 @@ impl Overlay {
             .child("Get Units")
             .child(icon(Icon::Ext, 12.))
             .on_click(cx.listener(|_, _, _, cx| cx.open_url(STORE_URL)));
+        let extra = hbox(6.).child(get_units).children(self.refresh_btn(Panel::Rewards, cx));
 
-        let balance = div()
-            .flex()
-            .flex_none()
-            .items_end()
-            .gap(px(12.))
-            .px(px(8.))
-            .pt(px(2.))
-            .pb(px(4.))
-            .child(div().text_color(acc()).mb(px(6.)).child(icon_w(Icon::Units, 26., 1.5)))
-            .child(div().text_size(px(30.)).font_weight(W600).line_height(relative(1.2)).child(fmt_thousands(units)))
-            .child(div().text_size(px(13.)).text_color(t2()).mb(px(5.)).child("Ubisoft Units"));
+        // The balance only once Ubisoft said what it is.
+        let balance = self.ui.data.club.ready.then(|| {
+            div()
+                .flex()
+                .flex_none()
+                .items_end()
+                .gap(px(12.))
+                .px(px(8.))
+                .pt(px(2.))
+                .pb(px(4.))
+                .child(div().text_color(acc()).mb(px(6.)).child(icon_w(Icon::Units, 26., 1.5)))
+                .child(div().text_size(px(30.)).font_weight(W600).line_height(relative(1.2)).child(fmt_thousands(units)))
+                .child(div().text_size(px(13.)).text_color(t2()).mb(px(5.)).child("Ubisoft Units"))
+        });
+        let notice = self.club_notice(Panel::Rewards, cx);
 
         let rw_row = |id: &str| hbox(12.).id(sid("rw", id)).flex_none().min_h(px(58.)).px(px(8.)).rounded(px(6.));
+        let rarity = |r: &Reward| r.rarity.as_ref().map(|x| div().child(format!("{x} ·")));
         let (mut ready, mut claimed, mut locked) = (Vec::new(), Vec::new(), Vec::new());
         for r in &rewards {
             let base = rw_row(&r.id);
             match r.state {
                 RewardState::Ready => {
-                    let id = r.id.clone();
-                    let action = if r.cost > units {
-                        btn(sid("need", &r.id), Btn::Disabled).child(format!("Need {} more", fmt_thousands(r.cost - units)))
-                    } else {
-                        btn(sid("claim", &r.id), if r.cost > 0 { Btn::Soft } else { Btn::White }).child("Claim").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.ui.claim(&id);
-                                cx.notify();
-                            }),
-                        )
-                    };
                     let sub = if r.cost > 0 {
-                        hbox(4.).child(icon(Icon::Units, 11.)).child(format!("{} Units", fmt_thousands(r.cost))).into_any_element()
+                        let cost = hbox(4.).child(icon(Icon::Units, 11.)).child(format!("{} Units", fmt_thousands(r.cost)));
+                        hbox(4.).children(rarity(r)).child(cost).into_any_element()
+                    } else if r.sub.is_empty() {
+                        "Free".into_any_element()
                     } else {
                         format!("{} · free", r.sub).into_any_element()
                     };
-                    ready.push(
-                        base.child(thumb(Icon::Gift, 16., r.cost == 0, false))
-                            .child(div().flex_1().min_w_0().child(two_lines(r.title.clone(), sub)))
-                            .child(action)
-                            .into_any_element(),
-                    );
+                    let row = base
+                        .child(thumb(Icon::Gift, 16., r.cost == 0, false))
+                        .child(div().flex_1().min_w_0().child(two_lines(r.title.clone(), sub)))
+                        .children(self.reward_action(r, units, cx));
+                    ready.push(vbox().flex_none().child(row).children(self.redeem_confirm(r, cx)).into_any_element());
                 }
                 RewardState::Claimed => claimed.push(
                     base.child(thumb(Icon::Gift, 16., false, false))
@@ -774,19 +915,38 @@ impl Overlay {
                         .child(div().ml(px(14.)).text_size(px(11.5)).text_color(t2()).child(format!("{level} / {needed}")))
                         .into_any_element(),
                 ),
+                RewardState::Unavailable => {
+                    let sub = if r.sub.is_empty() { "Not available yet".to_string() } else { r.sub.clone() };
+                    let cost = (r.cost > 0).then(|| {
+                        hbox(4.).ml(px(14.)).text_size(px(11.5)).text_color(t2()).child(icon(Icon::Units, 11.)).child(fmt_thousands(r.cost))
+                    });
+                    locked.push(
+                        base.child(thumb(Icon::Lock, 15., false, true))
+                            .child(dim_lines(r.title.clone(), sub, wa(0.6)).flex_1().min_w_0())
+                            .children(cost)
+                            .into_any_element(),
+                    );
+                }
             }
         }
-        let note = hbox(6.).pt(px(10.)).px(px(8.)).pb(px(2.)).text_size(px(11.5)).text_color(t3());
+        let empty = (rewards.is_empty() && notice.is_none()).then(|| Self::empty_note("No rewards available right now"));
+        // What the preview promises about delivery; live, Ubisoft's answer to the redeem says how it went.
+        let note = self.preview.then(|| {
+            let note = hbox(6.).pt(px(10.)).px(px(8.)).pb(px(2.)).text_size(px(11.5)).text_color(t3());
+            note.child(icon(Icon::Clock, 12.)).child("Claimed items arrive in-game within a minute.")
+        });
 
         column()
-            .child(self.header(Panel::Rewards, "Rewards", Some(get_units.into_any_element()), cx))
+            .child(self.header(Panel::Rewards, "Rewards", Some(extra.into_any_element()), cx))
             .child(
                 scroll("rw-body")
-                    .child(balance)
+                    .children(balance)
+                    .children(notice)
                     .children(section(sec("Ready to claim"), ready))
                     .children(section(sec("Claimed"), claimed))
                     .children(section(sec("Locked"), locked))
-                    .child(note.child(icon(Icon::Clock, 12.)).child("Claimed items arrive in-game within a minute.")),
+                    .children(empty)
+                    .children(note),
             )
             .into_any_element()
     }
@@ -797,28 +957,57 @@ impl Overlay {
         let a = &self.ui.data.achievements;
         let pct = a.percent();
         let ach_row = || hbox(12.).flex_none().min_h(px(54.)).px(px(8.));
-        let summary = stat_head(format!("{pct}%"), fg(), false, format!("{} of {} unlocked", a.unlocked, a.total), pct as f32 / 100.0);
-        let recent = a.recent.iter().take(4).map(|x| {
-            ach_row()
-                .child(thumb(Icon::Trophy, 16., true, false))
-                .child(two_lines(x.title.clone(), x.desc.clone()))
-                .child(div().ml_auto().text_size(px(11.5)).text_color(t3()).whitespace_nowrap().child(x.when.clone()))
+        let notice = self.club_notice(Panel::Achievements, cx);
+        let summary = (a.total > 0).then(|| {
+            stat_head(format!("{pct}%"), fg(), false, format!("{} / {} unlocked", a.unlocked, a.total), pct as f32 / 100.0)
         });
-        let locked = a.locked.iter().take(2).map(|x| {
-            ach_row().child(thumb(Icon::Lock, 15., false, true)).child(dim_lines(x.title.clone(), x.desc.clone(), wa(0.62)))
-        });
-        let hidden = (a.hidden > 0).then(|| {
+        // The preview shows the prototype's few; live, all of them.
+        let (recent_n, locked_n) = if self.preview { (4, 2) } else { (usize::MAX, usize::MAX) };
+        let recent: Vec<AnyElement> = a
+            .recent
+            .iter()
+            .take(recent_n)
+            .map(|x| {
+                ach_row()
+                    .child(thumb(Icon::Trophy, 16., true, false))
+                    .child(two_lines(x.title.clone(), x.desc.clone()))
+                    .child(div().ml_auto().text_size(px(11.5)).text_color(t3()).whitespace_nowrap().child(x.when.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        let mut locked: Vec<AnyElement> = a
+            .locked
+            .iter()
+            .take(locked_n)
+            .map(|x| {
+                let lines = dim_lines(x.title.clone(), x.desc.clone(), wa(0.62)).flex_1().min_w_0();
+                let row = ach_row().child(thumb(Icon::Lock, 15., false, true));
+                match x.progress {
+                    Some((p, t)) => {
+                        let bar = div().mt(px(8.)).child(progress(if t == 0 { 0.0 } else { p as f32 / t as f32 }, wa(0.35)));
+                        let count = format!("{} / {}", fmt_thousands(p), fmt_thousands(t));
+                        row.py(px(6.)).child(lines.child(bar)).child(div().ml(px(14.)).text_size(px(11.5)).text_color(t2()).child(count))
+                    }
+                    None => row.child(lines),
+                }
+                .into_any_element()
+            })
+            .collect();
+        locked.extend((a.hidden > 0).then(|| {
             let more = format!("Keep playing to reveal · {} more", a.hidden);
-            ach_row().child(thumb(Icon::EyeOff, 15., false, true)).child(dim_lines("Hidden achievement", more, wa(0.5)))
-        });
+            ach_row().child(thumb(Icon::EyeOff, 15., false, true)).child(dim_lines("Hidden achievement", more, wa(0.5))).into_any_element()
+        }));
+        let empty = (a.total == 0 && a.hidden == 0 && notice.is_none()).then(|| Self::empty_note("No achievements for this game"));
         let body = scroll("ac-body")
-            .child(summary)
-            .child(sec("Recently unlocked").mt(px(20.)))
-            .children(recent)
-            .child(sec("Locked"))
-            .children(locked)
-            .children(hidden);
-        column().child(self.header(Panel::Achievements, "Achievements", self.game_label(), cx)).child(body).into_any_element()
+            .children(summary)
+            .children(notice)
+            .children(section(sec("Recently unlocked").mt(px(20.)), recent))
+            .children(section(sec("Locked"), locked))
+            .children(empty);
+        column()
+            .child(self.header(Panel::Achievements, "Achievements", self.club_extra(Panel::Achievements, true, cx), cx))
+            .child(body)
+            .into_any_element()
     }
 
     // ===================================================================== Settings
@@ -895,11 +1084,6 @@ impl Overlay {
             .child(sec("Overlay").mt(px(2.)))
             .child(self.toggle_row("toasts", Icon::Bell, "Notification toasts", |s| &mut s.toasts, cx))
             .child(set_row("corner", Icon::Corner, "Notification corner").child(corners))
-            // No live FPS source or challenges yet: these only do something in the preview.
-            .when(self.ui.demo, |d| {
-                d.child(self.toggle_row("fps", Icon::Gauge, "FPS counter", |s| &mut s.fps, cx))
-                    .child(self.toggle_row("hud", Icon::Pin, "Pinned challenges HUD", |s| &mut s.hud, cx))
-            })
             .child(set_row("hotkey", Icon::Keyboard, "Overlay hotkey").child(hotkey_cap).child(rebind))
             .child(reset);
         let store_link = hbox(10.)

@@ -444,6 +444,12 @@ impl OwnedGame {
         self.download_id.filter(|&d| d != 0).or(self.product_id)
     }
 
+    /// The game's Ubisoft Connect space id (field 30; Siege PC's is `0d2ae42d-…`, checked live against GraphQL).
+    pub fn space_id(&self) -> Option<String> {
+        let f30 = self.uuid30.as_deref().map(String::from_utf8_lossy)?;
+        is_uuid(&f30).then(|| f30.to_ascii_lowercase())
+    }
+
     /// The game's UbiServices app id: the configuration's `app_id:`, else field 31.
     pub fn app_id(&self) -> Option<(String, AppIdSource)> {
         let config = self.configuration.as_deref().map(String::from_utf8_lossy);
@@ -467,6 +473,11 @@ impl OwnedGames {
         ids.sort_unstable();
         ids.dedup();
         ids
+    }
+
+    /// The Ubisoft Connect space id of `product_id` ([`OwnedGame::space_id`]), if it is listed with one.
+    pub fn space_id(&self, product_id: u32) -> Option<String> {
+        self.games.iter().find(|g| g.product_id == Some(product_id)).and_then(OwnedGame::space_id)
     }
 
     /// `None` (logged) if the list doesn't decode.
@@ -520,19 +531,28 @@ redacted_debug!(GameTicketRsp { result; ticket });
 pub struct GameTicket {
     ticket: String,
     app_id: Option<String>,
+    space_id: Option<String>,
 }
-redacted_debug!(GameTicket { app_id; ticket });
+redacted_debug!(GameTicket { app_id, space_id; ticket });
 
 impl GameTicket {
     pub fn new(ticket: impl Into<String>) -> Self {
-        Self { ticket: ticket.into(), app_id: None }
+        Self { ticket: ticket.into(), app_id: None, space_id: None }
     }
     pub fn with_app_id(mut self, app_id: Option<String>) -> Self {
         self.app_id = app_id;
         self
     }
+    /// The game's Ubisoft Connect space id (demux's `OwnedGame.30`).
+    pub fn with_space_id(mut self, space_id: Option<String>) -> Self {
+        self.space_id = space_id;
+        self
+    }
     pub fn app_id(&self) -> Option<&str> {
         self.app_id.as_deref()
+    }
+    pub fn space_id(&self) -> Option<&str> {
+        self.space_id.as_deref()
     }
     pub fn as_str(&self) -> &str {
         &self.ticket
@@ -980,8 +1000,12 @@ where
     let init = s.initialize(conn, 1, progress).await?;
     let owned = init.owned_games.as_deref().and_then(OwnedGames::decode_lenient);
     let app_id = owned.as_ref().and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
+    let space_id = owned.as_ref().and_then(|g| g.space_id(product_id));
     s.steam_proof(conn, 2, session, steam, progress).await?;
-    s.game_ticket(conn, 3, session, product_id, app_id, progress).await.map_err(|e| e.refused_for(owned.as_ref(), product_id))
+    s.game_ticket(conn, 3, session, product_id, app_id, progress)
+        .await
+        .map(|t| t.with_space_id(space_id))
+        .map_err(|e| e.refused_for(owned.as_ref(), product_id))
 }
 
 /// Run the demux exchange up to `InitializeRsp` on an already-connected (TLS) stream and return the account's owned
@@ -1199,14 +1223,16 @@ impl DmxSession {
 
     /// The game ticket for `product_id` (`InitRsp.8`): the Steam proof first when `steam` has one, as the launcher does.
     pub async fn game_ticket(&mut self, steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
-        let app_id = self.ownership().await?.owned.as_ref().and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
+        let owned = self.ownership().await?.owned.as_ref();
+        let app_id = owned.and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
+        let space_id = owned.and_then(|g| g.space_id(product_id));
         if steam_ownership(steam).is_some() {
             let (conn, id) = self.ownership_req().await?;
             within(self.timeout, &self.progress, self.s.steam_proof(conn, id, &self.account, steam, &self.progress)).await?;
         }
         let (conn, id) = self.ownership_req().await?;
         let r = within(self.timeout, &self.progress, self.s.game_ticket(conn, id, &self.account, product_id, app_id, &self.progress)).await;
-        r.map_err(|e| e.refused_for(self.ownership.as_ref().and_then(|o| o.owned.as_ref()), product_id))
+        r.map(|t| t.with_space_id(space_id)).map_err(|e| e.refused_for(self.ownership.as_ref().and_then(|o| o.owned.as_ref()), product_id))
     }
 
     /// The products the account owns, from `ownership_service`'s `InitializeRsp` if it has been initialized and its

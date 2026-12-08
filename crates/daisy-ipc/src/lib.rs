@@ -144,6 +144,136 @@ pub struct GameInviteInfo {
     pub product_name: Option<String>,
 }
 
+/// One chat message (Ubisoft's channel service, `TEXT_MESSAGE`s only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessageInfo {
+    pub id: String,
+    pub channel_id: String,
+    /// The sender's Ubisoft profile id (ours for messages we sent).
+    pub author_id: String,
+    pub text: String,
+    /// When it was sent, as Ubisoft reports it (RFC 3339, UTC).
+    pub created_at: String,
+}
+
+/// A chat channel the signed-in player is a member of (a direct message, a group or a party).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatChannelInfo {
+    pub id: String,
+    /// The other member of a direct message channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_profile_id: Option<String>,
+    /// What to call the channel: the other member's name for a DM (from the friends list), else the channel's own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When the last message was sent (RFC 3339, UTC); channels are listed newest first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_time: Option<String>,
+    #[serde(default)]
+    pub unread_count: u32,
+    /// The messages loaded so far, oldest first (the latest page, plus whatever arrived live).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<ChatMessageInfo>,
+}
+
+/// The player's Ubisoft Connect level (meta progression) and Units balance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaProgressionInfo {
+    pub level: u32,
+    /// XP earned toward the next level.
+    pub xp: u64,
+    /// XP the next level needs.
+    pub next_level_xp: u64,
+    /// Units balance (spent on rewards).
+    pub units: u32,
+}
+
+/// A Ubisoft Connect challenge for the running game: a classic one (permanent) or a periodic one (weekly / event).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengeInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub periodic: bool,
+    pub completed: bool,
+    pub progress: u64,
+    pub target: u64,
+    /// Connect XP for completing it.
+    pub xp_prize: u32,
+    /// An in-game prize besides the XP (e.g. "Renown"), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prize_label: Option<String>,
+    /// When a periodic challenge ends (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+}
+
+/// A Ubisoft Connect reward for the running game, bought with Units.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Units it costs (the current, possibly discounted, cost).
+    pub cost: u32,
+    /// E.g. "Legendary".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rarity: Option<String>,
+    pub redeemed: bool,
+    pub locked: bool,
+    /// What [`UiCommand::RedeemReward`] passes back as its `source` (Ubisoft's `viewer.meta.source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// An achievement of the running game, as Ubisoft Connect tracks it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AchievementInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub completed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<u64>,
+}
+
+/// Everything the Club panel shows, as of the last fetch ([`DaemonEvent::ClubUpdated`] carries the same fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClubInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progression: Option<MetaProgressionInfo>,
+    #[serde(default)]
+    pub challenges: Vec<ChallengeInfo>,
+    #[serde(default)]
+    pub rewards: Vec<RewardInfo>,
+    #[serde(default)]
+    pub achievements: Vec<AchievementInfo>,
+    /// A fetch is under way (the lists are the previous fetch's, possibly empty).
+    #[serde(default)]
+    pub loading: bool,
+    /// The last fetch failed, or partly failed (short, for people; never a ticket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ClubInfo {
+    /// This state as a [`DaemonEvent::ClubUpdated`].
+    pub fn to_event(&self) -> DaemonEvent {
+        DaemonEvent::ClubUpdated {
+            progression: self.progression,
+            challenges: self.challenges.clone(),
+            rewards: self.rewards.clone(),
+            achievements: self.achievements.clone(),
+            loading: self.loading,
+            error: self.error.clone(),
+        }
+    }
+}
+
 /// Which [`UiCommand`] an [`DaemonEvent::ActionResult`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -153,6 +283,8 @@ pub enum ActionKind {
     SendGameInvite,
     RespondGameInvite,
     SubmitFriendPicker,
+    SendChatMessage,
+    RedeemReward,
 }
 
 /// Daemon → app.
@@ -181,6 +313,13 @@ pub enum DaemonEvent {
         /// Game invites not yet answered (oldest first). Absent from older daemons (empty).
         #[serde(default)]
         invites: Vec<GameInviteInfo>,
+        /// Chat channels, newest first. Absent from older daemons (empty).
+        #[serde(default)]
+        chat_channels: Vec<ChatChannelInfo>,
+        /// The Club panel's state. Absent from older daemons (empty). Boxed to keep every event small; the wire
+        /// form is the plain object.
+        #[serde(default)]
+        club: Box<ClubInfo>,
     },
     /// The friends list or the pending requests changed. Both are complete lists, `friends` sorted by
     /// [`sort_friends`].
@@ -210,6 +349,21 @@ pub enum DaemonEvent {
     /// The outcome of an action command, sent only to the client that asked. `message` is for people (a toast):
     /// short, never a ticket or other secret.
     ActionResult { action_id: u64, action: ActionKind, ok: bool, message: String },
+    /// The chat channel list changed (complete list, newest first; each with the messages loaded so far).
+    ChatUpdated { channels: Vec<ChatChannelInfo> },
+    /// The latest page of a channel's messages, oldest first (answers [`UiCommand::LoadChatMessages`]).
+    ChatMessages { channel_id: String, messages: Vec<ChatMessageInfo> },
+    /// A new message in one of our channels (from someone else, or one we sent from here or elsewhere).
+    ChatMessageReceived { message: ChatMessageInfo },
+    /// The Club panel's state changed (a fetch started, finished or failed, or a reward was redeemed).
+    ClubUpdated {
+        progression: Option<MetaProgressionInfo>,
+        challenges: Vec<ChallengeInfo>,
+        rewards: Vec<RewardInfo>,
+        achievements: Vec<AchievementInfo>,
+        loading: bool,
+        error: Option<String>,
+    },
 }
 
 /// App → daemon.
@@ -239,6 +393,18 @@ pub enum UiCommand {
     RespondGameInvite { action_id: u64, invite_id: u32, accept: bool },
     /// Answer a [`FriendPicker`]: the picked profile ids (at most `max_picks`, all allowed); empty cancels.
     SubmitFriendPicker { action_id: u64, picker_id: u32, selected: Vec<String> },
+    /// Send `text` to channel `channel_id`; with no channel, to the direct message channel with
+    /// `recipient_profile_id` (opened first if there is none yet).
+    SendChatMessage { action_id: u64, channel_id: Option<String>, recipient_profile_id: Option<String>, text: String },
+    /// Redeem a [`RewardInfo`] with Units (`source` is the reward's own [`RewardInfo::source`]).
+    RedeemReward { action_id: u64, reward_id: String, source: Option<String> },
+    // Not actions (no `ActionResult`):
+    /// Load the latest page of a channel's messages; answered with [`DaemonEvent::ChatMessages`].
+    LoadChatMessages { channel_id: String },
+    /// Mark a channel read up to `message_id` (Ubisoft's read marker; the unread count drops to 0).
+    AckChatChannel { channel_id: String, message_id: String },
+    /// Fetch the Club panel again (level, challenges, rewards, achievements).
+    RefreshClub,
 }
 
 impl UiCommand {
@@ -250,10 +416,16 @@ impl UiCommand {
             | UiCommand::AddFriend { action_id, .. }
             | UiCommand::SendGameInvite { action_id, .. }
             | UiCommand::RespondGameInvite { action_id, .. }
-            | UiCommand::SubmitFriendPicker { action_id, .. } => Some(*action_id),
-            UiCommand::SetOverlayOpen { .. } | UiCommand::RequestSnapshot | UiCommand::SetPresence { .. } | UiCommand::RefreshFriends => {
-                None
-            }
+            | UiCommand::SubmitFriendPicker { action_id, .. }
+            | UiCommand::SendChatMessage { action_id, .. }
+            | UiCommand::RedeemReward { action_id, .. } => Some(*action_id),
+            UiCommand::SetOverlayOpen { .. }
+            | UiCommand::RequestSnapshot
+            | UiCommand::SetPresence { .. }
+            | UiCommand::RefreshFriends
+            | UiCommand::LoadChatMessages { .. }
+            | UiCommand::AckChatChannel { .. }
+            | UiCommand::RefreshClub => None,
         }
     }
 
@@ -266,6 +438,8 @@ impl UiCommand {
             UiCommand::SendGameInvite { .. } => ActionKind::SendGameInvite,
             UiCommand::RespondGameInvite { .. } => ActionKind::RespondGameInvite,
             UiCommand::SubmitFriendPicker { .. } => ActionKind::SubmitFriendPicker,
+            UiCommand::SendChatMessage { .. } => ActionKind::SendChatMessage,
+            UiCommand::RedeemReward { .. } => ActionKind::RedeemReward,
             _ => return None,
         })
     }
@@ -310,6 +484,8 @@ mod tests {
             presence: PresenceStatus::Away,
             pickers: vec![FriendPicker { picker_id: 4, game_pid: Some(9), product_id: 3352, allowed: vec![], max_picks: 1, purpose: PickerPurpose::Select }],
             invites: vec![GameInviteInfo { invite_id: 2, from_profile_id: "f1".into(), from_name: "Kestrel".into(), product_id: 3352, product_name: None }],
+            chat_channels: vec![channel("c1", 2)],
+            club: Box::new(club()),
         };
         let line = to_line(&snap).unwrap();
         assert_eq!(line.matches('\n').count(), 1, "exactly one line");
@@ -327,6 +503,8 @@ mod tests {
                 presence: PresenceStatus::Online,
                 pickers: vec![],
                 invites: vec![],
+                chat_channels: vec![],
+                club: Box::new(ClubInfo { loading: true, ..Default::default() }),
             },
             DaemonEvent::FriendsUpdated { friends: vec![friend("a", "A", PresenceStatus::Offline, None)], requests: vec![] },
             DaemonEvent::SessionUpdated { session: SessionSummary::default() },
@@ -360,8 +538,10 @@ mod tests {
     fn snapshots_from_older_daemons_still_parse() {
         let old = r#"{"type":"Snapshot","session":null,"active_game_pids":[7],"product_id":3352,"overlay_open":false}"#;
         match from_line::<DaemonEvent>(old).unwrap() {
-            DaemonEvent::Snapshot { friends, requests, presence, active_game_pids, pickers, invites, .. } => {
+            DaemonEvent::Snapshot { friends, requests, presence, active_game_pids, pickers, invites, chat_channels, club, .. } => {
                 assert!(friends.is_empty() && requests.is_empty() && pickers.is_empty() && invites.is_empty());
+                assert!(chat_channels.is_empty());
+                assert_eq!(*club, ClubInfo::default());
                 assert_eq!(presence, PresenceStatus::Online);
                 assert_eq!(active_game_pids, [7]);
             }
@@ -453,6 +633,115 @@ mod tests {
         // A picker from a daemon that leaves `purpose` out is a plain selection.
         let p: FriendPicker = serde_json::from_str(r#"{"picker_id":1,"product_id":2,"max_picks":1}"#).unwrap();
         assert_eq!((p.purpose, p.allowed.len(), p.game_pid), (PickerPurpose::Select, 0, None));
+    }
+
+    fn message(id: &str, channel: &str) -> ChatMessageInfo {
+        ChatMessageInfo { id: id.into(), channel_id: channel.into(), author_id: "a".into(), text: "gg".into(), created_at: "2026-12-08T10:00:00Z".into() }
+    }
+
+    fn channel(id: &str, unread: u32) -> ChatChannelInfo {
+        ChatChannelInfo {
+            id: id.into(),
+            other_profile_id: Some("f1".into()),
+            name: Some("Kestrel".into()),
+            last_message_time: Some("2026-12-08T10:00:00Z".into()),
+            unread_count: unread,
+            messages: vec![message("m1", id)],
+        }
+    }
+
+    fn club() -> ClubInfo {
+        ClubInfo {
+            progression: Some(MetaProgressionInfo { level: 36, xp: 17850, next_level_xp: 18000, units: 110 }),
+            challenges: vec![ChallengeInfo {
+                id: "ch".into(),
+                name: "Competitive SMG Master".into(),
+                description: "d".into(),
+                periodic: true,
+                completed: false,
+                progress: 3,
+                target: 7,
+                xp_prize: 50,
+                prize_label: Some("Renown".into()),
+                end_date: Some("2026-12-15T09:00:00Z".into()),
+            }],
+            rewards: vec![RewardInfo {
+                id: "r".into(),
+                name: "7-Day Booster".into(),
+                description: "d".into(),
+                cost: 140,
+                rarity: Some("Legendary".into()),
+                redeemed: false,
+                locked: false,
+                source: Some("UbiConnect".into()),
+            }],
+            achievements: vec![AchievementInfo {
+                id: "1".into(),
+                name: "a".into(),
+                description: "d".into(),
+                completed: true,
+                completed_at: Some("2024-02-12T21:22:42".into()),
+                progress: None,
+                target: None,
+            }],
+            loading: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn chat_and_club_events_and_commands_round_trip() {
+        let c = club();
+        let events = [
+            DaemonEvent::ChatUpdated { channels: vec![channel("c1", 0), ChatChannelInfo { id: "g".into(), ..Default::default() }] },
+            DaemonEvent::ChatMessages { channel_id: "c1".into(), messages: vec![message("m1", "c1"), message("m2", "c1")] },
+            DaemonEvent::ChatMessageReceived { message: message("m3", "c1") },
+            c.to_event(),
+            ClubInfo { loading: true, error: Some("Couldn't load challenges".into()), ..Default::default() }.to_event(),
+        ];
+        for e in events {
+            assert_eq!(from_line::<DaemonEvent>(&to_line(&e).unwrap()).unwrap(), e);
+        }
+        assert_eq!(
+            to_line(&DaemonEvent::ChatMessageReceived { message: message("m3", "c1") }).unwrap(),
+            "{\"type\":\"ChatMessageReceived\",\"message\":{\"id\":\"m3\",\"channel_id\":\"c1\",\"author_id\":\"a\",\"text\":\"gg\",\
+             \"created_at\":\"2026-12-08T10:00:00Z\"}}\n"
+        );
+        // ClubUpdated carries exactly ClubInfo's fields.
+        match c.to_event() {
+            DaemonEvent::ClubUpdated { progression, challenges, rewards, achievements, loading, error } => {
+                assert_eq!(ClubInfo { progression, challenges, rewards, achievements, loading, error }, c);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let actions = [
+            UiCommand::SendChatMessage { action_id: 10, channel_id: Some("c1".into()), recipient_profile_id: None, text: "hi".into() },
+            UiCommand::SendChatMessage { action_id: 11, channel_id: None, recipient_profile_id: Some("f1".into()), text: "hi".into() },
+            UiCommand::RedeemReward { action_id: 12, reward_id: "r".into(), source: Some("UbiConnect".into()) },
+        ];
+        for c in &actions {
+            assert!(c.action_id().is_some());
+            assert_eq!(&from_line::<UiCommand>(&to_line(c).unwrap()).unwrap(), c);
+        }
+        assert_eq!(actions[0].action_kind(), Some(ActionKind::SendChatMessage));
+        assert_eq!(actions[2].action_kind(), Some(ActionKind::RedeemReward));
+        assert_eq!(
+            to_line(&actions[1]).unwrap(),
+            "{\"type\":\"SendChatMessage\",\"action_id\":11,\"channel_id\":null,\"recipient_profile_id\":\"f1\",\"text\":\"hi\"}\n"
+        );
+        for c in [
+            UiCommand::LoadChatMessages { channel_id: "c1".into() },
+            UiCommand::AckChatChannel { channel_id: "c1".into(), message_id: "m1".into() },
+            UiCommand::RefreshClub,
+        ] {
+            assert_eq!((c.action_id(), c.action_kind()), (None, None));
+            assert_eq!(from_line::<UiCommand>(&to_line(&c).unwrap()).unwrap(), c);
+        }
+        assert_eq!(to_line(&UiCommand::RefreshClub).unwrap(), "{\"type\":\"RefreshClub\"}\n");
+        // A minimal channel parses with defaults.
+        let ch: ChatChannelInfo = serde_json::from_str(r#"{"id":"x"}"#).unwrap();
+        assert_eq!(ch, ChatChannelInfo { id: "x".into(), ..Default::default() });
     }
 
     #[test]

@@ -179,6 +179,7 @@ fn redacts_tokens_in_debug() {
         expiration: None,
         game_ticket: Some("GAME_TICKET_SECRET".into()),
         game_app_id: Some("e3d5ea9e-50bd-43b7-88bf-39794f4e3d40".into()),
+        game_space_id: Some("0d2ae42d-4c27-4cb7-af6c-2099062302bb".into()),
     };
     let s = format!("{session:?}");
     assert!(!s.contains("UBI_TICKET_SECRET"), "{s}");

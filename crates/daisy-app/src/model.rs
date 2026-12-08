@@ -1,6 +1,9 @@
 //! The overlay's state, independent of GPUI and Win32.
 
-use daisy_ipc::{ActionKind, DaemonEvent, FriendInfo, FriendPicker, FriendRequestInfo, GameInviteInfo, PresenceStatus, SessionSummary};
+use daisy_ipc::{
+    ActionKind, ChatChannelInfo, ChatMessageInfo, ClubInfo, DaemonEvent, FriendInfo, FriendPicker, FriendRequestInfo,
+    GameInviteInfo, PresenceStatus, SessionSummary,
+};
 
 use crate::control::ControlMsg;
 use crate::state::Panel;
@@ -52,6 +55,8 @@ pub enum Intent {
     PickerClosed(u32),
     /// A friend invited us to a game: tell the user.
     InviteReceived(GameInviteInfo),
+    /// A new chat message (someone else's, or our own sent one coming back) was added to its channel.
+    ChatMessage(ChatMessageInfo),
     /// The daemon answered one of our actions.
     ActionResult { action_id: u64, action: ActionKind, ok: bool, message: String },
     /// The control pipe dropped: pending actions won't be answered.
@@ -85,6 +90,14 @@ pub struct OverlayModel {
     pub invites: Vec<GameInviteInfo>,
     /// Bumped whenever `invites` changes.
     pub invites_rev: u64,
+    /// Chat channels (newest first) with the messages loaded so far, as the daemon has them.
+    pub chat_channels: Vec<ChatChannelInfo>,
+    /// Bumped whenever `chat_channels` changes.
+    pub chat_rev: u64,
+    /// Level, Units, challenges, rewards and achievements of the running game.
+    pub club: ClubInfo,
+    /// Bumped whenever `club` changes.
+    pub club_rev: u64,
     /// Started by `daisy-daemon` (`--daemon-pid`): quit when its control pipe goes away instead of waiting for
     /// another daemon.
     pub quit_with_daemon: bool,
@@ -118,7 +131,21 @@ impl OverlayModel {
 
     fn apply_event(&mut self, ev: DaemonEvent) -> Intent {
         match ev {
-            DaemonEvent::Snapshot { session, active_game_pids, product_id, overlay_open: _, friends, requests, presence, pickers, invites } => {
+            DaemonEvent::Snapshot {
+                session,
+                active_game_pids,
+                product_id,
+                overlay_open: _,
+                friends,
+                requests,
+                presence,
+                pickers,
+                invites,
+                chat_channels,
+                club,
+            } => {
+                self.set_chat(chat_channels);
+                self.set_club(*club);
                 // `overlay_open` is the daemon's view; the UI is the authority (the control client re-asserts
                 // `SetOverlayOpen { open: true }` after a reconnect if the overlay is still up).
                 self.session = session;
@@ -176,7 +203,81 @@ impl OverlayModel {
             // The daemon echoing our own `SetOverlayOpen`, or its fail-safe close while we were disconnected; the
             // UI stays the authority on whether its window is shown (as for `Snapshot.overlay_open`).
             DaemonEvent::OverlayStateChanged { .. } => Intent::None,
+            DaemonEvent::ChatUpdated { channels } => {
+                self.set_chat(channels);
+                Intent::None
+            }
+            DaemonEvent::ChatMessages { channel_id, messages } => {
+                if let Some(c) = self.chat_channels.iter_mut().find(|c| c.id == channel_id) {
+                    if c.messages != messages {
+                        c.messages = messages;
+                        self.chat_rev += 1;
+                    }
+                }
+                Intent::None
+            }
+            DaemonEvent::ChatMessageReceived { message } => {
+                if self.add_chat_message(&message) { Intent::ChatMessage(message) } else { Intent::None }
+            }
+            DaemonEvent::ClubUpdated { progression, challenges, rewards, achievements, loading, error } => {
+                self.set_club(ClubInfo { progression, challenges, rewards, achievements, loading, error });
+                Intent::None
+            }
         }
+    }
+
+    fn set_chat(&mut self, channels: Vec<ChatChannelInfo>) {
+        if channels != self.chat_channels {
+            self.chat_channels = channels;
+            self.chat_rev += 1;
+        }
+    }
+
+    fn set_club(&mut self, club: ClubInfo) {
+        if club != self.club {
+            self.club = club;
+            self.club_rev += 1;
+        }
+    }
+
+    /// Whether `author` is the signed-in player.
+    pub fn is_me(&self, author: &str) -> bool {
+        self.session.as_ref().is_some_and(|s| !s.profile_id.is_empty() && s.profile_id == author)
+    }
+
+    /// Add a live message to its channel (moved to the top; someone else's counts as unread until acked). False for a
+    /// duplicate (the send's echo and the websocket both bring ours) or a channel not listed yet (the daemon lists it
+    /// with `ChatUpdated`).
+    fn add_chat_message(&mut self, m: &ChatMessageInfo) -> bool {
+        let mine = self.is_me(&m.author_id);
+        let Some(i) = self.chat_channels.iter().position(|c| c.id == m.channel_id) else { return false };
+        if self.chat_channels[i].messages.iter().any(|x| x.id == m.id) {
+            return false;
+        }
+        let mut c = self.chat_channels.remove(i);
+        c.messages.push(m.clone());
+        c.last_message_time = Some(m.created_at.clone());
+        if !mine {
+            c.unread_count += 1;
+        }
+        self.chat_channels.insert(0, c);
+        self.chat_rev += 1;
+        true
+    }
+
+    /// We tell Ubisoft we read `channel_id` up to its last message: its unread count is 0 from now (the daemon's next
+    /// `ChatUpdated` says the same). The message id to ack, if there is anything unread.
+    pub fn ack_chat(&mut self, channel_id: &str) -> Option<String> {
+        let c = self.chat_channels.iter_mut().find(|c| c.id == channel_id && c.unread_count > 0)?;
+        let last = c.messages.last()?.id.clone();
+        c.unread_count = 0;
+        self.chat_rev += 1;
+        Some(last)
+    }
+
+    /// The channel is listed but none of its messages are loaded yet.
+    pub fn chat_unloaded(&self, channel_id: &str) -> bool {
+        self.chat_channels.iter().any(|c| c.id == channel_id && c.messages.is_empty())
     }
 
     fn set_game_pids(&mut self, pids: Vec<u32>) {
@@ -219,6 +320,8 @@ impl OverlayModel {
 
 #[cfg(test)]
 mod tests {
+    use daisy_ipc::{ChallengeInfo, MetaProgressionInfo};
+
     use super::*;
 
     fn session(display: &str, user: &str) -> SessionSummary {
@@ -244,7 +347,88 @@ mod tests {
             presence: PresenceStatus::Away,
             pickers,
             invites,
+            chat_channels: vec![],
+            club: Box::default(),
         })
+    }
+
+    fn msg(id: &str, channel: &str, author: &str) -> ChatMessageInfo {
+        ChatMessageInfo { id: id.into(), channel_id: channel.into(), author_id: author.into(), text: format!("text {id}"), created_at: "2026-12-08T09:41:00Z".into() }
+    }
+
+    fn channel(id: &str, unread: u32, messages: Vec<ChatMessageInfo>) -> ChatChannelInfo {
+        ChatChannelInfo { id: id.into(), other_profile_id: Some(format!("{id}-friend")), unread_count: unread, messages, ..Default::default() }
+    }
+
+    #[test]
+    fn chat_events_keep_the_channels_current() {
+        let mut m = OverlayModel::default();
+        m.apply_control(snapshot(Some(session("Daisy", "daisy_ubi")), vec![], vec![]));
+        let ev = |e| ControlMsg::Event(e);
+        let rev = m.chat_rev;
+        m.apply_control(ev(DaemonEvent::ChatUpdated { channels: vec![channel("a", 0, vec![msg("1", "a", "x")]), channel("b", 2, vec![])] }));
+        assert_eq!(m.chat_rev, rev + 1);
+        assert!(m.chat_unloaded("b") && !m.chat_unloaded("a") && !m.chat_unloaded("zz"));
+        // The same list again changes nothing.
+        m.apply_control(ev(DaemonEvent::ChatUpdated { channels: m.chat_channels.clone() }));
+        assert_eq!(m.chat_rev, rev + 1);
+
+        // History for b.
+        m.apply_control(ev(DaemonEvent::ChatMessages { channel_id: "b".into(), messages: vec![msg("2", "b", "y"), msg("3", "b", "p")] }));
+        assert!(!m.chat_unloaded("b"));
+        assert_eq!(m.chat_rev, rev + 2);
+        // For a channel we don't know: ignored.
+        m.apply_control(ev(DaemonEvent::ChatMessages { channel_id: "zz".into(), messages: vec![msg("9", "zz", "y")] }));
+        assert_eq!(m.chat_rev, rev + 2);
+
+        // A new message from someone else: moved to the top, unread, and announced once.
+        let got = m.apply_control(ev(DaemonEvent::ChatMessageReceived { message: msg("4", "a", "x") }));
+        assert_eq!(got, Intent::ChatMessage(msg("4", "a", "x")));
+        assert_eq!((m.chat_channels[0].id.as_str(), m.chat_channels[0].unread_count), ("a", 1));
+        assert_eq!(m.chat_channels[0].last_message_time.as_deref(), Some("2026-12-08T09:41:00Z"));
+        assert_eq!(m.apply_control(ev(DaemonEvent::ChatMessageReceived { message: msg("4", "a", "x") })), Intent::None, "duplicate");
+        // Our own (the send's echo): not unread.
+        assert!(m.is_me("p") && !m.is_me("x"));
+        let got = m.apply_control(ev(DaemonEvent::ChatMessageReceived { message: msg("5", "b", "p") }));
+        assert_eq!(got, Intent::ChatMessage(msg("5", "b", "p")));
+        assert_eq!((m.chat_channels[0].id.as_str(), m.chat_channels[0].unread_count), ("b", 2));
+        // A channel not listed yet waits for `ChatUpdated`.
+        assert_eq!(m.apply_control(ev(DaemonEvent::ChatMessageReceived { message: msg("6", "new", "x") })), Intent::None);
+
+        // Reading: ack up to the last message, once.
+        let rev = m.chat_rev;
+        assert_eq!(m.ack_chat("a"), Some("4".into()));
+        assert_eq!((m.chat_channels[1].unread_count, m.chat_rev), (0, rev + 1));
+        assert_eq!(m.ack_chat("a"), None, "nothing unread");
+        assert_eq!(m.ack_chat("b"), Some("5".into()));
+        // Unread but nothing loaded: nothing to ack yet.
+        m.apply_control(ev(DaemonEvent::ChatUpdated { channels: vec![channel("c", 3, vec![])] }));
+        assert_eq!(m.ack_chat("c"), None);
+    }
+
+    #[test]
+    fn club_events_replace_the_club() {
+        let mut m = OverlayModel::default();
+        let ev = |e| ControlMsg::Event(e);
+        let progression = Some(MetaProgressionInfo { level: 12, xp: 300, next_level_xp: 1000, units: 450 });
+        let challenges = vec![ChallengeInfo { id: "c".into(), ..Default::default() }];
+        let up = |loading, error: Option<&str>| DaemonEvent::ClubUpdated {
+            progression,
+            challenges: challenges.clone(),
+            rewards: vec![],
+            achievements: vec![],
+            loading,
+            error: error.map(Into::into),
+        };
+        assert_eq!(m.apply_control(ev(up(true, None))), Intent::None);
+        assert_eq!((m.club_rev, m.club.loading, m.club.progression), (1, true, progression));
+        m.apply_control(ev(up(true, None)));
+        assert_eq!(m.club_rev, 1, "unchanged");
+        m.apply_control(ev(up(false, Some("Ubisoft is unreachable"))));
+        assert_eq!((m.club_rev, m.club.error.as_deref()), (2, Some("Ubisoft is unreachable")));
+        // The snapshot carries it too.
+        m.apply_control(snapshot(None, vec![], vec![]));
+        assert_eq!((m.club_rev, m.club.clone()), (3, ClubInfo::default()));
     }
 
     #[test]

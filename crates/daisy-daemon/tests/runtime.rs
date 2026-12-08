@@ -661,22 +661,36 @@ async fn unelevated_setup_fails_fast_before_downloading_or_writing_anything() {
 #[tokio::test]
 async fn status_reports_files_registry_and_backup_and_serializes() {
     let (w, key, cdn) = (world(), uc_key(), cdn());
-    let status = || runtime::status(&w.runtime, &w.backup, &key).unwrap();
+    let status = || runtime::status(&w.runtime, &w.backup, &key, Some(&w.daemon)).unwrap();
     let st = status();
-    assert!(!st.runtime_ready && !st.active && !st.backup_present);
+    assert!(!st.runtime_ready && !st.active && !st.backup_present && !st.upc_outdated);
     assert_eq!(st.install_dir.as_deref(), Some(UC_DIR));
     assert!(st.files.iter().all(|f| !f.ok));
 
     setup(Source::Cdn, &w, &key, &cdn).await.unwrap();
     let st = status();
     assert!(st.runtime_ready && st.active && st.backup_present, "{st:?}");
+    assert!(!st.upc_outdated, "upc.exe is this daisy-daemon.exe");
     assert_eq!(st.backup_original.as_deref(), Some(UC_DIR));
+
+    // An update replaced daisy-daemon.exe (same size, other bytes): the runtime's upc.exe is outdated until setup.
+    let original = fs::read(&w.daemon).unwrap();
+    let mut newer = original.clone();
+    *newer.last_mut().unwrap() ^= 0xff;
+    fs::write(&w.daemon, &newer).unwrap();
+    assert!(status().upc_outdated);
+    // Not checked without a daemon path, nor while the runtime isn't active.
+    assert!(!runtime::status(&w.runtime, &w.backup, &key, None).unwrap().upc_outdated);
+    let inactive = uc_key();
+    assert!(!runtime::status(&w.runtime, &w.backup, &inactive, Some(&w.daemon)).unwrap().upc_outdated);
+    fs::write(&w.daemon, &original).unwrap();
+    assert!(!status().upc_outdated);
     assert_eq!((st.source.as_deref(), st.version.as_deref()), (Some("cdn"), Some("13423")));
     assert_eq!(st.files.len(), RUNTIME_FILES.len() + 1, "every runtime file plus upc.exe");
 
     // --json shape.
     let v = serde_json::to_value(&st).unwrap();
-    for k in ["runtime_dir", "runtime_ready", "files", "registry_key", "install_dir", "active", "backup_path", "backup_present", "backup_original"] {
+    for k in ["runtime_dir", "runtime_ready", "files", "registry_key", "install_dir", "active", "backup_path", "backup_present", "backup_original", "upc_outdated"] {
         assert!(v.get(k).is_some(), "{k} missing from {v}");
     }
     assert_eq!(v["registry_key"], r"HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher\InstallDir");

@@ -1,5 +1,5 @@
 //! Overlay settings kept across restarts in `%LOCALAPPDATA%\daisy\overlay-settings.json` (`DAISY_DATA_DIR` overrides
-//! the directory, as for `daisy-daemon`): toasts, toast corner, FPS / HUD toggles, the hotkey, open panels and where
+//! the directory, as for `daisy-daemon`): toasts, toast corner, the hotkey, open panels and where
 //! panels and the HUD were dragged. Nothing about the account or friends.
 //!
 //! Saves are atomic (temp file + rename). Loading never fails: a missing, unreadable, corrupt or newer-version file
@@ -75,8 +75,6 @@ pub struct Persisted {
     pub version: u32,
     pub notifications: bool,
     pub corner: Corner,
-    pub fps: bool,
-    pub hud: bool,
     pub hotkey: Option<StoredHotkey>,
     pub open_panels: Vec<String>,
     pub panel_positions: Vec<PanelPos>,
@@ -113,8 +111,6 @@ impl Persisted {
             version: VERSION,
             notifications: s.toasts,
             corner: s.corner,
-            fps: s.fps,
-            hud: s.hud,
             hotkey: Some(StoredHotkey::from(&s.hotkey)),
             open_panels: Vec::new(),
             panel_positions: Vec::new(),
@@ -156,8 +152,6 @@ impl Persisted {
     pub fn apply(&self, ui: &mut UiState, vp: (f32, f32)) {
         ui.settings.toasts = self.notifications;
         ui.settings.corner = self.corner;
-        ui.settings.fps = self.fps;
-        ui.settings.hud = self.hud;
         if let Some(h) = self.hotkey_spec() {
             ui.settings.hotkey = h;
         }
@@ -168,7 +162,7 @@ impl Persisted {
         }
         let mut open: Vec<Panel> = Vec::new();
         for p in self.open_panels.iter().filter_map(|n| panel_from_name(n)) {
-            if !open.contains(&p) && ui.has_panel(p) {
+            if !open.contains(&p) {
                 open.push(p);
             }
         }
@@ -267,7 +261,7 @@ mod tests {
         assert_eq!(store.load(), None, "nothing saved yet");
         let mut ui = fresh();
         let corner = Corner::BottomLeft;
-        ui.settings = Settings { toasts: false, corner, fps: false, hud: false, hotkey: ctrl_alt_k() };
+        ui.settings = Settings { toasts: false, corner, hotkey: ctrl_alt_k() };
         ui.toggle_panel(Panel::Settings, VP);
         ui.toggle_panel(Panel::Challenges, VP);
         ui.layout.pos.insert(Panel::Friends, Vec2::new(40.0, 300.0));
@@ -343,6 +337,7 @@ mod tests {
             &store,
             r#"{
                 "corner": "BottomRight",
+                "fps": false, "hud": false,
                 "hotkey": {"key": "K"},
                 "open_panels": ["settings", "chat", "challenges", "rewards", "achievements", "picker", "radar", "settings"],
                 "panel_positions": [{"panel": "chat", "x": 50, "y": 200}, {"panel": "radar", "x": 1, "y": 1}],
@@ -350,11 +345,12 @@ mod tests {
             }"#,
         );
         let mut ui = fresh();
-        store.load().expect("usable").apply(&mut ui, VP);
+        store.load().expect("usable, even with the retired fps / hud keys").apply(&mut ui, VP);
         assert_eq!(ui.settings.corner, Corner::BottomRight);
-        assert!(ui.settings.toasts && ui.settings.hud, "defaults for what is missing");
+        assert!(ui.settings.toasts, "defaults for what is missing");
         assert_eq!(ui.settings.hotkey, HotkeySpec::shift_f2(), "a bare K would hijack typing: refused");
-        assert_eq!(ui.layout.open, [Panel::Settings], "the picker, unknown panels and (live, no backend) Chat / Challenges / Rewards / Achievements are not restored");
+        let all = [Panel::Settings, Panel::Chat, Panel::Challenges, Panel::Rewards, Panel::Achievements];
+        assert_eq!(ui.layout.open, all, "every tab is restored live; the picker and unknown panels are not");
         assert_eq!(ui.layout.pos.get(&Panel::Chat), Some(&Vec2::new(50.0, 200.0)));
         assert_eq!(ui.hud_pos, None);
     }
@@ -365,7 +361,7 @@ mod tests {
         ui.open_picker(VP);
         ui.layout.pos.insert(Panel::Picker, Vec2::new(1.0, 2.0));
         let p = Persisted::capture(&ui);
-        assert_eq!(p.open_panels, ["friends"]);
+        assert_eq!(p.open_panels, ["friends", "challenges"]);
         assert!(p.panel_positions.iter().all(|pp| pp.panel != "picker"));
     }
 

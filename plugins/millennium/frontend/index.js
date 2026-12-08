@@ -199,13 +199,36 @@ function createDaisy() {
     icons = JSON.parse(localStorage.getItem(ICON_CACHE_KEY) || '{}') || {};
   } catch {}
 
-  /** Replace obj[key] with make(original); undone by dispose(). Instance-level for prototype methods. */
+  /** Where `key` is defined on `obj` or its prototypes: its descriptor, or null. */
+  function findDescriptor(obj, key) {
+    for (let o = obj; o; o = Object.getPrototypeOf(o)) {
+      const d = Object.getOwnPropertyDescriptor(o, key);
+      if (d) return d;
+    }
+    return null;
+  }
+
+  /**
+   * Replace obj[key] with make(original) as an own data property of `obj`; undone by dispose(). Instance-level for
+   * prototype methods. Defined (not assigned), so it also works over an inherited getter or a configurable read-only
+   * property. Steam's @bind decorator, for instance, makes a prototype getter that defines a read-only bound copy on
+   * first use. A non-configurable read-only own property can't be replaced at all: false, with a warning.
+   */
   function patch(obj, key, make) {
-    const own = Object.prototype.hasOwnProperty.call(obj, key);
+    const ownDesc = Object.getOwnPropertyDescriptor(obj, key) || null;
+    if (ownDesc && !ownDesc.configurable && !(ownDesc.writable && 'value' in ownDesc)) {
+      console.warn(TAG, `cannot patch ${key}: read-only on this object`);
+      return false;
+    }
+    if (!ownDesc && !Object.isExtensible(obj)) {
+      console.warn(TAG, `cannot patch ${key}: the object is not extensible`);
+      return false;
+    }
     const orig = obj[key];
     const next = make(orig);
     try {
-      obj[key] = next;
+      if (ownDesc && !ownDesc.configurable) obj[key] = next; // writable but locked in place: assignment is all there is
+      else Object.defineProperty(obj, key, { value: next, writable: true, configurable: true, enumerable: ownDesc ? ownDesc.enumerable : false });
     } catch (e) {
       console.warn(TAG, `cannot patch ${key}`, e);
       return false;
@@ -213,9 +236,11 @@ function createDaisy() {
     if (obj[key] !== next) return false;
     undo.push(() => {
       if (obj[key] !== next) return;
-      if (own) obj[key] = orig;
-      else delete obj[key];
+      if (!ownDesc) delete obj[key];
+      else if (ownDesc.configurable) Object.defineProperty(obj, key, ownDesc);
+      else obj[key] = orig;
     });
+    return true;
   }
 
   // ── Steam objects ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -1355,15 +1380,11 @@ function createDaisy() {
       'RequestRestoreActivity',
       'FetchActivityHistory',
     ]);
-    aliasAppIdArgs(appDetailsStore, [
-      'GetAssociations',
-      'RequestAssociationData',
-      'GetDescriptions',
-      'RequestDescriptionsData',
-      'GetAppDetailsSpotlight',
-      'RequestAppDetailsSpotlight',
-      'GetAjaxLibraryAppDetails',
-    ]);
+    // RequestAssociationData / RequestDescriptionsData / GetAjaxLibraryAppDetails are not patched. Steam's @bind
+    // decorator makes them read-only, non-configurable own properties once used, and Steam only calls them from
+    // GetAssociations / GetDescriptions, as this.Request…(appid) → this.GetAjaxLibraryAppDetails(appid). Those two
+    // pass the real id down once aliased here. (Checked against Steam's sp.js and the live client, Dec 2026.)
+    aliasAppIdArgs(appDetailsStore, ['GetAssociations', 'GetDescriptions', 'GetAppDetailsSpotlight', 'RequestAppDetailsSpotlight']);
     const events = API.findModuleExport((e) => e && typeof e.InternalLoadAdjacentPartnerEvents === 'function');
     if (events) aliasAppIdArgs(events, ['InternalLoadAdjacentPartnerEvents'], 3);
   }

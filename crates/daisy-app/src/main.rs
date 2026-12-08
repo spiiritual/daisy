@@ -3,7 +3,7 @@
 //! One transparent, borderless, topmost window. The overlay hotkey (`Shift+F2` by default, rebindable in Settings) or
 //! the game's "Open Overlay" button (relayed by `daisy-daemon`) lays it over the game and focuses it; `Esc`, the
 //! hotkey, the bar's ✕ or a click on the backdrop close it and hand focus back to the game. While closed, the window
-//! is click-through and only draws the FPS pill, pinned-challenges HUD and toasts.
+//! is click-through and only draws the pinned-challenges HUD and toasts.
 //!
 //! Flags:
 //! - `--open`: show the overlay right away (standalone desktop testing).
@@ -214,11 +214,13 @@ fn main() {
 
         // Lay the hidden window out at the primary monitor's size from the start, so the first frame after
         // showing already has the right viewport (it is moved over the game window on open).
-        let mon = win32::primary_monitor_rect();
+        // GPUI takes logical px; the monitor rect is physical (e.g. 1920 wide at 150 % is 1280 logical).
+        let (mon, dpi) = (win32::primary_monitor_rect(), win32::primary_monitor_dpi());
+        let (w, h) = (win32::to_logical(mon.width(), dpi), win32::to_logical(mon.height(), dpi));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds {
                 origin: point(px(0.), px(0.)),
-                size: size(px(mon.width().max(960) as f32), px(mon.height().max(600) as f32)),
+                size: size(px(w.max(960.)), px(h.max(600.))),
             })),
             titlebar: None,
             focus: false,

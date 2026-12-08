@@ -810,6 +810,22 @@ pub struct Status {
     pub backup_present: bool,
     /// The value `--restore` would put back (`None` inside a present backup: delete the value).
     pub backup_original: Option<String>,
+    /// The runtime is active but its `upc.exe` is not this `daisy-daemon.exe` (another size or SHA1): an update
+    /// replaced the daemon and `setup` has to run again to copy it into the runtime.
+    pub upc_outdated: bool,
+}
+
+/// Whether `upc` is a different file from `daemon` (size, then SHA1). `false` when either can't be read: a missing
+/// `upc.exe` is reported as missing, not as outdated.
+pub fn upc_differs(upc: &Path, daemon: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (fs::metadata(upc), fs::metadata(daemon)) else { return false };
+    if a.len() != b.len() {
+        return true;
+    }
+    match (file_sha1(upc), file_sha1(daemon)) {
+        (Ok((_, x)), Ok((_, y))) => x != y,
+        _ => false,
+    }
 }
 
 /// Check every file against the manifest (size and SHA1), plus `upc.exe`'s presence.
@@ -835,19 +851,23 @@ pub fn check_runtime(dir: &Path) -> (Option<RuntimeManifest>, Vec<FileStatus>) {
     (manifest, out)
 }
 
-pub fn status(runtime_dir: &Path, backup_path: &Path, key: &dyn LauncherKey) -> Result<Status, RuntimeError> {
+/// The runtime's state. `daemon_exe` is the `daisy-daemon.exe` whose copy the runtime's `upc.exe` should be (for
+/// [`Status::upc_outdated`]; `None`: not checked).
+pub fn status(runtime_dir: &Path, backup_path: &Path, key: &dyn LauncherKey, daemon_exe: Option<&Path>) -> Result<Status, RuntimeError> {
     let (manifest, files) = check_runtime(runtime_dir);
     let install_dir = key.read_install_dir().map_err(|e| registry_err("reading", e))?;
     let backup = Backup::load(backup_path)?;
     let runtime_value = launcher_install_dir(runtime_dir);
+    let active = install_dir.as_deref().is_some_and(|v| same_dir(v, &runtime_value));
     Ok(Status {
+        upc_outdated: active && daemon_exe.is_some_and(|d| upc_differs(&runtime_dir.join(UPC_EXE), d)),
         runtime_dir: runtime_dir.to_path_buf(),
         runtime_ready: manifest.is_some() && files.iter().all(|f| f.ok),
         source: manifest.as_ref().map(|m| m.source.clone()),
         version: manifest.as_ref().map(|m| m.version.clone()),
         files,
         registry_key: format!("{LAUNCHER_KEY_DISPLAY}\\{INSTALL_DIR_VALUE}"),
-        active: install_dir.as_deref().is_some_and(|v| same_dir(v, &runtime_value)),
+        active,
         install_dir,
         backup_path: backup_path.to_path_buf(),
         backup_present: backup.is_some(),

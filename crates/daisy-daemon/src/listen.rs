@@ -1070,7 +1070,13 @@ impl Listener {
                 }
                 reason = &mut a.end => {
                     tracing::info!(?reason, product_id = a.product_id, "listen: the game is gone; ending its session");
-                    break;
+                    return match self.end_session(a).await {
+                        Some(_) if self.exit_after_session.is_some() => self.after_session(feeds_broken),
+                        // Paused and resumed again while the session wound down: the pipes were released.
+                        Some(p) if p.is_empty() => Next::Rebind,
+                        Some(p) => Next::Paused(p),
+                        None => self.after_session(feeds_broken),
+                    };
                 }
                 Some(_) = a.conns.join_next(), if !a.conns.is_empty() => {}
                 Some(r) = a.tasks.join_next(), if !a.tasks.is_empty() => {
@@ -1087,8 +1093,59 @@ impl Listener {
                 }
             }
         }
-        a.teardown(self.cfg.overlay.grace).await;
-        self.after_session(feeds_broken)
+    }
+
+    /// Tear down a finished session while still answering control requests, so a `run` asking to pause right after
+    /// a game exits isn't kept waiting for the overlay and the session's tasks to wind down. A `pause` closes the game
+    /// pipes at once (they are the listener's, not the session's) and is answered then; the pausers it collected are
+    /// returned (the pipes are closed whenever they are `Some`).
+    async fn end_session(&mut self, a: Active) -> Option<Pausers> {
+        let product_id = a.product_id;
+        let teardown = a.teardown(self.cfg.overlay.grace);
+        tokio::pin!(teardown);
+        let mut pausers: Option<Pausers> = None;
+        loop {
+            tokio::select! {
+                () = &mut teardown => return pausers,
+                Some(Ctl { cmd, reply }) = self.ctl_rx.recv() => match cmd {
+                    CtlCommand::Stop | CtlCommand::StopNow => {
+                        self.exit_after_session.get_or_insert(ListenExit::Stopped);
+                        let _ = reply.send("ok".into());
+                    }
+                    CtlCommand::Status => drop(reply.send(match &pausers {
+                        Some(p) => p.status(),
+                        None => format!("active {product_id}"),
+                    })),
+                    CtlCommand::Resume { pid } => {
+                        if let Some(p) = pausers.as_mut() {
+                            match pid {
+                                Some(pid) => drop(p.remove(pid)),
+                                None => p.clear(),
+                            }
+                        }
+                        let _ = reply.send("ok".into());
+                    }
+                    CtlCommand::Pause { pid } => {
+                        let added = match pausers.as_mut() {
+                            Some(p) => p.add(pid),
+                            None => Pausers::with(pid).map(|p| {
+                                pausers = Some(p);
+                            }),
+                        };
+                        match added {
+                            Ok(()) => {
+                                // A no-op after an earlier pause released them.
+                                self.release_game_pipes().await;
+                                tracing::info!(pid, "listen: paused while the last session winds down; the game pipes are closed");
+                                let _ = reply.send("ok paused".into());
+                            }
+                            Err(e) => drop(reply.send(format!("err cannot watch process {pid}: {e}"))),
+                        }
+                    }
+                    CtlCommand::Prewarm { .. } => drop(reply.send(format!("{BUSY_SESSION} (product {product_id})"))),
+                },
+            }
+        }
     }
 
     fn after_session(&mut self, feeds_broken: bool) -> Next {

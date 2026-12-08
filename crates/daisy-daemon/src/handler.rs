@@ -13,6 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::auth::{game_app_id, AccountSession, AuthProvider, SteamTickets};
+use crate::chat::{ChatBackend, ChatState};
+use crate::club::{ClubBackend, ClubState};
 use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::friends::FriendsState;
@@ -66,6 +68,9 @@ pub struct AppState {
     login_done: watch::Sender<bool>,
     /// The session comes from [`AppState::set_session`] (a direct launch), not a `game_start` Steam login.
     preauthenticated: AtomicBool,
+    /// The Steam tickets of a `game_start` that came while a stored-account sign-in was under way, kept in case that
+    /// sign-in fails ([`AppState::fall_back_to_steam`]). Its lock also orders that hand-over against `game_start`.
+    steam_fallback: Mutex<Option<SteamTickets>>,
     /// The profile `run` is signing in (known before the sign-in finishes; see [`AppState::expect_session`]).
     expected_profile: Option<String>,
     game_start_seen: AtomicBool,
@@ -94,6 +99,10 @@ pub struct AppState {
     aux: AuxState,
     friends: FriendsState,
     social: SocialState,
+    /// Chat channels and messages (fed by `crate::chat::run`).
+    chat: ChatState,
+    /// The Club panel (fed by `crate::club::run`).
+    club: ClubState,
     /// Finds players by name for "Add friend".
     profiles: Option<Arc<dyn ProfileLookup>>,
     /// The session is over ([`AppState::close`]): tasks started with [`AppState::spawn`] stop.
@@ -112,8 +121,9 @@ struct IpcConn {
     multiplayer: bool,
 }
 
-/// How long an overlay request made while daisy-app was not running is kept for it.
-pub const PENDING_SHOW_TTL: Duration = Duration::from_secs(20);
+/// How long an overlay request made while daisy-app was not running is kept for it. Short: an overlay that pops up long
+/// after the button was pressed (the player has moved on) is worse than none.
+pub const PENDING_SHOW_TTL: Duration = Duration::from_secs(5);
 
 /// How many control-pipe events may queue for a slow UI client before it is sent a fresh snapshot instead.
 const EVENT_BUFFER: usize = 64;
@@ -143,6 +153,7 @@ impl AppState {
             session: watch::channel(None).0,
             login_done: watch::channel(false).0,
             preauthenticated: AtomicBool::new(false),
+            steam_fallback: Mutex::new(None),
             expected_profile: None,
             game_start_seen: AtomicBool::new(false),
             start_granted: watch::channel(false).0,
@@ -162,6 +173,8 @@ impl AppState {
             aux: AuxState::default(),
             friends: FriendsState::default(),
             social: SocialState::default(),
+            chat: ChatState::default(),
+            club: ClubState::default(),
             profiles: None,
             closed: watch::channel(false).0,
         }
@@ -210,6 +223,26 @@ impl AppState {
     /// Friend pickers, game invites and the game's published session.
     pub fn social(&self) -> &SocialState {
         &self.social
+    }
+
+    /// Chat through `backend` (nothing is fetched until `crate::chat::run` or a command asks).
+    pub fn with_chat(mut self, backend: Arc<dyn ChatBackend>) -> Self {
+        self.chat = ChatState::new(backend);
+        self
+    }
+
+    /// The Club panel through `backend` (nothing is fetched until `crate::club::run` or a command asks).
+    pub fn with_club(mut self, backend: Arc<dyn ClubBackend>) -> Self {
+        self.club = ClubState::new(backend);
+        self
+    }
+
+    pub fn chat(&self) -> &ChatState {
+        &self.chat
+    }
+
+    pub fn club(&self) -> &ClubState {
+        &self.club
     }
 
     /// Push `rsp` to `uplay_ipc` connection `conn` (if it is still open).
@@ -278,6 +311,8 @@ impl AppState {
             presence: self.friends.presence(),
             pickers: self.social.pickers(),
             invites: self.social.invites(),
+            chat_channels: self.chat_channels(),
+            club: Box::new(self.club_info()),
         }
     }
 
@@ -464,6 +499,21 @@ impl AppState {
         self.login_done.send_replace(true);
     }
 
+    /// A stored-account sign-in ([`Self::expect_session`]) failed: sign in with the Steam ticket `game_start` brought
+    /// instead, as launcher mode would. Starts that sign-in if `game_start` already came; otherwise a `game_start`
+    /// from now on signs in with Steam. Returns whether a Steam sign-in was started (else the caller gives up with
+    /// [`Self::fail_login`]).
+    pub fn fall_back_to_steam(self: &Arc<Self>) -> bool {
+        let mut pending = lock(&self.steam_fallback);
+        self.preauthenticated.store(false, Ordering::SeqCst);
+        let Some(tickets) = pending.take() else { return false };
+        drop(pending);
+        tracing::info!("signing in with the game's Steam ticket instead");
+        let st = self.clone();
+        self.spawn(async move { st.login(tickets).await });
+        true
+    }
+
     /// Start already signed in (a direct `run` launch: no `game_start` handshake will come). See [`Self::set_session`].
     pub fn with_session(self, session: AccountSession) -> Self {
         self.set_session(session);
@@ -547,13 +597,13 @@ impl AppState {
                     if let Some(p) = &self.game_tickets {
                         add_game_ticket(p.as_ref(), &mut t, &tickets, self.product_id).await;
                     }
-                    (t.game_ticket, t.game_app_id)
+                    (t.game_ticket, t.game_app_id, t.game_space_id)
                 };
-                let (details, (game_ticket, game_app_id)) = tokio::join!(details, ticket);
+                let (details, (game_ticket, game_app_id, game_space_id)) = tokio::join!(details, ticket);
                 if let Some(d) = details {
                     d.apply(&mut s);
                 }
-                (s.game_ticket, s.game_app_id) = (game_ticket, game_app_id);
+                (s.game_ticket, s.game_app_id, s.game_space_id) = (game_ticket, game_app_id, game_space_id);
                 tracing::info!(ms = started.elapsed().as_millis() as u64, has_game_ticket = s.game_ticket.is_some(), "session ready");
                 let session = summary(&s);
                 self.session.send_replace(Some(s));
@@ -595,8 +645,9 @@ pub(crate) async fn add_game_ticket(p: &dyn GameTicketProvider, s: &mut AccountS
 
 /// Put the game's demux ticket (and the app id that came with it) into `s`.
 pub(crate) fn set_game_ticket(s: &mut AccountSession, t: crate::dmx::GameTicket) {
-    tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), "got the game ticket from demux");
+    tracing::info!(game_ticket_len = t.len(), app_id = ?t.app_id(), space_id = ?t.space_id(), "got the game ticket from demux");
     s.game_app_id = t.app_id().map(String::from);
+    s.game_space_id = t.space_id().map(String::from);
     s.game_ticket = Some(t.into_string());
 }
 
@@ -654,12 +705,21 @@ where
                     "game_start request"
                 );
                 match info.steam.as_ref() {
-                    Some(_) if state.preauthenticated() => {
-                        tracing::info!("game_start carries a Steam ticket, but a pre-authenticated session is in use; keeping it");
-                    }
                     Some(steam) => {
-                        let (st, tickets) = (state.clone(), SteamTickets::from(steam));
-                        state.spawn(async move { st.login(tickets).await });
+                        let tickets = SteamTickets::from(steam);
+                        // Under the lock `fall_back_to_steam` takes: the tickets are either kept for it or used now.
+                        let mut fallback = lock(&state.steam_fallback);
+                        if state.preauthenticated() {
+                            tracing::info!("game_start carries a Steam ticket, but a pre-authenticated session is in use; keeping it");
+                            if state.session().is_none() {
+                                // Still signing in: if that fails, this ticket signs in instead.
+                                *fallback = Some(tickets);
+                            }
+                        } else {
+                            drop(fallback);
+                            let st = state.clone();
+                            state.spawn(async move { st.login(tickets).await });
+                        }
                     }
                     // A direct `run` launch: the game's own exe hands off to UbisoftGameLauncher.exe, which asks
                     // without Steam. The session is already there; the handshake below lets the launch go on.
@@ -990,6 +1050,19 @@ where
                     Ok(UiCommand::RefreshFriends) => {
                         if !state.friends().refresh() {
                             tracing::info!("RefreshFriends: no friends service running");
+                        }
+                    }
+                    Ok(UiCommand::LoadChatMessages { channel_id }) => {
+                        let st = state.clone();
+                        state.spawn(async move { st.load_chat_messages(&channel_id).await });
+                    }
+                    Ok(UiCommand::AckChatChannel { channel_id, message_id }) => {
+                        let st = state.clone();
+                        state.spawn(async move { st.ack_chat_channel(&channel_id, &message_id).await });
+                    }
+                    Ok(UiCommand::RefreshClub) => {
+                        if !state.club().refresh() {
+                            tracing::info!("RefreshClub: the Club isn't running (no session yet, or no backend)");
                         }
                     }
                     // Every action command has an id, so it was taken by the first arm.

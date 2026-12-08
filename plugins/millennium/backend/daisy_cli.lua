@@ -174,12 +174,24 @@ end
 -- once. Every spawn prints "<pid> <start>": the PID and StartTime.ToFileTimeUtc(), which together tell our process
 -- apart from a later one that reuses the PID (see process_is).
 
-local function start_process(file_expr, args, exe, visible, after)
-    local quoted = {}
-    for i, a in ipairs(args) do quoted[i] = M.ps_quote(a) end
+--- `args` as the argument part of a Windows command line (argv_quote each, space-separated: what CommandLineToArgvW
+--- and the MSVC / Rust runtimes split back into exactly `args`). The same rules as win32.lua's CreateProcessW.
+function M.argv_line(args)
+    local parts = {}
+    for i, a in ipairs(args or {}) do
+        assert(not tostring(a):find("%z"), "argument contains NUL")
+        parts[i] = M.argv_quote(a)
+    end
+    return table.concat(parts, " ")
+end
+
+--- Start-Process with `line` (the argument part of the command line, used verbatim) as ONE -ArgumentList string.
+--- Given several strings, Windows PowerShell 5.1 joins them with spaces without quoting, so `'--dir','C:\a b'` would
+--- reach the child as two arguments.
+local function start_process(file_expr, line, exe, visible, after)
     local dir = M.dirname(exe)
     return M.encoded_powershell("$p = Start-Process -FilePath " .. file_expr
-        .. (#quoted > 0 and (" -ArgumentList " .. table.concat(quoted, ",")) or "")
+        .. (line ~= "" and (" -ArgumentList " .. M.ps_quote(line)) or "")
         .. " -WorkingDirectory " .. M.ps_quote(dir ~= "" and dir or ".")
         .. (visible and "" or " -WindowStyle Hidden")
         .. " -PassThru; " .. (after or "[string]$p.Id + ' ' + $p.StartTime.ToFileTimeUtc()"))
@@ -190,7 +202,7 @@ end
 function M.run_wait_command(exe, args, timeout_ms)
     local ms = math.floor(tonumber(timeout_ms))
     assert(ms >= 0, "bad timeout")
-    return start_process(M.ps_quote(exe), args or {}, exe, false, "$null = $p.Handle; if ($p.WaitForExit(" .. ms
+    return start_process(M.ps_quote(exe), M.argv_line(args), exe, false, "$null = $p.Handle; if ($p.WaitForExit(" .. ms
         .. ")) { 'exit ' + $p.ExitCode } else { 'timeout ' + $p.Id }")
 end
 
@@ -205,7 +217,7 @@ end
 
 --- Start `exe args...` detached, in exe's folder, hidden unless `visible`; prints "<pid> <start>".
 function M.spawn_command(exe, args, visible)
-    return start_process(M.ps_quote(exe), args or {}, exe, visible)
+    return start_process(M.ps_quote(exe), M.argv_line(args), exe, visible)
 end
 
 --- Start `"exe" args... > out_file 2> err_file` in the background through cmd.exe; prints "<pid> <start>" of that
@@ -219,7 +231,7 @@ function M.job_spawn_command(exe, args, out_file, err_file)
     end
     assert(M.cmd_arg_ok(exe) and M.cmd_arg_ok(out_file) and M.cmd_arg_ok(err_file), "path not allowed")
     local line = '/d /s /v:off /c "' .. table.concat(parts, " ") .. " > " .. M.cmd_quote(out_file) .. " 2> " .. M.cmd_quote(err_file) .. '"'
-    return start_process("$env:ComSpec", { line }, exe)
+    return start_process("$env:ComSpec", line, exe) -- (cmd.exe reads its own command line: verbatim)
 end
 
 --- job_spawn_command for a PowerShell script file (`-File script args...`).

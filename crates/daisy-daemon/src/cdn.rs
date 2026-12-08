@@ -38,6 +38,12 @@ impl CdnError {
     pub fn is_permanent(&self) -> bool {
         matches!(self, CdnError::TooLarge { .. } | CdnError::Unsupported(_)) || self.url_rejected()
     }
+
+    /// The network went away (no connection, a stall, a broken body) or the CDN had a passing server error: worth
+    /// trying again after a pause.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, CdnError::Network(_) | CdnError::Http { status: 408 | 429 | 500..=599 })
+    }
 }
 
 impl fmt::Display for CdnError {
@@ -124,6 +130,10 @@ pub fn check_slice(spec: &SliceSpec, blob: &[u8]) -> Result<Vec<u8>, CdnError> {
     Ok(data)
 }
 
+/// How long a CDN request may go without any progress (no response headers, or no body bytes) before it is given up:
+/// a slow but moving download is never cut off, a stalled one is retried.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// An HTTP client for the CDN.
 #[derive(Clone)]
 pub struct CdnClient {
@@ -131,22 +141,29 @@ pub struct CdnClient {
     /// Rounds over all mirrors.
     pub attempts: u32,
     pub backoff: Duration,
+    /// See [`DEFAULT_IDLE_TIMEOUT`].
+    pub idle_timeout: Duration,
 }
 
 impl CdnClient {
     pub fn new() -> Self {
+        // No total timeout: a big slice on a slow line may take minutes. Stalls are caught by `idle_timeout`.
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
             .user_agent(concat!("daisy-daemon/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("reqwest client builds");
-        Self { http, attempts: 3, backoff: Duration::from_millis(500) }
+        Self { http, attempts: 3, backoff: Duration::from_millis(500), idle_timeout: DEFAULT_IDLE_TIMEOUT }
     }
 
     pub fn with_retries(mut self, attempts: u32, backoff: Duration) -> Self {
         self.attempts = attempts.max(1);
         self.backoff = backoff;
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle: Duration) -> Self {
+        self.idle_timeout = idle;
         self
     }
 
@@ -156,7 +173,9 @@ impl CdnClient {
             let kind = if e.is_timeout() { "timeout" } else if e.is_connect() { "connect" } else if e.is_body() { "body" } else { "request" };
             CdnError::Network(kind.into())
         };
-        let mut rsp = self.http.get(url).send().await.map_err(quiet)?;
+        let idle = self.idle_timeout;
+        let stalled = |_| CdnError::Network("stalled".into());
+        let mut rsp = tokio::time::timeout(idle, self.http.get(url).send()).await.map_err(stalled)?.map_err(quiet)?;
         let status = rsp.status();
         if !status.is_success() {
             return Err(CdnError::Http { status: status.as_u16() });
@@ -165,7 +184,7 @@ impl CdnClient {
             return Err(CdnError::TooLarge { limit });
         }
         let mut out = Vec::with_capacity(rsp.content_length().unwrap_or(0).min(limit) as usize);
-        while let Some(chunk) = rsp.chunk().await.map_err(quiet)? {
+        while let Some(chunk) = tokio::time::timeout(idle, rsp.chunk()).await.map_err(stalled)?.map_err(quiet)? {
             if (out.len() + chunk.len()) as u64 > limit {
                 return Err(CdnError::TooLarge { limit });
             }

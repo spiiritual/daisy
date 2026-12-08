@@ -240,6 +240,7 @@ impl SessionCache {
             expiration: Some(s.expiration),
             game_ticket: None,
             game_app_id: None,
+            game_space_id: None,
         })
     }
 

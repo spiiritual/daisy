@@ -1,6 +1,6 @@
 //! The overlay's UI state and layout math, independent of GPUI: free-floating panels (dragged by their header,
 //! clamped below the top bar, click-to-front, positions remembered across close/reopen), the pinned-challenges HUD,
-//! and a toast stack in a configurable corner that dodges the HUD / FPS pill / top bar.
+//! and a toast stack in a configurable corner that dodges the HUD / top bar.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -308,7 +308,7 @@ pub struct StackPlacement {
     pub offset: f32,
 }
 
-/// Place the toast stack in `corner`, pushed clear of any `obstacles` (HUD, FPS pill, top bar, popover) that
+/// Place the toast stack in `corner`, pushed clear of any `obstacles` (HUD, top bar, popover) that
 /// overlap its column on the same half of the screen.
 pub fn place_toasts(corner: Corner, vp: (f32, f32), obstacles: &[Rect]) -> StackPlacement {
     let (vw, vh) = vp;
@@ -346,6 +346,8 @@ pub struct Toast {
     pub born: Instant,
     /// What clicking it opens.
     pub opens: Option<Panel>,
+    /// The chat thread clicking it selects (a new message).
+    pub thread: Option<String>,
 }
 
 impl Toast {
@@ -357,10 +359,14 @@ impl Toast {
             ToastKind::Chat => (Duration::from_millis(4500), false, Some(Panel::Chat)),
             ToastKind::Info => (Duration::from_millis(3500), false, None),
         };
-        Toast { id: 0, kind, title: title.into(), sub: sub.into(), friend: None, mini, life, born: Instant::now(), opens }
+        Toast { id: 0, kind, title: title.into(), sub: sub.into(), friend: None, mini, life, born: Instant::now(), opens, thread: None }
     }
     pub fn with_friend(mut self, id: impl Into<String>) -> Self {
         self.friend = Some(id.into());
+        self
+    }
+    pub fn with_thread(mut self, id: impl Into<String>) -> Self {
+        self.thread = Some(id.into());
         self
     }
     pub fn expired(&self, now: Instant) -> bool {
@@ -390,6 +396,9 @@ pub enum PendingAction {
     AddFriend(String),
     RespondInvite { invite_id: u32, accept: bool },
     Picker { picker_id: u32, picked: usize },
+    /// Chat message `text` to thread `thread` (a channel id, or a draft's [`crate::live::draft_id`]).
+    SendChat { thread: String, text: String },
+    Redeem { reward: String },
 }
 
 /// What the view does once an action is answered.
@@ -406,14 +415,12 @@ pub struct ActionOutcome {
 pub struct Settings {
     pub toasts: bool,
     pub corner: Corner,
-    pub fps: bool,
-    pub hud: bool,
     pub hotkey: HotkeySpec,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { toasts: true, corner: Corner::TopRight, fps: true, hud: true, hotkey: HotkeySpec::shift_f2() }
+        Settings { toasts: true, corner: Corner::TopRight, hotkey: HotkeySpec::shift_f2() }
     }
 }
 
@@ -442,9 +449,11 @@ pub struct UiState {
     pub invited: HashSet<String>,
     // Chat
     pub active_thread: String,
-    // Challenges
+    // Challenges / rewards
     pub challenge_tab: crate::data::ChallengeTab,
     pub pins: Vec<String>,
+    /// The reward whose Redeem was clicked once and now asks "Confirm — Spend N Units?".
+    pub confirm_redeem: Option<String>,
     // Friend picker (the game's): `picker` is the daemon's request (live only).
     pub picks: Vec<String>,
     pub picker: Option<FriendPicker>,
@@ -478,6 +487,7 @@ impl UiState {
             active_thread,
             challenge_tab: crate::data::ChallengeTab::Weekly,
             pins: Vec::new(),
+            confirm_redeem: None,
             picks: Vec::new(),
             picker: None,
             pending: HashMap::new(),
@@ -518,33 +528,24 @@ impl UiState {
         self.preferred_hotkey.as_ref().unwrap_or(&self.settings.hotkey)
     }
 
-    /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side (live: Friends).
+    /// The panels the overlay starts with (as in the prototype): Friends and Challenges side by side.
     pub fn with_default_panels(mut self, vp: (f32, f32)) -> Self {
-        let panels: Vec<Panel> = [Panel::Friends, Panel::Challenges].into_iter().filter(|p| self.has_panel(*p)).collect();
-        self.layout.set_open(&panels, vp);
+        self.layout.set_open(&[Panel::Friends, Panel::Challenges], vp);
         self.layout.reset(vp);
         self
     }
 
     // ----- panels -----
 
-    /// Chat, Challenges, Rewards and Achievements have no live backend yet: only the preview demo has them, so live
-    /// shows nothing but real data (and no message that only looks sent).
-    pub fn has_panel(&self, p: Panel) -> bool {
-        self.demo || matches!(p, Panel::Friends | Panel::Settings | Panel::Picker)
-    }
-
     pub fn toggle_panel(&mut self, p: Panel, vp: (f32, f32)) {
-        if self.has_panel(p) && self.layout.toggle(p, vp) && p == Panel::Chat {
+        if self.layout.toggle(p, vp) && p == Panel::Chat {
             let id = self.active_thread.clone();
             self.mark_read(&id);
         }
     }
 
     pub fn ensure_panel(&mut self, p: Panel, vp: (f32, f32)) {
-        if self.has_panel(p) {
-            self.layout.open_panel(p, vp);
-        }
+        self.layout.open_panel(p, vp);
     }
 
     /// The game asked for the UNO friend picker: it takes over the panel area until sent or cancelled.
@@ -676,6 +677,8 @@ impl UiState {
         let action = self.pending.remove(&action_id);
         let sub = match &action {
             Some(PendingAction::Invite(_) | PendingAction::RespondInvite { .. } | PendingAction::Picker { .. }) => "Game invites",
+            Some(PendingAction::SendChat { .. }) => "Chat",
+            Some(PendingAction::Redeem { .. }) => "Ubisoft Connect rewards",
             _ => "Ubisoft friends",
         };
         match (&action, ok) {
@@ -802,7 +805,12 @@ impl UiState {
 
     // ----- chat -----
 
+    /// The preview marks a thread read when it is looked at. Live, only Ubisoft's read marker does (the view acks the
+    /// channel, and the daemon's unread count follows).
     pub fn mark_read(&mut self, thread: &str) {
+        if !self.demo {
+            return;
+        }
         if let Some(t) = self.data.threads.iter_mut().find(|t| t.id == thread) {
             t.unread = 0;
         }
@@ -813,29 +821,51 @@ impl UiState {
         self.mark_read(id);
     }
 
-    /// Message button on a friend: open (or start) the direct thread and the Chat panel.
+    /// Message button on a friend: open the direct thread with them (live, a draft until the first message makes it a
+    /// channel) and the Chat panel.
     pub fn open_thread_for(&mut self, friend_id: &str, vp: (f32, f32)) {
-        if !self.has_panel(Panel::Chat) {
-            return;
-        }
         let kind = ThreadKind::Direct(friend_id.into());
         let id = match self.data.threads.iter().find(|t| t.kind == kind) {
             Some(t) => t.id.clone(),
             None => {
                 let Some(f) = self.data.friend(friend_id) else { return };
-                let t = ChatThread { id: friend_id.into(), name: f.name.clone(), kind, unread: 0, entries: vec![] };
+                let id = if self.demo { friend_id.to_string() } else { crate::live::draft_id(friend_id) };
+                let t = ChatThread { id: id.clone(), name: f.name.clone(), kind, unread: 0, entries: vec![] };
                 self.data.threads.insert(0, t);
-                friend_id.to_string()
+                id
             }
         };
         self.select_thread(&id);
         self.ensure_panel(Panel::Chat, vp);
     }
 
-    /// Append our message to the active thread and move that thread to the top. Returns false for blank text.
+    /// Live: send `text` to the active thread. The command for the daemon, unless the text is blank, there is no
+    /// thread, or a message to it is still on its way. Nothing is added locally: the message shows when Ubisoft has it
+    /// (`ChatMessageReceived`).
+    pub fn send_chat(&mut self, text: &str) -> Option<UiCommand> {
+        let text = text.trim();
+        let t = self.data.thread(&self.active_thread)?;
+        if self.demo || text.is_empty() || self.chat_sending(&t.id) {
+            return None;
+        }
+        let (channel_id, recipient_profile_id) = match (&t.kind, t.id.starts_with("new:")) {
+            (ThreadKind::Direct(friend), true) => (None, Some(friend.clone())),
+            _ => (Some(t.id.clone()), None),
+        };
+        let action_id = self.begin(PendingAction::SendChat { thread: t.id.clone(), text: text.to_string() });
+        Some(UiCommand::SendChatMessage { action_id, channel_id, recipient_profile_id, text: text.to_string() })
+    }
+
+    /// Whether a message to `thread` is on its way.
+    pub fn chat_sending(&self, thread: &str) -> bool {
+        self.is_pending(|p| matches!(p, PendingAction::SendChat { thread: t, .. } if t == thread))
+    }
+
+    /// The preview: append our message to the active thread and move that thread to the top. False for blank text, and
+    /// always live (see [`UiState::send_chat`]).
     pub fn send_message(&mut self, text: &str, time: &str) -> bool {
         let text = text.trim();
-        if text.is_empty() || !self.has_panel(Panel::Chat) {
+        if text.is_empty() || !self.demo {
             return false;
         }
         let Some(i) = self.data.threads.iter().position(|t| t.id == self.active_thread) else { return false };
@@ -859,28 +889,73 @@ impl UiState {
         }
     }
 
+    /// The Challenges tabs to offer: all of them in the preview; live, those Ubisoft has challenges for.
+    pub fn challenge_tabs(&self) -> Vec<crate::data::ChallengeTab> {
+        let ch = &self.data.challenges;
+        crate::data::ChallengeTab::ALL.into_iter().filter(|t| self.demo || !ch.tab(*t).is_empty()).collect()
+    }
+
+    /// The tab on show: the chosen one if offered, else the first that is.
+    pub fn shown_challenge_tab(&self) -> crate::data::ChallengeTab {
+        let tabs = self.challenge_tabs();
+        if tabs.contains(&self.challenge_tab) { self.challenge_tab } else { tabs.first().copied().unwrap_or(self.challenge_tab) }
+    }
+
     pub fn pinned(&self) -> Vec<&crate::data::Challenge> {
         self.data.challenges.all().filter(|c| self.pins.contains(&c.id)).collect()
     }
 
-    /// Claim a ready reward we can afford. Returns whether it was claimed.
-    pub fn claim(&mut self, id: &str) -> bool {
-        let units = self.data.units;
-        let Some(r) = self.data.rewards.iter_mut().find(|r| r.id == id) else { return false };
-        if r.state != RewardState::Ready || r.cost > units {
-            return false;
+    /// A ready reward we can afford, and not already being redeemed.
+    fn redeemable(&self, id: &str) -> Option<&crate::data::Reward> {
+        let r = self.data.rewards.iter().find(|r| r.id == id)?;
+        (r.state == RewardState::Ready && r.cost <= self.data.units && !self.redeem_pending(id)).then_some(r)
+    }
+
+    /// Whether redeeming reward `id` is on its way.
+    pub fn redeem_pending(&self, id: &str) -> bool {
+        self.is_pending(|p| matches!(p, PendingAction::Redeem { reward } if reward == id))
+    }
+
+    /// First click on Redeem for a reward that costs Units: ask to confirm (nothing is spent yet). Returns whether it
+    /// now asks.
+    pub fn ask_redeem(&mut self, id: &str) -> bool {
+        let asks = self.redeemable(id).is_some_and(|r| r.cost > 0);
+        if asks {
+            self.confirm_redeem = Some(id.to_string());
         }
-        r.state = RewardState::Claimed;
-        r.sub = "Claimed just now".into();
-        self.data.units -= r.cost;
-        true
+        asks
+    }
+
+    pub fn cancel_redeem(&mut self) {
+        self.confirm_redeem = None;
+    }
+
+    /// Redeem reward `id`: a free one at once, one that costs Units only as the confirming second click (see
+    /// [`UiState::ask_redeem`]). Live, the command for the daemon (the reward shows as redeemed when Ubisoft says
+    /// so); the preview claims it locally. `None` if it can't be redeemed (now).
+    pub fn redeem(&mut self, id: &str) -> Option<UiCommand> {
+        let r = self.redeemable(id)?;
+        if r.cost > 0 && self.confirm_redeem.as_deref() != Some(id) {
+            return None;
+        }
+        let (cost, source) = (r.cost, r.source.clone());
+        self.confirm_redeem = None;
+        if self.demo {
+            let r = self.data.rewards.iter_mut().find(|r| r.id == id)?;
+            r.state = RewardState::Claimed;
+            r.sub = "Claimed just now".into();
+            self.data.units -= cost;
+            return None;
+        }
+        let action_id = self.begin(PendingAction::Redeem { reward: id.to_string() });
+        Some(UiCommand::RedeemReward { action_id, reward_id: id.to_string(), source })
     }
 
     // ----- HUD -----
 
     pub fn hud_visible(&self) -> bool {
         // Pins that match no known challenge draw nothing, so they don't count.
-        self.settings.hud && !self.pinned().is_empty()
+        !self.pinned().is_empty()
     }
 
     pub fn hud_position(&self, vp: (f32, f32)) -> Vec2 {
@@ -925,6 +1000,7 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::ChallengeTab;
 
     const VP: (f32, f32) = (1920.0, 1080.0);
 
@@ -938,29 +1014,51 @@ mod tests {
         assert!(s.pins.is_empty());
         assert!(!s.hud_visible());
         assert!(s.toasts.is_empty());
-        assert!(s.data.fps.is_none());
         assert!(s.data.friends.is_empty() && s.data.threads.is_empty());
     }
 
     #[test]
-    fn live_has_no_placeholder_panels() {
-        let mut s = UiState::new(OverlayData::placeholder()).with_default_panels(VP);
-        assert_eq!(s.layout.open, [Panel::Friends], "Friends only, no Challenges beside it");
-        for p in [Panel::Chat, Panel::Challenges, Panel::Rewards, Panel::Achievements] {
-            assert!(!s.has_panel(p), "{p:?}");
+    fn every_tab_opens_live() {
+        let mut s = UiState::new(OverlayData::default()).with_default_panels(VP);
+        assert_eq!(s.layout.open, [Panel::Friends, Panel::Challenges]);
+        assert_eq!(Panel::TABS.len(), 6);
+        for p in Panel::TABS {
+            s.layout.close_panel(p);
             s.toggle_panel(p, VP);
+            assert!(s.layout.is_open(p), "{p:?} opens live");
+            s.toggle_panel(p, VP);
+            assert!(!s.layout.is_open(p), "{p:?} closes again");
             s.ensure_panel(p, VP);
-            assert!(!s.layout.is_open(p), "{p:?} must not open live");
+            assert!(s.layout.is_open(p), "{p:?} can be shown (toast, game request)");
         }
-        for p in [Panel::Friends, Panel::Settings, Panel::Picker] {
-            assert!(s.has_panel(p), "{p:?}");
-        }
-        s.toggle_panel(Panel::Settings, VP);
-        assert_eq!(s.layout.open, [Panel::Friends, Panel::Settings]);
-        // The preview keeps them all.
-        let p = ui();
-        assert!(Panel::TABS.iter().all(|t| p.has_panel(*t)));
-        assert_eq!(p.with_default_panels(VP).layout.open, [Panel::Friends, Panel::Challenges]);
+        // The preview starts the same.
+        assert_eq!(ui().with_default_panels(VP).layout.open, [Panel::Friends, Panel::Challenges]);
+    }
+
+    #[test]
+    fn live_challenge_tabs_are_the_ones_with_challenges() {
+        let mut s = UiState::new(OverlayData::default());
+        assert!(s.challenge_tabs().is_empty());
+        assert_eq!(s.shown_challenge_tab(), ChallengeTab::Weekly);
+        let c = crate::data::Challenge {
+            id: "c1".into(),
+            title: "Win".into(),
+            desc: String::new(),
+            current: 0,
+            target: 1,
+            xp: 10,
+            meta: None,
+            completed: false,
+        };
+        s.data.challenges.core.push(c.clone());
+        assert_eq!(s.challenge_tabs(), [ChallengeTab::Core]);
+        assert_eq!(s.shown_challenge_tab(), ChallengeTab::Core, "Weekly has none: the first that has");
+        s.data.challenges.limited.push(crate::data::Challenge { id: "l1".into(), ..c });
+        assert_eq!(s.challenge_tabs(), [ChallengeTab::Limited, ChallengeTab::Core]);
+        s.challenge_tab = ChallengeTab::Core;
+        assert_eq!(s.shown_challenge_tab(), ChallengeTab::Core);
+        // The preview offers all three.
+        assert_eq!(ui().challenge_tabs(), ChallengeTab::ALL);
     }
 
     #[test]
@@ -1064,20 +1162,64 @@ mod tests {
         assert_eq!(s.toggle_pin("c1"), PinResult::Full);
         assert_eq!(s.toggle_pin("w1"), PinResult::Unpinned);
         assert_eq!(s.pinned().len(), 2);
-        s.settings.hud = false;
-        assert!(!s.hud_visible());
+        assert!(s.hud_visible());
+        s.toggle_pin("w2");
+        s.toggle_pin("l1");
+        assert!(!s.hud_visible(), "nothing pinned: no HUD");
     }
 
     #[test]
-    fn claim_respects_state_and_balance() {
+    fn preview_redeem_confirms_costly_rewards_and_respects_balance() {
         let mut s = ui();
-        assert!(s.claim("r1"));
-        assert!(!s.claim("r1"), "already claimed");
-        assert!(s.claim("r2"));
+        // Free: one click.
+        assert!(!s.ask_redeem("r1"), "free rewards need no confirmation");
+        assert_eq!(s.redeem("r1"), None);
+        assert_eq!(s.data.rewards[0].state, RewardState::Claimed);
+        assert!(!s.ask_redeem("r1") && s.redeem("r1").is_none(), "already claimed");
+        // Costs Units: the first click only asks.
+        s.redeem("r2");
+        assert_eq!(s.data.units, 1240, "nothing spent without the confirmation");
+        assert!(s.ask_redeem("r2"));
+        assert_eq!(s.confirm_redeem.as_deref(), Some("r2"));
+        s.cancel_redeem();
+        s.redeem("r2");
+        assert_eq!(s.data.units, 1240, "cancelled");
+        assert!(s.ask_redeem("r2"));
+        s.redeem("r2");
         assert_eq!(s.data.units, 940);
-        assert!(!s.claim("r3"), "1,000 > 940");
-        assert!(!s.claim("r5"), "locked");
+        assert_eq!(s.confirm_redeem, None);
+        assert!(!s.ask_redeem("r3"), "1,000 > 940");
+        assert!(!s.ask_redeem("r5"), "locked");
         assert!(!s.data.rewards_badge());
+    }
+
+    #[test]
+    fn live_redeem_is_two_clicks_then_a_command() {
+        let mut s = UiState::new(OverlayData::placeholder());
+        s.data.rewards[1].source = Some("club".into());
+        let before = s.data.clone();
+        assert_eq!(s.redeem("r2"), None, "costs Units: needs the confirmation first");
+        assert!(s.ask_redeem("r2"));
+        let cmd = s.redeem("r2").expect("a command");
+        assert_eq!(cmd, UiCommand::RedeemReward { action_id: 1, reward_id: "r2".into(), source: Some("club".into()) });
+        assert!(s.redeem_pending("r2"));
+        assert_eq!(s.data, before, "nothing changes until Ubisoft says so");
+        assert!(!s.ask_redeem("r2"), "already on its way");
+        assert_eq!(s.redeem("r2"), None);
+        // Free ones go at once.
+        assert_eq!(s.redeem("r1"), Some(UiCommand::RedeemReward { action_id: 2, reward_id: "r1".into(), source: None }));
+        // Unaffordable / locked ones never go.
+        s.data.units = 900;
+        assert!(!s.ask_redeem("r3") && s.redeem("r3").is_none(), "1,000 > 900");
+        s.data.rewards[4].state = RewardState::Unavailable;
+        assert!(!s.ask_redeem("r5") && s.redeem("r5").is_none());
+
+        // Answers: a failure says why.
+        let out = s.action_result(1, false, "Not enough Units");
+        assert_eq!((out.ok, out.toast.title.as_str(), out.toast.sub.as_str()), (false, "Not enough Units", "Ubisoft Connect rewards"));
+        assert!(!s.redeem_pending("r2"), "can be tried again");
+        let out = s.action_result(2, true, "Redeemed Gold charm");
+        assert_eq!((out.ok, out.action), (true, Some(PendingAction::Redeem { reward: "r1".into() })));
     }
 
     #[test]
@@ -1178,7 +1320,7 @@ mod tests {
         s.action_result(1, true, "Sent to the game");
         s.close_picker(VP);
         assert_eq!(s.picker, None);
-        assert_eq!(s.layout.open, [Panel::Friends], "live: no Challenges panel");
+        assert_eq!(s.layout.open, [Panel::Friends, Panel::Challenges]);
 
         // Inviting, limited to some friends: offline and disallowed friends can't be picked.
         s.open_live_picker(live_picker(8, PickerPurpose::Invite, &["v", "k", "n"]), VP);
@@ -1247,14 +1389,48 @@ mod tests {
         assert_eq!(s.active_thread, "k");
         assert_eq!(s.data.threads.iter().filter(|t| t.id == "k").count(), 1);
 
-        // Live there is no chat backend yet: no Chat panel, no direct message, nothing that only looks sent.
-        let mut live = UiState::new(OverlayData::placeholder()).with_default_panels(VP);
-        assert!(!live.has_panel(Panel::Chat) && live.has_panel(Panel::Friends));
-        live.toggle_panel(Panel::Chat, VP);
-        live.ensure_panel(Panel::Chat, VP);
-        live.open_thread_for("b", VP);
-        assert!(!live.layout.is_open(Panel::Chat));
-        assert!(!live.send_message("on my way", "9:50"));
+    }
+
+    #[test]
+    fn live_chat_sends_through_the_daemon_and_never_fakes_it() {
+        let mut s = UiState::new(OverlayData::placeholder()).with_default_panels(VP);
+        let before = s.data.threads.clone();
+        // Nothing is added locally live.
+        assert!(!s.send_message("on my way", "9:50"));
+        // An existing channel: sent by channel id.
+        s.select_thread("sq");
+        assert_eq!(s.send_chat("   "), None, "blank");
+        let cmd = s.send_chat(" on my way ").expect("a command");
+        assert_eq!(cmd, UiCommand::SendChatMessage { action_id: 1, channel_id: Some("sq".into()), recipient_profile_id: None, text: "on my way".into() });
+        assert!(s.chat_sending("sq"));
+        assert_eq!(s.send_chat("again"), None, "one at a time per thread");
+        assert_eq!(s.data.threads, before, "nothing shows until Ubisoft has it");
+        assert_eq!(s.data.thread("sq").unwrap().unread, before.iter().find(|t| t.id == "sq").unwrap().unread, "read only by Ubisoft's marker");
+
+        // A friend with no thread yet: a draft, sent to the friend.
+        s.open_thread_for("b", VP);
+        assert_eq!(s.active_thread, "new:b");
+        assert!(s.layout.is_open(Panel::Chat));
+        assert_eq!(s.data.threads[0].name, "Brisk");
+        let cmd = s.send_chat("hey").expect("a command");
+        assert_eq!(cmd, UiCommand::SendChatMessage { action_id: 2, channel_id: None, recipient_profile_id: Some("b".into()), text: "hey".into() });
+
+        // Answers: an error says why and frees the thread; a success has the text to clear.
+        let out = s.action_result(1, false, "Couldn't send: chat is unavailable");
+        assert_eq!((out.ok, out.toast.title.as_str(), out.toast.sub.as_str()), (false, "Couldn't send: chat is unavailable", "Chat"));
+        assert!(!s.chat_sending("sq"));
+        let out = s.action_result(2, true, "Sent");
+        assert_eq!(out.action, Some(PendingAction::SendChat { thread: "new:b".into(), text: "hey".into() }));
+        // The preview has no daemon.
+        let mut p = ui();
+        assert_eq!(p.send_chat("hi"), None);
+    }
+
+    #[test]
+    fn chat_toasts_carry_their_thread() {
+        let t = Toast::new(ToastKind::Chat, "Vireo", "gg").with_friend("v").with_thread("ch-1");
+        assert_eq!((t.opens, t.thread.as_deref(), t.friend.as_deref()), (Some(Panel::Chat), Some("ch-1"), Some("v")));
+        assert_eq!(Toast::new(ToastKind::Info, "a", "b").thread, None);
     }
 
     #[test]
@@ -1276,14 +1452,14 @@ mod tests {
     }
 
     #[test]
-    fn toast_stack_dodges_hud_and_fps() {
+    fn toast_stack_dodges_obstacles() {
         // Top right with the HUD in its default spot: pushed below it.
         let hud = Rect::new(1920.0 - 270.0 - 24.0, 24.0, 270.0, 120.0);
         let p = place_toasts(Corner::TopRight, VP, &[hud]);
         assert_eq!(p.offset, 24.0 + 120.0 + TOAST_GAP);
-        // Top left: the FPS pill (20,20,80x28) is in the column.
-        let fps = Rect::new(20.0, 20.0, 80.0, 28.0);
-        assert_eq!(place_toasts(Corner::TopLeft, VP, &[hud, fps]).offset, TOAST_MARGIN.max(48.0 + TOAST_GAP));
+        // Top left: only what is in that column counts (the HUD dragged to 20,20 at 80x28).
+        let left = Rect::new(20.0, 20.0, 80.0, 28.0);
+        assert_eq!(place_toasts(Corner::TopLeft, VP, &[hud, left]).offset, TOAST_MARGIN.max(48.0 + TOAST_GAP));
         // Bottom corners ignore top-half obstacles.
         assert_eq!(place_toasts(Corner::BottomRight, VP, &[hud]).offset, TOAST_MARGIN);
         let low = Rect::new(1700.0, 1000.0, 100.0, 40.0);

@@ -834,6 +834,10 @@ impl AppState {
             }
             UiCommand::RespondGameInvite { invite_id, accept, .. } => self.respond_game_invite(invite_id, accept).await,
             UiCommand::SubmitFriendPicker { picker_id, selected, .. } => self.submit_picker(picker_id, selected).await,
+            UiCommand::SendChatMessage { channel_id, recipient_profile_id, text, .. } => {
+                self.send_chat_message(channel_id, recipient_profile_id, &text).await
+            }
+            UiCommand::RedeemReward { reward_id, source, .. } => self.redeem_reward(&reward_id, source).await,
             _ => Err("Not an action".into()),
         };
         let (ok, message) = match r {

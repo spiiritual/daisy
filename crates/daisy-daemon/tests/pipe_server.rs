@@ -40,6 +40,7 @@ impl AuthProvider for FakeAuth {
             expiration: None,
             game_ticket: None,
             game_app_id: None,
+            game_space_id: None,
         })
     }
 }
@@ -504,6 +505,7 @@ async fn preauthenticated_session_serves_a_non_steam_game() {
         expiration: None,
         game_ticket: Some("UNO_GAME_TICKET".into()),
         game_app_id: None,
+        game_space_id: None,
     };
     let dir = launcher.path().to_path_buf();
     // Long init timeout: a reply waiting on login would time the test out.

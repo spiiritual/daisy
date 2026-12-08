@@ -40,6 +40,7 @@ impl AuthProvider for FakeAuth {
             expiration: None,
             game_ticket: None,
             game_app_id: None,
+            game_space_id: None,
         })
     }
 }
@@ -173,6 +174,8 @@ async fn overlay_show_req_replies_and_notifies_the_ui() {
             presence: daisy_ipc::PresenceStatus::Online,
             pickers: vec![],
             invites: vec![],
+            chat_channels: vec![],
+            club: Box::default(),
         }
     );
 

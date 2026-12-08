@@ -86,6 +86,9 @@ pub struct AccountSession {
     pub game_ticket: Option<String>,
     /// The game's UbiServices app id from demux's owned-games list (`InitRsp.22`), once fetched.
     pub game_app_id: Option<String>,
+    /// The game's Ubisoft Connect space id (`OwnedGame.30` in demux's owned-games list), once fetched: what the
+    /// Club's GraphQL queries name the game by.
+    pub game_space_id: Option<String>,
 }
 
 impl fmt::Debug for AccountSession {
@@ -102,6 +105,7 @@ impl fmt::Debug for AccountSession {
             .field("expiration", &self.expiration)
             .field("game_ticket", &self.game_ticket.as_deref().map(redact))
             .field("game_app_id", &self.game_app_id)
+            .field("game_space_id", &self.game_space_id)
             .finish()
     }
 }

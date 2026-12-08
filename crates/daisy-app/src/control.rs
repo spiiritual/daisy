@@ -15,6 +15,7 @@ pub const PIPE_ENV: &str = "DAISY_CONTROL_PIPE";
 
 /// What the client reports to the UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant, reason = "a few messages per second at most, moved straight into the UI model")]
 pub enum ControlMsg {
     Connected,
     Disconnected,
