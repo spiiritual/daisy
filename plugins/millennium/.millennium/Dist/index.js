@@ -1760,15 +1760,9 @@ const SectionTitle = (key, text, next) =>
 function RuntimeSection({ rt }) {
   const s = rt.state;
   const busy = !!s.busy;
-  const sub = !s.loaded
-    ? 'Checking…'
-    : s.busy === 'approval'
-      ? 'Waiting for administrator approval…'
-      : s.busy === 'working'
-        ? 'Updating…'
-        : s.active
-          ? 'Ubisoft games start through Daisy'
-          : 'Ubisoft games use Ubisoft Connect';
+  // At rest the row is just the label and the switch; a status line shows only while the administrator step runs
+  // (errors go in the note under the list).
+  const sub = s.busy === 'approval' ? 'Waiting for administrator approval…' : s.busy === 'working' ? 'Updating…' : '';
   const note = s.error || s.problem || s.message || 'Changing this asks for administrator approval. Turning it off puts Ubisoft Connect back.';
   return [
     SectionTitle('rt-title', 'Ubisoft Connect', false),
@@ -1782,7 +1776,7 @@ function RuntimeSection({ rt }) {
           'div',
           { className: 'daisy-row__text' },
           h('div', { className: 'daisy-row__name', id: 'daisy-rt-label' }, 'Replace Ubisoft Connect'),
-          h('div', { className: 'daisy-row__sub', id: 'daisy-rt-sub', 'aria-live': 'polite' }, sub),
+          sub && h('div', { className: 'daisy-row__sub', id: 'daisy-rt-sub', 'aria-live': 'polite' }, sub),
         ),
         h('button', {
           type: 'button',
@@ -1790,7 +1784,7 @@ function RuntimeSection({ rt }) {
           role: 'switch',
           'aria-checked': s.active ? 'true' : 'false',
           'aria-labelledby': 'daisy-rt-label',
-          'aria-describedby': 'daisy-rt-sub',
+          'aria-describedby': sub ? 'daisy-rt-sub' : undefined,
           title: busy ? sub : s.active ? 'Turn off: use Ubisoft Connect again' : 'Turn on: Daisy replaces Ubisoft Connect',
           disabled: busy || !s.loaded || s.unavailable,
           onClick: rt.toggle,
