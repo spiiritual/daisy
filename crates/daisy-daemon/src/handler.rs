@@ -67,6 +67,8 @@ pub struct AppState {
     start_granted: watch::Sender<bool>,
     ipc_active: AtomicUsize,
     ipc_served: AtomicBool,
+    /// A game's `InitReq` has been answered (its Denuvo activation, which comes first, is over).
+    game_initialized: watch::Sender<bool>,
     /// Open `uplay_api_process` or `uplay_ipc` connections (Siege's middle stage only opens the former).
     game_active: AtomicUsize,
     game_served: AtomicBool,
@@ -137,6 +139,7 @@ impl AppState {
             start_granted: watch::channel(false).0,
             ipc_active: AtomicUsize::new(0),
             ipc_served: AtomicBool::new(false),
+            game_initialized: watch::channel(false).0,
             game_active: AtomicUsize::new(0),
             game_served: AtomicBool::new(false),
             game_last_close: Mutex::new(None),
@@ -291,6 +294,7 @@ impl AppState {
             return;
         }
         c.ready = true;
+        self.game_initialized.send_replace(true);
         if *open {
             tracing::info!(pid = ?c.pid, "overlay is open; telling the newly initialised connection");
             let _ = c.push.send(IpcRsp::overlay_state(true));
@@ -462,6 +466,12 @@ impl AppState {
     /// Whether any `uplay_ipc` connection has ever been accepted.
     pub fn ipc_served(&self) -> bool {
         self.ipc_served.load(Ordering::SeqCst)
+    }
+
+    /// Returns once a game's `InitReq` has been answered (at once if one already was).
+    pub async fn wait_for_game_init(&self) {
+        let mut rx = self.game_initialized.subscribe();
+        let _ = rx.wait_for(|done| *done).await;
     }
 
     /// Whether any game process has ever connected (`uplay_api_process` or `uplay_ipc`).

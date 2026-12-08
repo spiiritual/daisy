@@ -79,7 +79,7 @@ impl Seen {
 const CONN: u32 = 2;
 
 fn data_push(conn: u32, data: Vec<u8>) -> Downstream {
-    Downstream { response: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None }) }
+    Downstream { response: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None, connection_closed: None }) }
 }
 
 fn be32(m: &[u8]) -> Vec<u8> {

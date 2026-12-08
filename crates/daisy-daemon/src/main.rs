@@ -135,15 +135,28 @@ fn with_demux(mut state: AppState, demux: Option<&Arc<WarmDemux>>) -> AppState {
 }
 
 /// Live friends and presence for the overlay, unless demux is disabled or `DAISY_FRIENDS=off`.
+///
+/// Demux keeps one live connection per account, and a new sign-in closes the older connection. So `friends_service`
+/// connects only once the game's `InitReq` is answered: by then the Denuvo activation (`uplay_aux`), which reuses the
+/// game-ticket connection, is over. A game that never sends `InitReq` still gets friends after
+/// [`FRIENDS_START_FALLBACK`].
 fn spawn_friends(state: &Arc<AppState>) {
     if env_var("FRIENDS").as_deref() == Some("off") {
         tracing::warn!("friends disabled (DAISY_FRIENDS / UPC_LITE_FRIENDS = off): the overlay shows no friends");
         return;
     }
-    if let Some(dmx) = dmx_from_env() {
-        friends::spawn(state.clone(), Arc::new(DmxFriendsProvider::new(dmx)));
-    }
+    let Some(dmx) = dmx_from_env() else { return };
+    let state = state.clone();
+    tokio::spawn(async move {
+        let waited = std::time::Instant::now();
+        let initialized = tokio::time::timeout(FRIENDS_START_FALLBACK, state.wait_for_game_init()).await.is_ok();
+        tracing::info!(initialized, waited_ms = waited.elapsed().as_millis() as u64, "friends: starting after the game's InitReq");
+        friends::spawn(state, Arc::new(DmxFriendsProvider::new(dmx)));
+    });
 }
+
+/// Friends start this long after the pipes even if no game sends `InitReq`.
+const FRIENDS_START_FALLBACK: Duration = Duration::from_secs(90);
 
 /// UbiServices under the configured base URL and application id (`DAISY_UBI_URL`, `DAISY_UBI_APP_ID`).
 fn ubiservices(product_id: u32) -> Arc<UbiServicesAuth> {

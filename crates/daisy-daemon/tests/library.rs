@@ -543,7 +543,7 @@ async fn demux_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(mut
             framed.extend_from_slice(&down);
             // Split across two pushes, like large lists are.
             for chunk in framed.chunks(framed.len() / 2 + 1) {
-                let push = Push { data: Some(DataMessage { connection_id: Some(CONN), data: Some(chunk.to_vec()) }), client_version: None };
+                let push = Push { data: Some(DataMessage { connection_id: Some(CONN), data: Some(chunk.to_vec()) }), client_version: None, connection_closed: None };
                 write_frame(&mut s, &Downstream { response: None, push: Some(push) }.encode_to_vec()).await.unwrap();
             }
         }

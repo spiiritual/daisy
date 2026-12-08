@@ -153,6 +153,10 @@ pub struct OpenConnectionRsp {
 pub struct Push {
     #[prost(message, optional, tag = "1")]
     pub data: Option<DataMessage>,
+    /// `ConnectionClosedPush` (kept raw): demux dropped this connection, e.g. `Connection_MultipleLogin` when another
+    /// connection signed in with the same account.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub connection_closed: Option<Vec<u8>>,
     #[prost(message, optional, tag = "4")]
     pub client_version: Option<ClientVersion>,
 }
@@ -660,7 +664,7 @@ pub fn service_push<M: Message>(conn: u32, m: &M) -> Upstream {
     let mut data = Vec::with_capacity(4 + inner.len());
     data.extend_from_slice(&(inner.len() as u32).to_be_bytes());
     data.extend_from_slice(&inner);
-    Upstream { request: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None }) }
+    Upstream { request: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None, connection_closed: None }) }
 }
 
 /// The next complete u32-BE service frame at the front of `inbox`, if there is one.
@@ -695,9 +699,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         Ok(write_frame(&mut self.stream, &m.encode_to_vec()).await?)
     }
 
+    /// The next demux message. A `ConnectionClosedPush` ends the connection at once (nothing more will be answered).
     async fn next(&mut self) -> Result<Downstream, DmxError> {
         let frame = read_frame(&mut self.stream).await?.ok_or(DmxError::Closed)?;
-        Downstream::decode(frame.as_slice()).map_err(|e| DmxError::Protocol(format!("bad demux frame: {e}")))
+        let down = Downstream::decode(frame.as_slice()).map_err(|e| DmxError::Protocol(format!("bad demux frame: {e}")))?;
+        if let Some(Push { connection_closed: Some(c), .. }) = &down.push {
+            tracing::warn!(detail_len = c.len(), "demux: the server closed this connection (ConnectionClosedPush)");
+            return Err(DmxError::Closed);
+        }
+        Ok(down)
+    }
+
+    /// Whether anything is waiting to be read: on an idle connection, that is demux closing it (a
+    /// `ConnectionClosedPush`, EOF or a reset). Never waits; whatever it reads is dropped with the connection.
+    fn has_pending_input(&mut self) -> bool {
+        use tokio::io::ReadBuf;
+        let mut buf = [0u8; 256];
+        let mut rb = ReadBuf::new(&mut buf);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::Pin::new(&mut self.stream).poll_read(&mut cx, &mut rb).is_ready()
     }
 
     /// Send demux request `id` and return its response, skipping pushes and other responses.
@@ -713,7 +733,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     /// Client version push, then authenticate with the UbiServices ticket (request id 0).
     pub(crate) async fn handshake(&mut self, session: &AccountSession, progress: &Progress) -> Result<(), DmxError> {
-        let version = Push { data: None, client_version: Some(ClientVersion { version: Some(CLIENT_VERSION) }) };
+        let version = Push { data: None, client_version: Some(ClientVersion { version: Some(CLIENT_VERSION) }), connection_closed: None };
         self.send(&Upstream { request: None, push: Some(version) }).await?;
         let auth = AuthenticateReq {
             token: Some(Token { ubi_ticket: Some(session.ticket.clone()) }),
@@ -1255,6 +1275,13 @@ impl WarmDemux {
         let parked = self.parked.lock().await.take();
         let (mut s, since) = parked?;
         if since.elapsed() > WARM_MAX_IDLE || !s.signed_in_as(session) {
+            close_quietly(s).await;
+            return None;
+        }
+        // Demux keeps one live connection per account: another sign-in closes this one with a push nobody reads
+        // while it is parked. Seen now, the fresh connection starts at once instead of after a step timeout.
+        if s.s.has_pending_input() {
+            tracing::info!("demux: the parked connection was closed by the server; using a fresh one");
             close_quietly(s).await;
             return None;
         }

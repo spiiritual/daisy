@@ -271,18 +271,19 @@ impl SessionCache {
     }
 }
 
-/// One Denuvo game token per (profile, product), with the request it answered.
+/// One Denuvo game token per (profile, product), with the secure-DLC flag it was asked with.
 #[derive(Serialize, Deserialize)]
 struct StoredToken {
-    request_sha256: String,
     secure_dlc_enabled: bool,
     saved_at: u64,
     game_token: String,
     ownership_list: Option<String>,
 }
 
-/// Denuvo game tokens (`%LOCALAPPDATA%\daisy\activations\<profile hash>\`), keyed by profile, product, the SHA-256
-/// of Denuvo's request token and the secure-DLC flag.
+/// Denuvo game tokens (`%LOCALAPPDATA%\daisy\activations\<profile hash>\`), keyed by profile, product and the
+/// secure-DLC flag, as the real launcher keys them. Denuvo's request token is fresh every launch (a random nonce), so
+/// it is not part of the key: `GetCachedOrFreshTokenReq` gets the cached token, and a game that rejects it sends
+/// `InvalidateCachedTokenReq` (which removes it, see [`Self::remove`]) and asks again.
 pub struct TokenCache {
     dir: SealedDir,
 }
@@ -296,14 +297,14 @@ impl TokenCache {
         format!("denuvo|{profile_id}|{product_id}")
     }
 
-    /// The token stored for exactly this request, if younger than [`TOKEN_MAX_AGE`] at `now`.
-    pub fn load(&self, profile_id: &str, product_id: u32, request_token: &[u8], secure_dlc: bool, now: SystemTime) -> Option<GameToken> {
+    /// The token stored for (profile, product, secure DLC), if younger than [`TOKEN_MAX_AGE`] at `now`.
+    pub fn load(&self, profile_id: &str, product_id: u32, secure_dlc: bool, now: SystemTime) -> Option<GameToken> {
         let raw = self.dir.sub(profile_id).load(&Self::key(profile_id, product_id))?;
         let t: StoredToken = serde_json::from_slice(&raw).ok()?;
         // Saved "in the future" means the clock moved: not trusted.
         let now = unix(now);
         let fresh = t.saved_at <= now && now - t.saved_at < TOKEN_MAX_AGE.as_secs();
-        if !fresh || t.secure_dlc_enabled != secure_dlc || t.request_sha256 != sha256_hex(request_token) {
+        if !fresh || t.secure_dlc_enabled != secure_dlc {
             return None;
         }
         let b64 = base64::engine::general_purpose::STANDARD;
@@ -316,10 +317,9 @@ impl TokenCache {
         })
     }
 
-    pub fn store(&self, profile_id: &str, product_id: u32, request_token: &[u8], secure_dlc: bool, token: &GameToken, now: SystemTime) {
+    pub fn store(&self, profile_id: &str, product_id: u32, secure_dlc: bool, token: &GameToken, now: SystemTime) {
         let b64 = base64::engine::general_purpose::STANDARD;
         let stored = StoredToken {
-            request_sha256: sha256_hex(request_token),
             secure_dlc_enabled: secure_dlc,
             saved_at: unix(now),
             game_token: b64.encode(&token.game_token),
@@ -415,30 +415,29 @@ mod tests {
     }
 
     #[test]
-    fn tokens_match_the_exact_request_and_can_be_invalidated() {
+    fn tokens_are_kept_per_profile_product_and_secure_dlc_and_can_be_invalidated() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = TokenCache::new(dir(&tmp));
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let token = GameToken { game_token: b"GT".to_vec(), ownership_list: Some(b"OL".to_vec()) };
-        cache.store("prof-1", 3352, b"REQ", false, &token, now);
-        assert_eq!(cache.load("prof-1", 3352, b"REQ", false, now), Some(token.clone()));
-        assert_eq!(cache.load("prof-1", 3352, b"OTHER", false, now), None, "another request token");
-        assert_eq!(cache.load("prof-1", 3352, b"REQ", true, now), None, "secure DLC differs");
-        assert_eq!(cache.load("prof-2", 3352, b"REQ", false, now), None, "another profile");
-        assert_eq!(cache.load("prof-1", 1, b"REQ", false, now), None, "another product");
-        assert_eq!(cache.load("prof-1", 3352, b"REQ", false, now + TOKEN_MAX_AGE), None, "too old");
-        assert_eq!(cache.load("prof-1", 3352, b"REQ", false, now - Duration::from_secs(60)), None, "saved in the future");
+        cache.store("prof-1", 3352, false, &token, now);
+        assert_eq!(cache.load("prof-1", 3352, false, now), Some(token.clone()));
+        assert_eq!(cache.load("prof-1", 3352, true, now), None, "secure DLC differs");
+        assert_eq!(cache.load("prof-2", 3352, false, now), None, "another profile");
+        assert_eq!(cache.load("prof-1", 1, false, now), None, "another product");
+        assert_eq!(cache.load("prof-1", 3352, false, now + TOKEN_MAX_AGE), None, "too old");
+        assert_eq!(cache.load("prof-1", 3352, false, now - Duration::from_secs(60)), None, "saved in the future");
         assert!(cache.remove("prof-1", 3352));
-        assert_eq!(cache.load("prof-1", 3352, b"REQ", false, now), None);
+        assert_eq!(cache.load("prof-1", 3352, false, now), None);
         assert!(!cache.remove("prof-1", 3352));
 
         // Removing an account drops all of its tokens, and only its.
-        cache.store("prof-1", 1, b"REQ", false, &token, now);
-        cache.store("prof-1", 2, b"REQ", false, &token, now);
-        cache.store("prof-2", 1, b"REQ", false, &token, now);
+        cache.store("prof-1", 1, false, &token, now);
+        cache.store("prof-1", 2, false, &token, now);
+        cache.store("prof-2", 1, false, &token, now);
         assert!(cache.remove_profile("prof-1"));
-        assert_eq!((cache.load("prof-1", 1, b"REQ", false, now), cache.load("prof-1", 2, b"REQ", false, now)), (None, None));
-        assert!(cache.load("prof-2", 1, b"REQ", false, now).is_some());
+        assert_eq!((cache.load("prof-1", 1, false, now), cache.load("prof-1", 2, false, now)), (None, None));
+        assert!(cache.load("prof-2", 1, false, now).is_some());
         assert!(!cache.remove_profile("prof-1"));
     }
 

@@ -638,12 +638,15 @@ async fn run_starts_the_game_while_the_sign_in_is_still_running() {
     let mut ipc = connect(&s.names.ipc).await;
     send(&mut ipc, &init_req(UNO, 4242)).await;
     assert!(timeout(Duration::from_millis(200), read_frame(&mut ipc)).await.is_err(), "InitRsp waits for the sign-in");
+    // Friends (a second demux sign-in) wait for the answered InitReq, so they can't drop the Denuvo connection.
+    assert!(timeout(Duration::from_millis(50), s.state.wait_for_game_init()).await.is_err(), "not before InitRsp");
     // ...and is answered the moment it lands.
     let mut session = direct_session("LAUNCHER_TICKET");
     session.game_ticket = Some("UNO_GAME_TICKET".into());
     s.state.set_session(session);
     let init = recv::<IpcRsp>(&mut ipc).await.init.expect("InitRsp");
     assert_eq!((init.ticket.as_str(), init.account.unwrap().profile_id.as_str()), ("UNO_GAME_TICKET", "prof-direct"));
+    timeout(Duration::from_secs(5), s.state.wait_for_game_init()).await.expect("game initialized after InitRsp");
     s.stop.send(true).unwrap();
 
     // A failed sign-in: the waiting InitReq gets an empty account instead of hanging.

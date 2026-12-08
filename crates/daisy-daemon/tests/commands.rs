@@ -390,17 +390,17 @@ fn removing_an_account_clears_its_launch_caches() {
     let token = GameToken { game_token: b"GT".to_vec(), ownership_list: None };
     for p in ["prof-1", "prof-2"] {
         sessions.save(&expiring_in_hours(session(p, "T"), 2));
-        tokens.store(p, 3352, b"REQ", false, &token, now);
+        tokens.store(p, 3352, false, &token, now);
     }
 
     let removed = commands::remove_account(&store, "prof-1", Some(&sessions), Some(&tokens)).unwrap();
     assert_eq!(removed.profile_id, "prof-1");
     assert_eq!(remembered(&secrets, "prof-1"), None);
     assert!(sessions.load("prof-1", now).is_none(), "cached session gone");
-    assert!(tokens.load("prof-1", 3352, b"REQ", false, now).is_none(), "Denuvo tokens gone");
+    assert!(tokens.load("prof-1", 3352, false, now).is_none(), "Denuvo tokens gone");
     // The other account keeps its caches.
     assert!(sessions.load("prof-2", now).is_some());
-    assert!(tokens.load("prof-2", 3352, b"REQ", false, now).is_some());
+    assert!(tokens.load("prof-2", 3352, false, now).is_some());
     // An unknown account changes nothing.
     assert!(commands::remove_account(&store, "nobody", Some(&sessions), Some(&tokens)).is_err());
     assert!(sessions.load("prof-2", now).is_some());

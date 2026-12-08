@@ -39,7 +39,7 @@ async fn send<S: AsyncWrite + Unpin>(s: &mut S, m: Downstream) {
 }
 
 fn data_push(conn: u32, data: Vec<u8>) -> Downstream {
-    Downstream { response: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None }) }
+    Downstream { response: None, push: Some(Push { data: Some(DataMessage { connection_id: Some(conn), data: Some(data) }), client_version: None, connection_closed: None }) }
 }
 
 // ───────────────────────────── the capture, field for field ─────────────────────────────
@@ -129,12 +129,33 @@ struct Script {
     ownership_result: u32,
     /// `denuvo_service` answers without a game token.
     refuse_game_token: bool,
+    /// Demux drops this connection (another sign-in with the account) with a `ConnectionClosedPush`, then goes silent
+    /// without hanging up, as the real server did.
+    kick: Option<Kick>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kick {
+    /// Right after answering the game ticket, while the connection is parked.
+    AfterTicket,
+    /// Instead of answering the Denuvo request.
+    OnDenuvo,
 }
 
 impl Script {
     fn ok() -> Self {
-        Self { denuvo_open_success: 1, ownership_result: 1, refuse_game_token: false }
+        Self { denuvo_open_success: 1, ownership_result: 1, refuse_game_token: false, kick: None }
     }
+}
+
+/// `Downstream {2: Push {2: ConnectionClosedPush {1: 2 (MultipleLogin)}}}`.
+fn connection_closed() -> Downstream {
+    Downstream { response: None, push: Some(Push { data: None, client_version: None, connection_closed: Some(vec![0x08, 0x02]) }) }
+}
+
+/// Read and ignore everything until the client hangs up.
+async fn silent<S: AsyncRead + Unpin>(mut s: S) {
+    while let Ok(Some(_)) = read_frame(&mut s).await {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -204,12 +225,21 @@ async fn peer<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, script: Script, seen:
                 };
                 OwnershipRsp { request_id: req.request_id, ownership_token: Some(t), ..Default::default() }
             };
+            let ticket = rsp.game_ticket.is_some();
             let bytes = be32(&OwnershipDownstream { response: Some(rsp) }.encode_to_vec());
             send(&mut s, data_push(OWNERSHIP_CONN, bytes)).await;
+            if ticket && script.kick == Some(Kick::AfterTicket) {
+                send(&mut s, connection_closed()).await;
+                return silent(s).await;
+            }
         } else {
             assert_eq!(conn, DENUVO_CONN);
             let req = DenuvoUpstream::decode(inner.as_slice()).unwrap().request.unwrap();
             seen.lock().unwrap().sent.push(Sent::Denuvo(req.clone()));
+            if script.kick == Some(Kick::OnDenuvo) {
+                send(&mut s, connection_closed()).await;
+                return silent(s).await;
+            }
             let token = (!script.refuse_game_token).then(|| GAME_TOKEN.to_vec());
             let rsp = DenuvoRsp { request_id: req.request_id, game_token: Some(DenuvoGameTokenRsp { game_token: token }) };
             // Noise first: an ownership message nobody asked for, then the answer split over two pushes, with an
@@ -493,4 +523,44 @@ async fn a_dead_or_foreign_warm_connection_falls_back_to_a_fresh_one() {
     let other = AccountSession { ticket: "OTHER_TICKET".into(), ..session() };
     assert_eq!(DmxDenuvoProvider::warm(demux).game_token(&token_request(other)).await.unwrap().game_token, GAME_TOKEN);
     assert_eq!(*accepts.lock().unwrap(), 2, "a fresh connection for the other sign-in");
+}
+
+/// Demux whose first connection is dropped with a `ConnectionClosedPush` (`kick`); later ones behave.
+async fn kicking_demux(kick: Kick) -> (u16, Arc<Mutex<u32>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(Mutex::new(0u32));
+    let a2 = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let (sock, _) = listener.accept().await.unwrap();
+            let n = {
+                let mut a = a2.lock().unwrap();
+                *a += 1;
+                *a
+            };
+            let script = Script { kick: (n == 1).then_some(kick), ..Script::ok() };
+            tokio::spawn(peer(sock, script, Arc::new(Mutex::new(Seen::default()))));
+        }
+    });
+    (port, accepts)
+}
+
+/// Demux keeps one live connection per account: when another sign-in drops the parked connection, the Denuvo
+/// activation moves to a fresh connection at once instead of waiting out `WARM_STEP_TIMEOUT` on a silent socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_connection_closed_by_demux_falls_back_without_waiting() {
+    use uplay_aux::DenuvoProvider;
+    for kick in [Kick::AfterTicket, Kick::OnDenuvo] {
+        let (port, accepts) = kicking_demux(kick).await;
+        let demux = Arc::new(WarmDemux::new(DmxClient::plaintext_for_tests("127.0.0.1", port)));
+        demux.game_ticket(&session(), &SteamTickets::default(), UNO).await.unwrap();
+        // Let the close push arrive while the connection is parked.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = std::time::Instant::now();
+        let t = DmxDenuvoProvider::warm(demux).game_token(&token_request(session())).await.unwrap();
+        assert_eq!(t.game_token, GAME_TOKEN);
+        assert_eq!(*accepts.lock().unwrap(), 2, "a fresh connection");
+        assert!(started.elapsed() < Duration::from_secs(2), "no step timeout: {:?}", started.elapsed());
+    }
 }

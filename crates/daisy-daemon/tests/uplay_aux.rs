@@ -154,20 +154,21 @@ async fn game_token_is_cached_until_invalidated() {
         assert_eq!(calls[0].session.as_ref().map(|s| s.ticket.as_str()), Some("UBI_TICKET"), "the provider gets the session");
     }
 
-    // Same request: the cached token, no new activation (a second connection shares the cache).
+    // Same profile, product and secure-DLC flag: the cached token, no new activation (a second connection shares the
+    // cache). Denuvo's request token carries a fresh nonce every time, so a different one still gets it.
     let mut dll2 = Dll::connect(&st);
     dll2.init().await;
     assert_eq!(dll2.token(2, b"REQ-A").await.game_token.as_deref(), Some(&b"TOKEN1"[..]));
+    assert_eq!(dll.token(3, b"REQ-B").await.game_token.as_deref(), Some(&b"TOKEN1"[..]));
     assert_eq!(d.token_calls.lock().unwrap().len(), 1);
 
-    // A different request token is a fresh activation.
-    assert_eq!(dll.token(3, b"REQ-B").await.game_token.as_deref(), Some(&b"TOKEN2"[..]));
-
-    // Invalidate: acknowledged with an empty ActivateRsp; the next request activates again.
+    // Invalidate (the game rejected it): acknowledged with an empty ActivateRsp; the next request activates again.
     let a = dll.activate(4, ActivateReq { invalidate_cached_token_req: Some(InvalidateCachedTokenReq {}), ..Default::default() }).await;
     assert_eq!(a, ActivateRsp::default());
-    assert_eq!(dll.token(5, b"REQ-B").await.game_token.as_deref(), Some(&b"TOKEN3"[..]));
-    assert_eq!(d.token_calls.lock().unwrap().len(), 3);
+    assert_eq!(dll.token(5, b"REQ-C").await.game_token.as_deref(), Some(&b"TOKEN2"[..]));
+    let calls = d.token_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].request_token.as_slice(), b"REQ-C", "demux gets the new request token");
 }
 
 #[tokio::test]
@@ -244,7 +245,8 @@ impl daisy_daemon::launch_cache::Sealer for TestSealer {
     }
 }
 
-/// Game tokens survive a relaunch on disk: the next launch answers before its sign-in has finished, without demux;
+/// Game tokens survive a relaunch on disk (keyed by profile, product and secure DLC, not by the per-launch request
+/// token): the next launch answers before its sign-in has finished, without demux;
 /// `InvalidateCachedTokenReq` clears the disk copy too, so the following request goes to demux again.
 #[tokio::test]
 async fn game_tokens_are_kept_on_disk_across_launches_until_invalidated() {
@@ -273,19 +275,23 @@ async fn game_tokens_are_kept_on_disk_across_launches_until_invalidated() {
     );
     let mut dll = Dll::connect(&st);
     dll.init().await;
-    let t = dll.token(2, b"REQ").await;
+    // The game's request token has a new nonce: the stored token is still the one for this profile and product.
+    let t = dll.token(2, b"REQ-NEXT-LAUNCH").await;
     assert_eq!((t.game_token.as_deref(), t.ownership_list.as_deref()), (Some(&b"TOKEN1"[..]), Some(&b"OWN"[..])));
     assert!(denuvo.token_calls.lock().unwrap().is_empty(), "no demux, no wait for the sign-in");
 
     // Invalidated: memory and disk dropped; the next request (once signed in) goes to demux and is stored again.
     let a = dll.activate(3, ActivateReq { invalidate_cached_token_req: Some(InvalidateCachedTokenReq {}), ..Default::default() }).await;
     assert_eq!(a, ActivateRsp::default());
-    assert!(cache().load("prof-1", UNO, b"REQ", true, std::time::SystemTime::now()).is_none(), "disk copy removed");
+    assert!(cache().load("prof-1", UNO, true, std::time::SystemTime::now()).is_none(), "disk copy removed");
     st.set_session(session());
     assert_eq!(dll.token(4, b"REQ").await.game_token.as_deref(), Some(&b"TOKEN1"[..]));
     assert_eq!(denuvo.token_calls.lock().unwrap().len(), 1, "fresh from demux");
-    assert!(cache().load("prof-1", UNO, b"REQ", true, std::time::SystemTime::now()).is_some(), "and stored again");
+    assert!(cache().load("prof-1", UNO, true, std::time::SystemTime::now()).is_some(), "and stored again");
 
-    // A different request token never matches the stored one.
-    assert_eq!(dll.token(5, b"OTHER").await.game_token.as_deref(), Some(&b"TOKEN2"[..]));
+    // Until invalidated again, every request reuses it.
+    assert_eq!(dll.token(5, b"OTHER").await.game_token.as_deref(), Some(&b"TOKEN1"[..]));
+    assert_eq!(denuvo.token_calls.lock().unwrap().len(), 1);
+    // Secure DLC is part of the key.
+    assert!(cache().load("prof-1", UNO, false, std::time::SystemTime::now()).is_none());
 }
