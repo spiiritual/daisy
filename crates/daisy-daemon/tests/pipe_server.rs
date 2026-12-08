@@ -422,6 +422,29 @@ async fn init_sends_and_creates_the_savegame_directory_only_with_a_launcher_dir(
     s.stop.send(true).unwrap();
 }
 
+/// `listen` with several stored accounts: it expects the first, but whichever one demux gave the game ticket signs
+/// in, and the savegame directory follows that account (the Ubisoft launcher's folder holds only some accounts' saves).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_savegame_directory_follows_the_account_that_signed_in() {
+    let ubi = tempfile::tempdir().unwrap();
+    let daisy = tempfile::tempdir().unwrap();
+    let (ubi_dir, daisy_dir) = (ubi.path().to_path_buf(), daisy.path().to_path_buf());
+    let pick: daisy_daemon::handler::LauncherDirFor =
+        Arc::new(move |profile: &str| Some(if profile == "prof-alt" { ubi_dir.clone() } else { daisy_dir.clone() }));
+    let first_guess = daisy.path().to_path_buf();
+    let s = start_custom(SIEGE_PRODUCT_ID, move |st| {
+        st.with_launcher_dir(first_guess).with_launcher_dir_for(pick).with_init_timeout(Duration::from_secs(60)).expect_session("prof-main")
+    });
+    let alt = AccountSession { profile_id: "prof-alt".into(), ticket: "T".into(), game_ticket: Some("G".into()), ..Default::default() };
+    s.state.set_session(alt);
+    let (_ipc, init) = timeout(Duration::from_secs(5), connect_init(&s.names, 1843, 77)).await.unwrap();
+    let want = format!("{}/savegames/prof-alt/1843/", ubi.path().to_string_lossy().replace('\\', "/"));
+    assert_eq!(init.savegames.unwrap().path, want);
+    assert!(ubi.path().join("savegames").join("prof-alt").join("1843").is_dir());
+    assert!(!daisy.path().join("savegames").exists(), "nothing made for the account that didn't sign in");
+    s.stop.send(true).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn game_pipes_still_served_when_the_control_pipe_name_is_taken() {
     use tokio::net::windows::named_pipe::ServerOptions;

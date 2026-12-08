@@ -45,6 +45,9 @@ impl AvatarProvider for StubAvatarProvider {
     }
 }
 
+/// Where a profile's saves go: the launcher directory whose `savegames/` `InitRsp.17` points into.
+pub type LauncherDirFor = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 /// Shared by every pipe connection.
 pub struct AppState {
     auth: Arc<dyn AuthProvider>,
@@ -55,6 +58,9 @@ pub struct AppState {
     init_timeout: Duration,
     /// Saves go under `<dir>/savegames/` (`InitRsp.17`); `None`: no savegame directory is sent.
     launcher_dir: Option<PathBuf>,
+    /// The save root for the profile that signed in, when that depends on which account it is (see
+    /// [`AppState::with_launcher_dir_for`]); takes precedence over `launcher_dir`.
+    launcher_dir_for: Option<LauncherDirFor>,
     session: watch::Sender<Option<AccountSession>>,
     /// A login attempt has finished (successfully or not), so waiters stop early.
     login_done: watch::Sender<bool>,
@@ -133,6 +139,7 @@ impl AppState {
             product_id,
             init_timeout: DEFAULT_INIT_TIMEOUT,
             launcher_dir: None,
+            launcher_dir_for: None,
             session: watch::channel(None).0,
             login_done: watch::channel(false).0,
             preauthenticated: AtomicBool::new(false),
@@ -410,10 +417,20 @@ impl AppState {
         self
     }
 
+    /// Saves under the directory `f` picks for the profile that signs in (`listen` doesn't know which of several
+    /// stored accounts that will be until demux has answered). `f` returning `None` sends no savegame directory.
+    pub fn with_launcher_dir_for(mut self, f: LauncherDirFor) -> Self {
+        self.launcher_dir_for = Some(f);
+        self
+    }
+
     /// `InitRsp.17` for `account_id`, after making sure the directory exists (best effort).
     async fn prepare_savegames(&self, account_id: &str) -> Option<String> {
-        let dir = self.launcher_dir.as_deref()?;
-        let Some(path) = savegame_dir(dir, account_id, self.product_id) else {
+        let dir = match &self.launcher_dir_for {
+            Some(f) => f(account_id)?,
+            None => self.launcher_dir.clone()?,
+        };
+        let Some(path) = savegame_dir(&dir, account_id, self.product_id) else {
             tracing::warn!("InitRsp: no usable account id; sending no savegame directory");
             return None;
         };

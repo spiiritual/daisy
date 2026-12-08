@@ -405,14 +405,16 @@ def real_exec(cmd):
 class LoadsMainLua(unittest.TestCase):
     """Loads main.lua with mocked Millennium modules in a temporary backend folder."""
 
-    def load(self, exec_fn, daisy_cfg=None, plugin_version=None, ffi=True, prepare=None):
+    def load(self, exec_fn, daisy_cfg=None, plugin_version=None, ffi=True, prepare=None, steam_layout=False):
         """main.lua in a temporary backend folder; with `plugin_version`, inside a plugin folder (<tmp>/daisy/backend,
-        <tmp>/daisy/plugin.json at that version). `prepare(lua)` runs before main.lua; the plugin table (on_load,
-        on_unload) is self.plugin."""
+        <tmp>/daisy/plugin.json at that version; with `steam_layout`, <tmp>/Steam/millennium/plugins/daisy, Steam's
+        folder being self.steam_dir). `prepare(lua)` runs before main.lua; the plugin table (on_load, on_unload) is
+        self.plugin."""
         self.tmp = tempfile.TemporaryDirectory()
         bdir = Path(self.tmp.name)
         if plugin_version is not None:
-            self.plugin_dir = bdir / "daisy"
+            self.steam_dir = bdir / "Steam"
+            self.plugin_dir = (self.steam_dir / "millennium" / "plugins" if steam_layout else bdir) / "daisy"
             bdir = self.plugin_dir / "backend"
             bdir.mkdir(parents=True)
             (self.plugin_dir / "plugin.json").write_text(json.dumps({"name": "daisy", "version": plugin_version}), encoding="utf-8")
@@ -570,6 +572,30 @@ def find(sel):
     return next((a for a in load_accounts() if sel in (a["profile_id"], a["display_name"])), None)
 if cmd == "accounts":
     accts = load_accounts()
+    if len(args) >= 3 and args[1] == "prefer":
+        # prefs.json: {"<steam id, or ''>": {"<product id>": "<profile id>"}}; prefer.fail makes a change fail,
+        # prefer.unknown makes it an older daisy-daemon without `accounts prefer`.
+        if os.path.exists(os.path.join(here, "prefer.unknown")):
+            sys.stderr.write("error: unrecognized subcommand 'prefer'\n"); sys.exit(2)
+        rest, sid = args[2:], ""
+        if "--steam-id" in rest:
+            i = rest.index("--steam-id"); sid = rest[i + 1]; del rest[i:i + 2]
+        pf = os.path.join(here, "prefs.json")
+        prefs = json.load(open(pf)) if os.path.exists(pf) else {}
+        mine = prefs.setdefault(sid, {})
+        if rest == ["--list", "--json"]:
+            print(json.dumps({"ok": True, "preferences": [{"product_id": int(k), "profile_id": v} for k, v in mine.items()]})); sys.exit(0)
+        if os.path.exists(os.path.join(here, "prefer.fail")):
+            sys.stderr.write("error: could not save the preference\n"); sys.exit(1)
+        if len(rest) != 2 or not rest[0].isdigit():
+            sys.stderr.write("error: bad arguments\n"); sys.exit(2)
+        if rest[1] == "--clear":
+            mine.pop(rest[0], None)
+        elif find(rest[1]) is None:
+            sys.stderr.write("error: no stored account matches\n"); sys.exit(1)
+        else:
+            mine[rest[0]] = rest[1]
+        json.dump(prefs, open(pf, "w")); print("ok"); sys.exit(0)
     if len(args) >= 3 and args[1] in ("default", "remove"):
         a = find(args[2])
         if a is None:
@@ -981,6 +1007,99 @@ class Jobs(LoadsMainLua):
         g.StartInstall(self.t(product_id=4000, install_dir=str(self.fake_dir / "games" / "Both")))
         time.sleep(1.5)
         self.assertTrue(any(c.startswith("install 4000 --dir") and f"--account {self.P1} --json" in c for c in self.daemon_calls()), self.daemon_calls())
+
+    def prefs(self):
+        p = self.fake_dir / "prefs.json"
+        return json.loads(p.read_text()) if p.exists() else {}
+
+    def test_steam_owned_game_account_goes_to_accounts_prefer(self):
+        sid = "76561198000000001"
+        self.accounts((self.P1, "One", True), (self.P2, "Two", False), (self.P3, "Three", False))
+        self.library({"product_id": 1843, "name": "Siege", "owned": True, "installed": False, "steam_app_id": 359550, "accounts": [self.P1, self.P2]},
+                     {"product_id": 3352, "name": "UNO", "owned": True, "installed": True, "steam_app_id": 470220, "accounts": [self.P3]},
+                     {"product_id": 4000, "name": "No Twin", "owned": True, "installed": False, "accounts": [self.P1, self.P2]})
+        g = self.start()
+        lib = {x["product_id"]: x for x in json.loads(g.GetLibrary())["games"]}
+        # The deduplicated game's metadata: 2+ owners, so who `listen` plays it as (automatic: the default owner).
+        self.assertEqual((lib[1843]["steam_account"], lib[1843].get("steam_account_choice")), (self.P1, None))
+        self.assertNotIn("steam_account", lib[3352], "one owner: no picker")
+        self.assertNotIn("steam_account", lib[4000], "no Steam twin")
+        self.assertEqual(self.daemon_calls().count("accounts prefer --list --json"), 1, "asked once, without a SteamID yet")
+
+        # The frontend's SteamID64: digits only, as a string.
+        for bad in ["", "0", "0123", "7656x", "1" * 21, "18446744073709551616", "1 & calc", "76561198000000001\n", 76561198000000001, None]:
+            r = json.loads(g.SetSteamUser(self.t(steam_id=bad)))
+            self.assertFalse(r["ok"], bad)
+        self.assertEqual(json.loads(g.SetSteamUser(self.t(steam_id="18446744073709551615")))["steam_id"], "18446744073709551615")
+        self.assertEqual(json.loads(g.SetSteamUser(self.t(steam_id=sid)))["steam_id"], sid)
+        self.assertEqual(self.state()["steam_id"], sid)
+
+        # Refused before anything runs: bad ids, an account that doesn't own it or isn't stored.
+        before = len(self.daemon_calls())
+        for args, why in (({"product_id": 1843, "profile_id": "x; calc"}, "That isn't a Ubisoft profile id."),
+                          ({"product_id": 1843, "profile_id": f'{self.P2}"&calc'}, "That isn't a Ubisoft profile id."),
+                          ({"product_id": 1843, "profile_id": "--clear"}, "That isn't a Ubisoft profile id."),
+                          ({"product_id": 1843, "profile_id": self.P3}, "That account doesn't own this game."),
+                          ({"product_id": 1843, "profile_id": "abcdef12-0000-4000-8000-00000000ffff"}, "No stored account has that profile id."),
+                          ({"product_id": "1843 --clear", "profile_id": self.P2}, None), ({"product_id": 0, "profile_id": self.P2}, None),
+                          ({"product_id": 2 ** 31, "profile_id": self.P2}, None), ({"profile_id": self.P2}, None)):
+            r = json.loads(g.SetSteamGameAccount(self.t(**args)))
+            self.assertFalse(r["ok"], args)
+            if why:
+                self.assertEqual(r["error"], why, args)
+        self.assertFalse([c for c in self.daemon_calls()[before:] if "prefer" in c and "--list" not in c])
+
+        r = json.loads(g.SetSteamGameAccount(self.t(product_id=1843, profile_id=self.P2)))
+        self.assertEqual((r["ok"], r["account"], r["account_choice"]), (True, self.P2, self.P2))
+        self.assertIn(f"accounts prefer 1843 {self.P2} --steam-id {sid}", self.daemon_calls())
+        self.assertEqual(self.prefs()[sid], {"1843": self.P2})
+        self.assertEqual(self.state()["products"]["1843"]["steam_account"], self.P2)
+        lib = {x["product_id"]: x for x in json.loads(g.GetLibrary())["games"]}
+        self.assertEqual((lib[1843]["steam_account"], lib[1843]["steam_account_choice"]), (self.P2, self.P2))
+        self.assertIn(f"accounts prefer --list --steam-id {sid} --json", self.daemon_calls())
+
+        # daisy-daemon refuses: an error, and nothing changes here.
+        (self.fake_dir / "prefer.fail").write_text("")
+        r = json.loads(g.SetSteamGameAccount(self.t(product_id=1843, profile_id=self.P1)))
+        self.assertFalse(r["ok"])
+        self.assertIn("daisy-daemon didn't save it", r["error"])
+        self.assertEqual(self.state()["products"]["1843"]["steam_account"], self.P2)
+        (self.fake_dir / "prefer.fail").unlink()
+
+        # Back to automatic.
+        r = json.loads(g.SetSteamGameAccount(self.t(product_id=1843, profile_id="")))
+        self.assertEqual((r["ok"], r["account"], r.get("account_choice")), (True, self.P1, None))
+        self.assertIn(f"accounts prefer 1843 --clear --steam-id {sid}", self.daemon_calls())
+        self.assertEqual(self.prefs()[sid], {})
+
+        # daisy-daemon's list is the truth: a preference saved elsewhere (another Steam session) shows up here.
+        (self.fake_dir / "prefs.json").write_text(json.dumps({**self.prefs(), sid: {"1843": self.P2}}))
+        lib = {x["product_id"]: x for x in json.loads(g.GetLibrary())["games"]}
+        self.assertEqual(lib[1843]["steam_account_choice"], self.P2)
+        self.assertEqual(self.state()["products"]["1843"]["steam_account"], self.P2)
+
+        # Removing the account it names clears the preference, in daisy-daemon too.
+        self.assertTrue(json.loads(g.RemoveAccount(self.t(profile_id=self.P2)))["ok"])
+        self.assertIn(f"accounts prefer 1843 --clear --steam-id {sid}", self.daemon_calls()[-3:])
+        self.assertEqual(self.prefs()[sid], {})
+        self.assertNotIn("steam_account", self.state()["products"]["1843"])
+        lib = {x["product_id"]: x for x in json.loads(g.GetLibrary())["games"]}
+        self.assertNotIn("steam_account", lib[1843], "one owner left: no picker")
+
+    def test_steam_owned_game_with_a_daemon_without_accounts_prefer(self):
+        # An older daisy-daemon (no `accounts prefer`): the picker still shows the automatic choice, saving fails cleanly.
+        self.accounts((self.P1, "One", True), (self.P2, "Two", False))
+        self.library({"product_id": 1843, "name": "Siege", "owned": True, "installed": False, "steam_app_id": 359550, "accounts": [self.P1, self.P2]})
+        (self.fake_dir / "prefer.unknown").write_text("")
+        g = self.start()
+        lib = json.loads(g.GetLibrary())
+        self.assertTrue(lib["ok"])
+        self.assertEqual(lib["games"][0]["steam_account"], self.P1)
+        r = json.loads(g.SetSteamGameAccount(self.t(product_id=1843, profile_id=self.P2)))
+        self.assertFalse(r["ok"])
+        self.assertIn("daisy-daemon didn't save it: error: unrecognized subcommand", r["error"])
+        saved = self.bdir / "data" / "state.json"
+        self.assertFalse(saved.exists() and "steam_account" in saved.read_text(), "nothing saved")
 
     @unittest.skipUnless(os.environ.get("DAISY_DAEMON"), "set DAISY_DAEMON to run against a real daisy-daemon")
     def test_real_daemon_detached_spawn(self):
@@ -1588,6 +1707,113 @@ class RuntimeLua(FakeSpawns):
             self.assertEqual(self.spawned, spawned)
 
 
+# <Steam>\config\loginusers.vdf as Steam writes it (tabs, one user per block), plus what a parser must survive: a
+# comment, an escaped quote, a key in another case, an older MostRecent user and a malformed id.
+LOGINUSERS = """// written by Steam
+"users"
+{
+\t"76561198000000002"
+\t{
+\t\t"AccountName"\t\t"older"
+\t\t"PersonaName"\t\t"Older"
+\t\t"MostRecent"\t\t"1"
+\t\t"Timestamp"\t\t"1700000000"
+\t}
+\t"76561198000000003"
+\t{
+\t\t"AccountName"\t\t"me"
+\t\t"PersonaName"\t\t"Me \\"the\\" {player}"
+\t\t"RememberPassword"\t\t"1"
+\t\t"mostrecent"\t\t"1"
+\t\t"Timestamp"\t\t"1800000000"
+\t}
+\t"76561198000000004"
+\t{
+\t\t"AccountName"\t\t"not recent"
+\t\t"MostRecent"\t\t"0"
+\t\t"Timestamp"\t\t"1900000000"
+\t}
+\t"0765"
+\t{
+\t\t"MostRecent"\t\t"1"
+\t\t"Timestamp"\t\t"2000000000"
+\t}
+}
+"""
+
+
+class SteamUserAndPreferences(unittest.TestCase):
+    """daisy_cli's SteamID64 (loginusers.vdf, --steam-id) and `accounts prefer` helpers."""
+
+    def setUp(self):
+        self.lua = new_lua()
+        self.cli = self.lua.eval('require("daisy_cli")')
+
+    def test_steam_id_validation(self):
+        for good in ("76561198000000003", "1", "18446744073709551615", "9" * 19):
+            self.assertTrue(self.cli.steam_id_ok(good), good)
+        for bad in ("", "0", "0123", "18446744073709551616", "99999999999999999999", "1" * 21, "7656119800000000x",
+                    "1 --stop", "1\n", " 1", "-1", "1.5", 76561198000000003, None, "\u0661\u0662"):
+            self.assertFalse(self.cli.steam_id_ok(bad), bad)
+
+    def test_loginusers_most_recent_user(self):
+        self.assertEqual(self.cli.loginusers_steam_id(LOGINUSERS), "76561198000000003", "MostRecent, newest Timestamp, any key case")
+        one = '"users" { "76561198000000002" { "MostRecent" "1" } "76561198000000004" { "MostRecent" "0" } }'
+        self.assertEqual(self.cli.loginusers_steam_id(one), "76561198000000002", "no Timestamp needed")
+        self.assertEqual(self.cli.loginusers_steam_id('"Users"\r\n{\r\n"5"\r\n{\r\n"MostRecent" "1"\r\n}\r\n}\r\n'), "5")
+        for text in (None, "", "garbage", '"users" { "76561198000000003" { "MostRecent" "1" }', '"users" "x"',
+                     '"users" { "76561198000000003" { "MostRecent" "0" } }', '"users" { "0765" { "MostRecent" "1" } }',
+                     '"users" { "76561198000000003" "1" }', '"other" { "76561198000000003" { "MostRecent" "1" } }',
+                     '"users" { "76561198000000003" { "MostRecent" "1" } } }', '"users" { "a" "b" "c" }',
+                     '"users" ' + "{ " * 40 + "}" * 40):
+            self.assertIsNone(self.cli.loginusers_steam_id(text), text)
+        vdf = lua_to_py(self.cli.parse_vdf(LOGINUSERS))
+        self.assertEqual(vdf["users"]["76561198000000003"]["PersonaName"], 'Me "the" {player}')
+
+    def test_listen_and_setup_get_the_steam_id(self):
+        cli, sid = self.cli, "76561198000000003"
+        self.assertEqual(lua_to_py(cli.listen_args(4242, sid)), ["listen", "--watch-pid", "4242", "--steam-id", sid])
+        for bad in (None, "", "0123", "1 --stop", 76561198000000003, "1" * 21):
+            self.assertEqual(lua_to_py(cli.listen_args(4242, bad)), ["listen", "--watch-pid", "4242"], "left out, never fatal")
+        script = ps_decode(cli.runtime_setup_spawn_command("C:\\b\\r.ps1", "C:\\d.exe", "restore", "C:\\j", "C:\\o", "C:\\e", 4242, sid))
+        self.assertIn(f'"-ListenWatchPid" "4242" "-ListenSteamId" "{sid}"', script)
+        for bad in ("1 & calc", "x", None):
+            script = ps_decode(cli.runtime_setup_spawn_command("C:\\b\\r.ps1", "C:\\d.exe", "restore", "C:\\j", "C:\\o", "C:\\e", 4242, bad))
+            self.assertNotIn("-ListenSteamId", script)
+        script = ps_decode(cli.runtime_setup_spawn_command("C:\\b\\r.ps1", "C:\\d.exe", "restore", "C:\\j", "C:\\o", "C:\\e", None, sid))
+        self.assertNotIn("-ListenSteamId", script, "only with a listener to restart")
+
+    def test_accounts_prefer_arguments(self):
+        cli, sid, p = self.cli, "76561198000000003", "1946d051-30a5-4323-821f-72c3e3b3e528"
+        self.assertEqual(lua_to_py(cli.prefer_args(1843, p, sid)), ["accounts", "prefer", "1843", p, "--steam-id", sid])
+        self.assertEqual(lua_to_py(cli.prefer_args("1843", p)), ["accounts", "prefer", "1843", p])
+        self.assertEqual(lua_to_py(cli.prefer_args(1843, None, sid)), ["accounts", "prefer", "1843", "--clear", "--steam-id", sid])
+        self.assertEqual(lua_to_py(cli.prefer_args(1843, p, "bad id")), ["accounts", "prefer", "1843", p])
+        for bad in (0, -1, 1.5, "1843 --clear", "x", 2 ** 31, None):
+            self.assertRaises(Exception, cli.prefer_args, bad, p, sid)
+        for bad in ("", "--clear", "-x", "a b", "a&b", 'a"b', "p\u00e9", "x" * 65, 42):
+            self.assertRaises(Exception, cli.prefer_args, 1843, bad, sid)
+        self.assertEqual(lua_to_py(cli.prefer_list_args(sid)), ["accounts", "prefer", "--list", "--steam-id", sid, "--json"])
+        self.assertEqual(lua_to_py(cli.prefer_list_args(None)), ["accounts", "prefer", "--list", "--json"])
+
+    def test_accounts_prefer_list_answers(self):
+        p, q = "1946d051-30a5-4323-821f-72c3e3b3e528", "00000000-1111-2222-3333-444444444444"
+        want = {1843: p, 635: q}
+        for data in ([{"product_id": 1843, "profile_id": p}, {"product_id": "635", "profile_id": q}],
+                     {"1843": p, "635": q}, {"1843": {"profile_id": p}, "635": {"profile_id": q}},
+                     {"ok": True, "preferences": [{"product_id": 1843, "profile_id": p}, {"product_id": 635, "profile_id": q}]},
+                     {"ok": True, "steam_id": "76561198000000003", "preferences": {"1843": p, "635": q}}):
+            self.assertEqual(lua_to_py(self.cli.prefer_list(py_to_lua(self.lua, data))), want, data)
+        # Malformed pairs are dropped; an error or a non-table is no answer at all.
+        bad = [{"product_id": 0, "profile_id": p}, {"product_id": 1843, "profile_id": "a b"}, {"product_id": "x", "profile_id": p}, "junk",
+               {"product_id": 635, "profile_id": q}]
+        self.assertEqual(lua_to_py(self.cli.prefer_list(py_to_lua(self.lua, bad))), {635: q})
+        self.assertFalse(lua_to_py(self.cli.prefer_list(py_to_lua(self.lua, {"ok": True, "preferences": []}))))
+        self.assertIsNone(self.cli.prefer_list(py_to_lua(self.lua, {"ok": False, "error": {"message": "x"}})))
+        for data in (None, "x", 3):
+            self.assertIsNone(self.cli.prefer_list(data))
+
+
 class ListenerLua(FakeSpawns):
     """The dormant listener (`daisy-daemon listen`): runs only while Replace Ubisoft Connect is on AND an account is
     signed in; started / stopped on load, unload, the switch and sign-in / remove, never polled. (No FFI here: Steam's
@@ -1601,6 +1827,7 @@ class ListenerLua(FakeSpawns):
         super().setUp()
         self.active, self.accounts, self.steam = False, [], str(self.STEAM_PID)
         self.listening, self.stop_scripts = False, []  # what `listen --status` reports; the stops run
+        self.serving = None  # `listen --status` while listening: None → "dormant", else e.g. "active 720"
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.exe = Path(d.name) / "daisy-daemon.exe"
@@ -1622,7 +1849,7 @@ class ListenerLua(FakeSpawns):
         if "Win32_Process" in script:
             return self.steam + "\r\n" if self.steam else ""
         if cmd.endswith(' listen --status"'):
-            return "2026-12-08T02:54:04Z  INFO daisy_daemon: listen\r\n" + ("dormant" if self.listening else "not running") + "\r\n"
+            return "2026-12-08T02:54:04Z  INFO daisy_daemon: listen\r\n" + ((self.serving or "dormant") if self.listening else "not running") + "\r\n"
         if cmd.endswith(' setup --status --json"'):
             return setup_status_output(self.active)
         if cmd.endswith(' accounts --json"'):
@@ -1631,8 +1858,15 @@ class ListenerLua(FakeSpawns):
             self.accounts.remove(cmd.rstrip('"').split()[-1])
         return ""
 
-    def start(self):
-        lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": str(self.exe)}, plugin_version="0.1.0")
+    def start(self, loginusers=None):
+        """Loads main.lua; `loginusers`: the text of <Steam>\\config\\loginusers.vdf (the plugin then sits in Steam's
+        folder the way Millennium installs it)."""
+        def prepare(lua):
+            if loginusers is not None:
+                (self.steam_dir / "config").mkdir(parents=True)
+                (self.steam_dir / "config" / "loginusers.vdf").write_text(loginusers, encoding="utf-8")
+        lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": str(self.exe)}, plugin_version="0.1.0",
+                                        prepare=prepare, steam_layout=loginusers is not None)
         (bdir / "runtime_setup.ps1").write_text("# stand-in")
         self.mocks = mocks
         return g
@@ -1670,6 +1904,48 @@ class ListenerLua(FakeSpawns):
     @staticmethod
     def ps_path(p):
         return "'" + str(p).replace("'", "''") + "'"
+
+    def test_the_steam_user_goes_to_listen(self):
+        me, other = "76561198000000003", "76561198000000009"
+        self.active, self.accounts = True, [self.P1]
+        g = self.start(loginusers=LOGINUSERS)
+        self.assertEqual(len(self.starts()), 1)
+        self.assertIn(f"-ArgumentList 'listen','--watch-pid','{self.STEAM_PID}','--steam-id','{me}'", self.starts()[0],
+                      "the most recent user in loginusers.vdf")
+        # The frontend reports the same user: nothing to do.
+        r = self.j(g.SetSteamUser(self.lua_table(steam_id=me)))
+        self.assertEqual((r["ok"], r["listener_restarted"]), (True, False))
+        self.assertEqual((len(self.starts()), len(self.stops())), (1, 0))
+        # Another user (Steam switched accounts): the dormant listener starts again for them.
+        r = self.j(g.SetSteamUser(self.lua_table(steam_id=other)))
+        self.assertTrue(r["listener_restarted"])
+        self.assertEqual((len(self.starts()), len(self.stops())), (2, 1))
+        self.assertIn(f"'--steam-id','{other}'", self.starts()[-1])
+        # One serving a game is never stopped under it.
+        self.serving = "active 1843"
+        r = self.j(g.SetSteamUser(self.lua_table(steam_id=me)))
+        self.assertEqual((r["ok"], r["listener_restarted"]), (True, False))
+        self.assertEqual((len(self.starts()), len(self.stops())), (2, 1))
+        self.serving = None
+        # Switching Replace Ubisoft Connect off hands the script the SteamID with the PID (the frontend's, now).
+        self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
+        self.assertIn(f'"-ListenWatchPid" "{self.STEAM_PID}" "-ListenSteamId" "{me}"', self.spawns[-1])
+        # Bad ids are refused and change nothing.
+        for bad in ("", "0", "abc", "1" * 21, "1 --stop", 76561198000000003, None):
+            self.assertFalse(self.j(g.SetSteamUser(self.lua_table(steam_id=bad)))["ok"], bad)
+
+    def test_no_steam_user_means_no_steam_id(self):
+        # No readable loginusers.vdf (missing, malformed, nobody MostRecent) and no frontend: `listen` without --steam-id.
+        for text in (None, '"users" { "76561198000000003" { "MostRecent" "1" }', '"users" { "76561198000000003" { "MostRecent" "0" } }',
+                     '"users" { "0123" { "MostRecent" "1" } }'):
+            with self.subTest(text=text):
+                self.setUp()
+                self.active, self.accounts = True, [self.P1]
+                self.start(loginusers=text)
+                self.assertEqual(len(self.starts()), 1, "never blocked by a missing SteamID")
+                self.assertNotIn("--steam-id", self.starts()[0])
+                self.plugin.on_unload()
+                self.tmp.cleanup()
 
     def test_nothing_without_steam_or_a_status(self):
         self.active, self.accounts, self.steam = True, [self.P1], ""
@@ -1867,13 +2143,13 @@ class RuntimeSetupScript(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_script(self, action, exit_code=0, daemon=None, sleep_ms=0, listen=None):
-        tag = f"{action}-{exit_code}" + (f"-listen{abs(hash(listen))}" if listen else "")
+    def run_script(self, action, exit_code=0, daemon=None, sleep_ms=0, listen=None, steam_id=None):
+        tag = f"{action}-{exit_code}" + (f"-listen{abs(hash((listen, steam_id)))}" if listen else "")
         job = self.dir / "data" / f"runtime-job-{tag}.json"
         args_file = self.dir / f"args-{tag}.txt"
         env = {**os.environ, "DAISY_RUNTIME_SETUP_TEST": "1", "FAKE_DAEMON_ARGS": str(args_file),
                "FAKE_DAEMON_EXIT": str(exit_code), "FAKE_DAEMON_SLEEP_MS": str(sleep_ms)}
-        extra = ["-ListenWatchPid", listen] if listen else []
+        extra = (["-ListenWatchPid", listen] if listen else []) + (["-ListenSteamId", steam_id] if steam_id else [])
         p = subprocess.run(PS + ["-File", str(RUNTIME_SETUP), "-Daemon", str(daemon or self.exe), "-Action", action, "-JobFile", str(job)] + extra,
                            capture_output=True, text=True, timeout=120, env=env)
         self.args_file = args_file
@@ -1907,6 +2183,18 @@ class RuntimeSetupScript(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIsNone(job)
         self.assertIsNone(args)
+
+    def test_the_restarted_listener_keeps_the_steam_id(self):
+        sid = "76561198000000003"
+        p, job, args = self.run_script("restore", exit_code=3, listen="4245", steam_id=sid)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        want = f"listen|--watch-pid|4245|--steam-id|{sid}"
+        self.assertEqual(self.args_after(20, until=want), want)
+        for bad in ("1;calc", "0123", "1" * 21):
+            p, job, args = self.run_script("restore", exit_code=3, listen="4246", steam_id=bad)
+            self.assertNotEqual(p.returncode, 0, bad)
+            self.assertIsNone(job, bad)
+            self.assertIsNone(args, bad)
 
     def test_enable_runs_setup_and_records_the_exit_code(self):
         p, job, args = self.run_script("enable")
@@ -2074,14 +2362,16 @@ class ReleaseServer:
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.api = self.base + API_PATH
 
-    def release(self, version, zip_bytes, sha_text=None, tag=None, zip_url=None, prerelease=False):
+    def release(self, version, zip_bytes, sha_text=None, tag=None, zip_url=None, prerelease=False, name=None):
+        """Publish `version` as the latest release (and at /releases/tags/v<version>), its zip named `name`
+        (default: package.ps1's daisy-v<version>.zip)."""
         import hashlib
-        name = f"daisy-v{version}.zip"
+        name = name or f"daisy-v{version}.zip"
         sha = sha_text if sha_text is not None else f"{hashlib.sha256(zip_bytes).hexdigest()}  {name}\n"
         self.routes[f"/spiiritual/daisy/releases/download/v{version}/{name}"] = (302, {"Location": f"/cdn/{name}"}, b"")
         self.routes[f"/cdn/{name}"] = (200, {"Content-Type": "application/zip"}, zip_bytes)
         self.routes[f"/spiiritual/daisy/releases/download/v{version}/{name}.sha256"] = (200, {}, sha.encode())
-        self.routes[API_PATH] = (200, {"Content-Type": "application/json"}, json.dumps({
+        body = (200, {"Content-Type": "application/json"}, json.dumps({
             "tag_name": tag or f"v{version}", "draft": False, "prerelease": prerelease,
             "assets": [
                 {"name": name, "size": len(zip_bytes),
@@ -2089,6 +2379,8 @@ class ReleaseServer:
                 {"name": name + ".sha256",
                  "browser_download_url": f"{self.base}/spiiritual/daisy/releases/download/v{version}/{name}.sha256"},
             ]}).encode())
+        self.routes[API_PATH] = body
+        self.routes[f"/repos/spiiritual/daisy/releases/tags/v{version}"] = body
 
 
 class SelfUpdateLibrary(unittest.TestCase):
@@ -2487,6 +2779,254 @@ class RestartSteamScript(unittest.TestCase):
             self.assertEqual(missing.returncode, 1)
             self.assertIn("not found", missing.stdout)
             self.assertNotIn("INJECTED", [l.strip() for l in missing.stdout.splitlines()])
+
+
+# ── The public one-liner installer (repo-root install.ps1) ─────────────────────────────────────────────────────────────
+
+INSTALLER = REPO / "install.ps1"
+
+
+def powershell_function(text, name):
+    """The source of PowerShell function `name` in `text` (from `function name` to its matching brace)."""
+    start = text.index(f"function {name}")
+    depth, i = 0, text.index("{", start)
+    while True:
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        if depth == 0:
+            return text[start:i + 1]
+        i += 1
+
+
+class PublicInstaller(unittest.TestCase):
+    """install.ps1 (irm | iex) against a local stand-in for GitHub and a stand-in Steam folder (DAISY_INSTALLER_TEST)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.class_tmp = tempfile.TemporaryDirectory()
+        cls.fake_exe = Path(cls.class_tmp.name) / "fake.exe"
+        compile_cs(FAKE_EXE_CS, cls.fake_exe)  # logs its argv to FAKE_ARGV_LOG; `setup` prints FAKE_SETUP_JSON
+
+    @classmethod
+    def tearDownClass(cls):
+        time.sleep(0.3)
+        cls.class_tmp.cleanup()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.steam = Path(self.tmp.name) / "Steam it's & (x86)"
+        (self.steam / "millennium" / "lib").mkdir(parents=True)
+        (self.steam / "millennium" / "lib" / "millennium.dll").write_bytes(b"")
+        (self.steam / "millennium" / "config").mkdir()
+        self.config = self.steam / "millennium" / "config" / "config.json"
+        self.config.write_text(json.dumps({"general": {"checkForMillenniumUpdates": True},
+                                           "plugins": {"enabledPlugins": ["luatools"]}, "themes": {"activeTheme": "x"}}))
+        self.target = self.steam / "millennium" / "plugins" / "daisy"
+        self.server = ReleaseServer(self)
+        self.procs = []
+
+    def tearDown(self):
+        for p in self.procs:  # only what these tests started
+            p.kill()
+            p.wait()
+        time.sleep(0.2)
+
+    def env(self, **extra):
+        return {**os.environ, "DAISY_INSTALLER_TEST": "1", "DAISY_INSTALLER_TEST_API": self.server.base + "/repos/spiiritual/daisy", **extra}
+
+    def install(self, *args, env=None, steam=None):
+        p = subprocess.run(PS + ["-File", str(INSTALLER), "-SteamDir", str(steam or self.steam), *args],
+                           capture_output=True, text=True, timeout=180, env=env or self.env())
+        return p.returncode, p.stdout + p.stderr
+
+    def enabled(self):
+        return json.loads(self.config.read_text(encoding="utf-8-sig"))["plugins"]["enabledPlugins"]
+
+    def snapshot(self):
+        return {p.relative_to(self.steam).as_posix(): p.read_bytes() for p in self.steam.rglob("*") if p.is_file()}
+
+    def test_fresh_install_with_steam_closed_enables_it(self):
+        self.server.release("0.2.0", release_zip("0.2.0"), name="daisy-v0.2.0-windows-x64.zip")
+        code, out = self.install()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Installed Daisy v0.2.0", out)
+        self.assertIn("SHA256 verified", out)
+        self.assertEqual(json.loads((self.target / "plugin.json").read_text())["version"], "0.2.0")
+        self.assertEqual((self.target / "bin" / "daisy-daemon.exe").read_text(), "NEW DAEMON 0.2.0")
+        self.assertTrue((self.target / ".millennium" / "Dist" / "index.js").exists())
+        cfg = json.loads(self.config.read_text(encoding="utf-8-sig"))
+        self.assertEqual(cfg["plugins"]["enabledPlugins"], ["luatools", "daisy"])
+        self.assertEqual((cfg["general"], cfg["themes"]), ({"checkForMillenniumUpdates": True}, {"activeTheme": "x"}), "the rest is kept")
+        self.assertTrue((self.config.parent / "config.json.daisy-backup").exists())
+        self.assertIn("/cdn/daisy-v0.2.0-windows-x64.zip", self.server.hits, "through the 302, like GitHub's CDN")
+        # Again: a reinstall, still enabled once.
+        code, out = self.install()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Reinstalled Daisy v0.2.0", out)
+        self.assertEqual(self.enabled(), ["luatools", "daisy"])
+
+    def test_upgrade_keeps_the_users_data_and_moves_a_running_daemon_aside(self):
+        import shutil
+        self.server.release("0.1.0", release_zip("0.1.0"))  # package.ps1's asset name works too
+        self.server.release("0.2.0", release_zip("0.2.0"), name="daisy-v0.2.0-windows-x64.zip")
+        code, out = self.install("-Version", "0.1.0")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads((self.target / "plugin.json").read_text())["version"], "0.1.0")
+        user = {"backend/data/state.json": '{"products":{"3352":{"playtime_minutes":42}}}',
+                "backend/data/avatars/p1.txt": "data:image/png;base64,AAAA", "backend/daisy.json": '{"daemon_path":"x"}'}
+        for rel, text in user.items():
+            (self.target / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.target / rel).write_text(text)
+        daemon = self.target / "bin" / "daisy-daemon.exe"
+        shutil.copy(PING, daemon)  # a real .exe, running: it can be renamed, not overwritten
+        self.procs.append(subprocess.Popen([str(daemon), "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL))
+        code, out = self.install()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Updated v0.1.0 -> Daisy v0.2.0", out)
+        self.assertEqual(json.loads((self.target / "plugin.json").read_text())["version"], "0.2.0")
+        self.assertEqual(daemon.read_text(), "NEW DAEMON 0.2.0")
+        self.assertTrue((self.target / "bin" / "daisy-daemon.exe.old").exists(), "the running one, renamed")
+        for rel, text in user.items():
+            self.assertEqual((self.target / rel).read_text(), text, rel)
+        self.assertEqual(self.enabled(), ["luatools", "daisy"])
+
+    def test_a_bad_checksum_installs_nothing(self):
+        self.server.release("0.1.0", release_zip("0.1.0"))
+        self.assertEqual(self.install()[0], 0)
+        (self.target / "backend" / "data").mkdir(parents=True, exist_ok=True)
+        (self.target / "backend" / "data" / "state.json").write_text("{}")
+        before = self.snapshot()
+        for sha in ("0" * 64 + "  daisy-v0.2.0.zip\n", "not a checksum\n", "a" * 64 + "  other.zip\n"):
+            self.server.release("0.2.0", release_zip("0.2.0"), sha_text=sha)
+            code, out = self.install()
+            self.assertEqual(code, 1, out)
+            self.assertTrue(any(s in out for s in ("checksum mismatch", "isn't a SHA256", "is for 'other.zip'")), out)
+            self.assertEqual(self.snapshot(), before, "nothing changed")
+
+    def test_unsafe_zips_and_foreign_urls_install_nothing(self):
+        before = self.snapshot()
+        for extra in ({"../evil.txt": "x"}, {"backend/../../evil.txt": "x"}, {"backend/data/state.json": "{}"},
+                      {"backend/daisy.json": "{}"}, {"bin/CON": "x"}, {"C:/evil.txt": "x"}, {"backend/DAISY~1.JSO": "x"}):
+            self.server.release("0.2.0", release_zip("0.2.0", extra=extra))
+            code, out = self.install()
+            self.assertEqual(code, 1, (extra, out))
+            self.assertIn("unsafe path", out)
+            self.assertEqual(self.snapshot(), before, extra)
+            self.assertFalse((self.steam / "millennium" / "plugins" / "evil.txt").exists())
+        self.server.release("0.2.0", release_zip("0.2.0"), zip_url="https://evil.example/spiiritual/daisy/releases/download/v0.2.0/daisy-v0.2.0.zip")
+        code, out = self.install()
+        self.assertEqual(code, 1)
+        self.assertIn("refusing a release asset", out)
+        self.server.release("0.2.0", release_zip("0.2.0", manifest_version="0.1.9"))
+        code, out = self.install()
+        self.assertIn("isn't Daisy v0.2.0", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_without_millennium_nothing_is_changed(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        for steam, setup in (("no-millennium", lambda s: None), ("empty-millennium", lambda s: (s / "millennium").mkdir())):
+            s = Path(self.tmp.name) / steam
+            s.mkdir()
+            (s / "steam.exe").write_bytes(b"")
+            setup(s)
+            code, out = self.install(steam=s)
+            self.assertEqual(code, 2, out)
+            self.assertIn("https://steambrew.app", out)
+            self.assertFalse((s / "millennium" / "plugins").exists())
+        self.assertEqual(self.server.hits, [], "GitHub isn't even asked")
+
+    def test_with_steam_running_it_says_what_to_click(self):
+        import shutil
+        steam_exe = self.steam / "steam.exe"
+        shutil.copy(self.fake_exe, steam_exe)
+        self.procs.append(subprocess.Popen([str(steam_exe), "run"]))  # this folder's "Steam", running
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        code, out = self.install()
+        self.assertEqual(code, 0, out)
+        self.assertIn("open Steam > Millennium > Plugins, enable Daisy, and reload Steam", out)
+        self.assertIn("Replace Ubisoft Connect ON", out)
+        self.assertEqual(self.enabled(), ["luatools"], "Millennium would overwrite it on exit: left alone")
+        self.assertFalse((self.config.parent / "config.json.daisy-backup").exists())
+        self.config.write_text(json.dumps({"plugins": {"enabledPlugins": ["daisy"]}}))
+        code, out = self.install()
+        self.assertIn("restart Steam to load this version", out)
+
+    def argv_log(self, log):
+        import base64
+        return [[base64.b64decode(x[1:]).decode() for x in line[1:-1].split(",") if x]
+                for line in (log.read_text().splitlines() if log.exists() else [])]
+
+    def test_uninstall_stops_the_listener_and_refuses_while_replace_is_on(self):
+        import shutil
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        self.assertEqual(self.install()[0], 0)
+        shutil.copy(self.fake_exe, self.target / "bin" / "daisy-daemon.exe")
+        log = Path(self.tmp.name) / "argv.log"
+        on = setup_status_output(True, extra_log=False).strip()
+        code, out = self.install("-Uninstall", env=self.env(FAKE_ARGV_LOG=str(log), FAKE_SETUP_JSON=on))
+        self.assertEqual(code, 1, out)
+        self.assertIn("Replace Ubisoft Connect is still ON", out)
+        self.assertTrue(self.target.exists())
+        self.assertEqual(self.argv_log(log), [["setup", "--status", "--json"]], "read-only, and no stop")
+        off = setup_status_output(False).strip()
+        code, out = self.install("-Uninstall", env=self.env(FAKE_ARGV_LOG=str(log), FAKE_SETUP_JSON=off))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.argv_log(log)[1:], [["setup", "--status", "--json"], ["listen", "--stop"]])
+        self.assertEqual(self.enabled(), ["luatools"])
+        code, out = self.install("-Uninstall")
+        self.assertEqual(code, 0)
+        self.assertIn("isn't installed", out)
+        # -Force: removed even while it is on.
+        self.assertEqual(self.install()[0], 0)
+        shutil.copy(self.fake_exe, self.target / "bin" / "daisy-daemon.exe")
+        code, out = self.install("-Uninstall", "-Force", env=self.env(FAKE_ARGV_LOG=str(log), FAKE_SETUP_JSON=on))
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.target.exists())
+
+    def test_piped_to_iex_it_leaves_the_session_alone(self):
+        self.server.release("0.2.0", release_zip("0.2.0"))
+        script = ("$ErrorActionPreference = 'Continue'; Get-Content -Raw -LiteralPath $env:DAISY_INSTALLER_FILE | iex; "
+                  "'still here'; $ErrorActionPreference; [bool](Get-Command Install-Daisy -ErrorAction SilentlyContinue)")
+        env = self.env(DAISY_INSTALLER_TEST_STEAM=str(self.steam), DAISY_INSTALLER_FILE=str(INSTALLER))
+        p = subprocess.run(PS + ["-Command", script], capture_output=True, text=True, timeout=180, env=env)
+        out = p.stdout
+        self.assertIn("Installed Daisy v0.2.0", out, out + p.stderr)
+        self.assertEqual(out.strip().splitlines()[-3:], ["still here", "Continue", "False"], "no exit, nothing leaked")
+        self.assertEqual(self.enabled(), ["luatools", "daisy"])
+        # A failure under iex doesn't close the window either.
+        self.server.release("0.3.0", release_zip("0.3.0"), sha_text="0" * 64 + "\n")
+        p = subprocess.run(PS + ["-Command", script], capture_output=True, text=True, timeout=180, env=env)
+        self.assertIn("checksum mismatch", p.stdout)
+        self.assertEqual(p.stdout.strip().splitlines()[-3:], ["still here", "Continue", "False"])
+
+    def test_versions_and_missing_releases(self):
+        self.server.release("0.1.0", release_zip("0.1.0"))
+        for bad in ("1.2", "01.2.3", "1.2.3-beta", "1.2.3; calc"):
+            code, out = self.install("-Version", bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn("isn't X.Y.Z", out)
+        self.assertEqual(self.server.hits, [])
+        code, out = self.install("-Version", "9.9.9")
+        self.assertEqual(code, 1)
+        self.assertIn("there is no Daisy release v9.9.9", out)
+        self.assertFalse(self.target.exists())
+        code, out = self.install("-Version", "v0.1.0")
+        self.assertEqual(code, 0, out)
+
+    def test_shared_functions_match_the_updater(self):
+        mine, theirs = INSTALLER.read_text(), UPDATER.read_text()
+        for name in ("ConvertTo-DaisyVersion", "Get-DaisyUri", "Test-DaisySameOrigin", "Test-DaisyAssetUrl",
+                     "Test-DaisyRedirectUrl", "Wait-DaisyTask", "Invoke-DaisyGet", "Read-DaisySha256",
+                     "Test-DaisyProtectedPath", "Test-DaisyZipEntryName", "Expand-DaisyZip", "Install-DaisyFiles",
+                     "Remove-DaisyLeftovers", "Get-DaisyProp"):
+            self.assertEqual(powershell_function(mine, name).replace("daisy-installer", "daisy-updater"),
+                             powershell_function(theirs, name), name)
+        hosts = "$RedirectHosts = @('github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com')"
+        self.assertIn(hosts, mine)
+        self.assertIn(hosts, theirs)
+        self.assertIn("$UpdateRepo = 'spiiritual/daisy'", mine)
+        self.assertTrue(all(ord(c) < 128 for c in mine), "ASCII only (Windows PowerShell 5.1 reads BOM-less files as ANSI)")
 
 
 if __name__ == "__main__":

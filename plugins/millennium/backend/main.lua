@@ -352,6 +352,67 @@ local function add_account_arg(cmd, id, ps)
     end
 end
 
+-- ── The Steam user, and the account per Steam-owned game ─────────────────────────────────────────────────────────
+--
+-- A Ubisoft game the user also owns on Steam (Siege: Steam 359550 = Ubisoft 1843) isn't added to the library; Steam
+-- starts it, and daisy-daemon's `listen` signs it in. When 2+ stored accounts own it, the frontend shows the account
+-- picker on Steam's own page, and the choice goes to `accounts prefer` (per Steam user: `--steam-id`).
+
+local frontend_steam_id = nil -- what the frontend reported this session (App.m_CurrentUser.strSteamID)
+
+--- The Steam user's SteamID64, or nil (callers then leave `--steam-id` out): the frontend's, else the most recent
+--- user in <Steam>\config\loginusers.vdf, else the last one the frontend reported.
+local function steam_id()
+    if frontend_steam_id then return frontend_steam_id end
+    local steam = cli.dirname(cli.dirname(cli.dirname(plugin_dir()))) -- <Steam>\millennium\plugins\daisy
+    if steam ~= "" then
+        local id = cli.loginusers_steam_id(read_text(fs.join(steam, "config", "loginusers.vdf")))
+        if id then return id end
+    end
+    local saved = load_state().steam_id
+    return cli.steam_id_ok(saved) and saved or nil
+end
+
+local CMD_OK = "DAISY_EXIT_0"
+
+--- daisy-daemon with `args` (fixed or validated words: no quoting needed); whether it exited 0, and its output.
+local function daemon_ok(args)
+    local exe = daemon_path()
+    if not exe then return false, NO_DAEMON end
+    for _, a in ipairs(args) do
+        if not cli.cmd_arg_ok(a) or a:find("[%s&|<>^]") then return false, "argument not allowed: " .. tostring(a) end
+    end
+    -- (2>&1: daisy-daemon says what went wrong on stderr)
+    local out = capture('"' .. cli.cmd_quote(exe) .. " " .. table.concat(args, " ") .. " 2>&1 && echo " .. CMD_OK .. '"')
+    local at = out:find(CMD_OK, 1, true)
+    if at then return true, out:sub(1, at - 1) end
+    return false, out
+end
+
+--- `accounts prefer --list --json`: { [product_id] = profile_id }, or nil when daisy-daemon can't say.
+local function prefer_list()
+    local data = daemon_json(table.concat(cli.prefer_list_args(steam_id()), " "))
+    return data ~= nil and cli.prefer_list(data) or nil
+end
+
+--- `accounts prefer <id> <profile_id>` (or `--clear` with nil): true, or false and why not.
+local function set_prefer(id, profile_id)
+    local okc, args = pcall(cli.prefer_args, id, profile_id, steam_id())
+    if not okc then return false, tostring(args) end
+    local okd, out = daemon_ok(args)
+    if okd then return true end
+    return false, "daisy-daemon didn't save it: " .. (out:gsub("%s+", " ")):sub(1, 200)
+end
+
+--- How many stored `accounts` own game `g`.
+local function owner_count(g, accounts)
+    local n = 0
+    for _, p in ipairs((g and g.accounts) or {}) do
+        if cli.profile_id_ok(p) and find_account(accounts, p) then n = n + 1 end
+    end
+    return n
+end
+
 -- ── Library and play ─────────────────────────────────────────────────────────────────────────────────────────────
 
 --- Everything the frontend needs to build the library: games, accounts, daemon.
@@ -381,7 +442,48 @@ function GetLibrary()
         g.account = account_for(g, ps, accounts)
         g.account_choice = (ps.account and g.account == ps.account) and ps.account or nil
     end
+    -- Games with a Steam counterpart that 2+ stored accounts own: the account `listen` plays them as when Steam starts
+    -- them (`steam_account`; the frontend's picker on Steam's page). daisy-daemon's `accounts prefer --list` is the
+    -- truth, asked only when there is such a game; state.json's copy stands in when it can't answer.
+    local prefs, dirty = nil, false
+    for _, g in ipairs(games) do
+        if g.steam_app_id and accounts and owner_count(g, accounts) >= 2 then
+            if prefs == nil then prefs = prefer_list() or false end
+            local ps = product_state(g.product_id)
+            if prefs and ps.steam_account ~= prefs[g.product_id] then ps.steam_account, dirty = prefs[g.product_id], true end
+            g.steam_account = account_for(g, { account = ps.steam_account }, accounts)
+            g.steam_account_choice = (ps.steam_account and g.steam_account == ps.steam_account) and ps.steam_account or nil
+        end
+    end
+    if dirty then save_state() end
     return ok({ daemon = exe or "", games = games, accounts = accounts or {}, errors = errors, source = source or "daemon" })
+end
+
+--- The account daisy-daemon's `listen` plays Steam-owned game `product_id` as, for this Steam user
+--- (`accounts prefer`); an empty profile_id goes back to automatic. Returns { account, account_choice }.
+function SetSteamGameAccount(args)
+    local id = product_arg(args)
+    if not id or id > 0x7FFFFFFF then return err("SetSteamGameAccount: missing product_id") end
+    local raw = type(args) == "table" and args.profile_id or nil
+    local accounts, e = list_accounts()
+    if not accounts then return err(e) end
+    local g = cached_game(id)
+    local p = nil
+    if raw ~= nil and raw ~= "" then
+        p = profile_arg(args)
+        if not p then return err("That isn't a Ubisoft profile id.") end
+        if not find_account(accounts, p) then return err("No stored account has that profile id.") end
+        local owns = false
+        for _, o in ipairs((g and g.accounts) or {}) do owns = owns or o == p end
+        if not owns then return err("That account doesn't own this game.") end
+    end
+    local okp, pe = set_prefer(id, p)
+    if not okp then return err(pe) end
+    local ps = product_state(id)
+    ps.steam_account = p
+    save_state()
+    log(("product %d on Steam: plays as %s"):format(id, p or "the automatic choice"))
+    return ok({ account = account_for(g, { account = p }, accounts), account_choice = p })
 end
 
 --- Start `daisy-daemon run <product_id>` detached; returns its PID.
@@ -737,6 +839,7 @@ end
 local runtime_status -- (defined with Replace Ubisoft Connect below)
 local LISTEN_STOP_TIMEOUT_MS = 2000
 local listener_on = false -- this VM started it (or found it running while wanted) and hasn't stopped it since
+local listener_steam_id = nil -- the --steam-id this VM started it with (nil: none, or not started here)
 
 --- steam.exe's PID, or nil. Millennium runs each Lua backend in its own millennium.luavm64.exe, which steam.exe starts:
 --- Steam is an ancestor of this process, not this process. (Looked up once.)
@@ -791,7 +894,9 @@ local function start_listener(why)
         warn("listener: Steam's process wasn't found; not starting it (" .. why .. ")")
         return false
     end
-    listener_on = spawn_exe(("listener, watching Steam pid %d (%s)"):format(sp, why), exe, cli.listen_args(sp)) ~= nil
+    local sid = steam_id() -- (none: `listen` goes without --steam-id)
+    listener_on = spawn_exe(("listener, watching Steam pid %d (%s)"):format(sp, why), exe, cli.listen_args(sp, sid)) ~= nil
+    if listener_on then listener_steam_id = sid end
     return listener_on
 end
 
@@ -823,6 +928,26 @@ local function sync_listener(why, active, accounts)
     if listener_wanted(active, accounts) then return start_listener(why) end
     if listener_on or listener_running() then stop_listener(why) end
     return false
+end
+
+--- The frontend's Steam user (App.m_CurrentUser.strSteamID, a SteamID64 string), so `listen` / `accounts prefer` get
+--- the right `--steam-id` even before loginusers.vdf is written. A dormant listener not started with it (another
+--- user, none, or not started here) starts again with it; one serving a game is left alone.
+function SetSteamUser(args)
+    local id = type(args) == "table" and args.steam_id or nil
+    if not cli.steam_id_ok(id) then return err("SetSteamUser: steam_id must be a SteamID64 (digits)") end
+    frontend_steam_id = id
+    local s = load_state()
+    if s.steam_id ~= id then s.steam_id = id; save_state() end
+    local restarted = false
+    if listener_on and listener_steam_id ~= id then
+        local running, st = listener_running()
+        if not running or st == "dormant" then
+            if running then stop_listener("Steam user " .. id) end
+            restarted = start_listener("Steam user " .. id)
+        end
+    end
+    return ok({ steam_id = id, listener_restarted = restarted })
 end
 
 -- ── Account management ───────────────────────────────────────────────────────────────────────────────────────────
@@ -906,10 +1031,18 @@ function RemoveAccount(args)
     if not accounts then return err(e) end
     local p = profile_arg(args)
     if find_account(accounts, p) then return err("daisy-daemon didn't remove the account: " .. tostring(out):sub(1, 200)) end
+    -- Games set to it go back to automatic, here and (Steam-owned games) in daisy-daemon's `accounts prefer`.
     for _, ps in pairs(load_state().products) do
         if ps.account == p then ps.account = nil end
+        if ps.steam_account == p then ps.steam_account = nil end
     end
     save_state()
+    for id, q in pairs(prefer_list() or {}) do
+        if q == p then
+            local okp, pe = set_prefer(id, nil)
+            if not okp then warn(("RemoveAccount: product %d's Steam account: %s"):format(id, pe)) end
+        end
+    end
     if #accounts == 0 then stop_listener("last account removed") end
     return ok({ accounts = accounts })
 end
@@ -1011,7 +1144,7 @@ function SetRuntimeEnabled(args)
         stop_listener("Replace Ubisoft Connect turned off")
     end
     local p, e = spawn("SetRuntimeEnabled " .. action, cli.runtime_setup_spawn_command, script, exe, action, job,
-        data_path("runtime-setup.log"), data_path("runtime-setup.err"), listen_pid)
+        data_path("runtime-setup.log"), data_path("runtime-setup.err"), listen_pid, listen_pid and steam_id() or nil)
     if not p then
         if not enabled then sync_listener("Replace Ubisoft Connect is still on") end
         return err(e)

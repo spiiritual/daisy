@@ -64,10 +64,11 @@ pub enum Command {
     Help,
 }
 
-/// `listen [--watch-pid <pid>]`, or one control request to a running listener.
+/// `listen [--watch-pid <pid>] [--steam-id <steamid64>]`, or one control request to a running listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListenArgs {
-    Serve { watch_pid: Option<u32> },
+    /// `steam_id`: the Steam account the listener runs for, which picks its own `accounts prefer` preferences.
+    Serve { watch_pid: Option<u32>, steam_id: Option<String> },
     /// `--stop`: during a game, once it is over; `--now`: at once.
     Stop { now: bool },
     Status,
@@ -76,6 +77,7 @@ pub enum ListenArgs {
 
 fn listen_args(mut rest: impl Iterator<Item = String>) -> Result<ListenArgs, UsageError> {
     let (mut watch_pid, mut action, mut account): (Option<u32>, Option<ListenArgs>, Option<String>) = (None, None, None);
+    let mut steam_id = None;
     let mut now = false;
     let once = |action: &Option<ListenArgs>| {
         if action.is_some() {
@@ -94,6 +96,7 @@ fn listen_args(mut rest: impl Iterator<Item = String>) -> Result<ListenArgs, Usa
                 once(&action)?;
                 action = Some(ListenArgs::Stop { now: false });
             }
+            "--steam-id" => steam_id = Some(steam_id_arg(&mut rest)?),
             "--now" => now = true,
             "--status" => {
                 once(&action)?;
@@ -108,6 +111,9 @@ fn listen_args(mut rest: impl Iterator<Item = String>) -> Result<ListenArgs, Usa
             other => return Err(unexpected("listen", other)),
         }
     }
+    if action.is_some() && steam_id.is_some() {
+        return Err(usage("listen: --steam-id only applies when starting the listener"));
+    }
     if now {
         return match action {
             Some(ListenArgs::Stop { .. }) if watch_pid.is_none() && account.is_none() => Ok(ListenArgs::Stop { now: true }),
@@ -116,7 +122,7 @@ fn listen_args(mut rest: impl Iterator<Item = String>) -> Result<ListenArgs, Usa
     }
     match action {
         None if account.is_some() => Err(usage("listen: --account only applies to --prewarm")),
-        None => Ok(ListenArgs::Serve { watch_pid }),
+        None => Ok(ListenArgs::Serve { watch_pid, steam_id }),
         Some(_) if watch_pid.is_some() => Err(usage("listen: --watch-pid only applies when starting the listener")),
         Some(ListenArgs::Prewarm { product_id, .. }) => Ok(ListenArgs::Prewarm { product_id, account }),
         Some(_) if account.is_some() => Err(usage("listen: --account only applies to --prewarm")),
@@ -150,6 +156,49 @@ pub enum AccountsCommand {
     List { json: bool },
     Default(String),
     Remove(String),
+    /// `accounts prefer <product_id> <id_or_name> [--steam-id <steamid64>]`
+    Prefer { product_id: u32, account: String, steam_id: Option<String> },
+    /// `accounts prefer <product_id> --clear [--steam-id <steamid64>]`
+    ClearPreference { product_id: u32, steam_id: Option<String> },
+    /// `accounts prefer --list [--steam-id <steamid64>] [--json]`
+    Preferences { steam_id: Option<String>, json: bool },
+}
+
+/// `--steam-id <steamid64>`, validated (see [`crate::account_choice::parse_steam_id`]).
+fn steam_id_arg(rest: &mut impl Iterator<Item = String>) -> Result<String, UsageError> {
+    let v = value("--steam-id", rest)?;
+    crate::account_choice::parse_steam_id(&v).map_err(|e| usage(format!("--steam-id: {e}")))
+}
+
+/// `accounts prefer …` after the word `prefer`.
+fn prefer_args(mut rest: impl Iterator<Item = String>, json: bool) -> Result<AccountsCommand, UsageError> {
+    let (mut product, mut account, mut steam_id, mut clear, mut list) = (None, None, None, false, false);
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--steam-id" => steam_id = Some(steam_id_arg(&mut rest)?),
+            "--clear" => clear = true,
+            "--list" => list = true,
+            p if product.is_none() && !list && !p.starts_with('-') => product = Some(product_id("accounts prefer", p)?),
+            p if product.is_some() && account.is_none() && !p.starts_with('-') => account = Some(p.to_owned()),
+            other => return Err(unexpected("accounts prefer", other)),
+        }
+    }
+    if list {
+        return match (product, account, clear) {
+            (None, None, false) => Ok(AccountsCommand::Preferences { steam_id, json }),
+            _ => Err(usage("accounts prefer --list takes only --steam-id and --json")),
+        };
+    }
+    if json {
+        return Err(usage("--json only applies to `accounts list` and `accounts prefer --list`"));
+    }
+    let product_id = need_product("accounts prefer", product)?;
+    match (account, clear) {
+        (Some(account), false) => Ok(AccountsCommand::Prefer { product_id, account, steam_id }),
+        (None, true) => Ok(AccountsCommand::ClearPreference { product_id, steam_id }),
+        (Some(_), true) => Err(usage("accounts prefer: an account or --clear, not both")),
+        (None, false) => Err(usage("accounts prefer: which account? (or --clear)")),
+    }
 }
 
 /// `run <product_id> [--account <id_or_name>] [--exe <path>] [--bind-stub-pipes] [-- <game args>…]`
@@ -199,7 +248,15 @@ Direct use:
   daisy-daemon login --cli [--email <email>]    sign in at the prompt instead (password and 2FA code are asked for)
   daisy-daemon accounts [list] [--json]         list stored accounts (* = default)
   daisy-daemon accounts default <id_or_name>    make an account the default
-  daisy-daemon accounts remove <id_or_name>     forget an account and its saved sign-in
+  daisy-daemon accounts remove <id_or_name>     forget an account and its saved sign-in (and its game preferences)
+  daisy-daemon accounts prefer <product_id> <id_or_name> [--steam-id <steamid64>]
+                                                sign this game in with that account (when a game connects to the
+                                                listener); --steam-id: only for that Steam account
+  daisy-daemon accounts prefer <product_id> --clear [--steam-id <steamid64>]
+                                                forget that preference
+  daisy-daemon accounts prefer --list [--steam-id <steamid64>] [--json]
+                                                list the preferences (with --steam-id: that Steam account's and the
+                                                ones for every Steam account)
   daisy-daemon games [--json]                   list installed Ubisoft games
   daisy-daemon library [--account <id_or_name>] [--install <product_id>=<dir>]... [--json]
                                                 list the games the stored accounts own (signs in; asks demux),
@@ -223,11 +280,15 @@ Direct use:
   --json on install/update/uninstall prints one event per line (NDJSON) for the Millennium plugin
 
 Dormant listener (games started from Steam or a shortcut skip UbisoftGameLauncher/upc):
-  daisy-daemon listen [--watch-pid <pid>]       hold the launcher pipes, idle (no network, no timers, no daisy-app)
-                                                until a game connects; then sign in and serve it, and go back to
-                                                idle once it has exited. One per Windows session (exits 0 if one
-                                                is already running). --watch-pid: stop when that process exits
-                                                (after the current game, if one is running)
+  daisy-daemon listen [--watch-pid <pid>] [--steam-id <steamid64>]
+                                                hold the launcher pipes, idle (no network, no timers, no disk, no
+                                                daisy-app) until a game connects; then sign in and serve it, and go
+                                                back to idle once it has exited. One per Windows session (exits 0 if
+                                                one is already running). --watch-pid: stop when that process exits
+                                                (after the current game, if one is running). The account: the
+                                                game's `accounts prefer` (--steam-id's own first), else the default
+                                                if it owns the game, else another stored account that owns it; an
+                                                account demux gives no game ticket hands over to the next
   daisy-daemon listen --stop [--now]            stop the running listener (exit 0 even if none is running); during a
                                                 game it stops once the game is over, unless --now
   daisy-daemon listen --status                  print dormant | active <product_id> | paused <pid> | not running
@@ -356,6 +417,7 @@ impl Command {
                     None | Some("list") => AccountsCommand::List { json },
                     Some("default") => AccountsCommand::Default(value("accounts default", &mut rest)?),
                     Some("remove") => AccountsCommand::Remove(value("accounts remove", &mut rest)?),
+                    Some("prefer") => return prefer_args(rest, json).map(Command::Accounts),
                     Some(other) => return Err(usage(format!("accounts: unknown action {other:?}"))),
                 };
                 if json && !matches!(cmd, AccountsCommand::List { .. }) {
@@ -552,8 +614,15 @@ mod tests {
 
     #[test]
     fn listen_args() {
-        assert_eq!(parse(&["listen"]).unwrap(), Command::Listen(ListenArgs::Serve { watch_pid: None }));
-        assert_eq!(parse(&["listen", "--watch-pid", "4242"]).unwrap(), Command::Listen(ListenArgs::Serve { watch_pid: Some(4242) }));
+        assert_eq!(parse(&["listen"]).unwrap(), Command::Listen(ListenArgs::Serve { watch_pid: None, steam_id: None }));
+        assert_eq!(
+            parse(&["listen", "--watch-pid", "4242"]).unwrap(),
+            Command::Listen(ListenArgs::Serve { watch_pid: Some(4242), steam_id: None })
+        );
+        assert_eq!(
+            parse(&["listen", "--steam-id", "76561198000000001", "--watch-pid", "4242"]).unwrap(),
+            Command::Listen(ListenArgs::Serve { watch_pid: Some(4242), steam_id: Some("76561198000000001".into()) })
+        );
         assert_eq!(parse(&["listen", "--stop"]).unwrap(), Command::Listen(ListenArgs::Stop { now: false }));
         assert_eq!(parse(&["listen", "--stop", "--now"]).unwrap(), Command::Listen(ListenArgs::Stop { now: true }));
         assert_eq!(parse(&["listen", "--now", "--stop"]).unwrap(), Command::Listen(ListenArgs::Stop { now: true }));
@@ -580,6 +649,59 @@ mod tests {
             &["listen", "--prewarm"],
             &["listen", "--prewarm", "siege"],
             &["listen", "1843"],
+            &["listen", "--steam-id"],
+            &["listen", "--steam-id", "STEAM_0:1:1"],
+            &["listen", "--steam-id", "7656119800000000x"],
+            &["listen", "--steam-id", "0"],
+            &["listen", "--steam-id", "123456789012345678901"],
+            &["listen", "--status", "--steam-id", "76561198000000001"],
+            &["listen", "--prewarm", "1843", "--steam-id", "76561198000000001"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn accounts_prefer_args() {
+        let steam = Some("76561198000000001".to_string());
+        assert_eq!(
+            parse(&["accounts", "prefer", "1843", "p-alt"]).unwrap(),
+            Command::Accounts(AccountsCommand::Prefer { product_id: 1843, account: "p-alt".into(), steam_id: None })
+        );
+        assert_eq!(
+            parse(&["accounts", "prefer", "1843", "Alt Name", "--steam-id", "76561198000000001"]).unwrap(),
+            Command::Accounts(AccountsCommand::Prefer { product_id: 1843, account: "Alt Name".into(), steam_id: steam.clone() })
+        );
+        assert_eq!(
+            parse(&["accounts", "prefer", "--steam-id", "076561198000000001", "1843", "--clear"]).unwrap(),
+            Command::Accounts(AccountsCommand::ClearPreference { product_id: 1843, steam_id: steam.clone() }),
+            "leading zeros dropped"
+        );
+        assert_eq!(
+            parse(&["accounts", "prefer", "1843", "--clear"]).unwrap(),
+            Command::Accounts(AccountsCommand::ClearPreference { product_id: 1843, steam_id: None })
+        );
+        assert_eq!(
+            parse(&["accounts", "prefer", "--list", "--json"]).unwrap(),
+            Command::Accounts(AccountsCommand::Preferences { steam_id: None, json: true })
+        );
+        assert_eq!(
+            parse(&["accounts", "--json", "prefer", "--list", "--steam-id", "76561198000000001"]).unwrap(),
+            Command::Accounts(AccountsCommand::Preferences { steam_id: steam, json: true })
+        );
+        for bad in [
+            &["accounts", "prefer"][..],
+            &["accounts", "prefer", "1843"],
+            &["accounts", "prefer", "siege", "p-alt"],
+            &["accounts", "prefer", "1843", "p-alt", "extra"],
+            &["accounts", "prefer", "1843", "p-alt", "--clear"],
+            &["accounts", "prefer", "1843", "p-alt", "--json"],
+            &["accounts", "prefer", "1843", "--list"],
+            &["accounts", "prefer", "--list", "--clear"],
+            &["accounts", "prefer", "1843", "p-alt", "--steam-id"],
+            &["accounts", "prefer", "1843", "p-alt", "--steam-id", "abc"],
+            &["accounts", "prefer", "1843", "--clear", "--steam-id", "-5"],
+            &["accounts", "prefer", "--list", "--steam-id", "0"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

@@ -456,6 +456,19 @@ impl OwnedGame {
 }
 
 impl OwnedGames {
+    /// Whether the list marks `product_id` as owned (`owned: 1`).
+    pub fn owns(&self, product_id: u32) -> bool {
+        self.games.iter().any(|g| g.product_id == Some(product_id) && g.owned == Some(1))
+    }
+
+    /// Every product the list marks as owned, sorted, without duplicates.
+    pub fn owned_product_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.games.iter().filter(|g| g.owned == Some(1)).filter_map(|g| g.product_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// `None` (logged) if the list doesn't decode.
     pub fn decode_lenient(raw: &[u8]) -> Option<Self> {
         Self::decode(raw)
@@ -549,6 +562,8 @@ pub enum DmxError {
     OpenRejected { service: &'static str, success: Option<u32> },
     /// The ticket request was answered without `result: 1` and a ticket.
     TicketRefused { result: Option<u32> },
+    /// The ticket was refused and the account's owned-products list (`InitializeRsp`) doesn't own the product.
+    NotOwned { product_id: u32, result: Option<u32> },
     /// `GetOwnershipToken` was answered without `result: 1` and a token.
     OwnershipTokenRefused { result: Option<u32> },
     /// `denuvo_service` answered without a game token.
@@ -566,6 +581,9 @@ impl fmt::Display for DmxError {
             DmxError::AuthRejected(s) => write!(f, "demux rejected authentication (success = {s:?})"),
             DmxError::OpenRejected { service, success } => write!(f, "demux refused to open {service} (success = {success:?})"),
             DmxError::TicketRefused { result } => write!(f, "{OWNERSHIP_SERVICE} refused the game ticket (result = {result:?})"),
+            DmxError::NotOwned { product_id, result } => {
+                write!(f, "the account does not own product {product_id} ({OWNERSHIP_SERVICE} refused the game ticket, result = {result:?})")
+            }
             DmxError::OwnershipTokenRefused { result } => {
                 write!(f, "{OWNERSHIP_SERVICE} refused the ownership token (result = {result:?})")
             }
@@ -576,6 +594,22 @@ impl fmt::Display for DmxError {
 }
 
 impl std::error::Error for DmxError {}
+
+impl DmxError {
+    /// Demux's own answer that this account gets no game ticket for the product (not owned, or refused): another
+    /// account may well get one. Connection trouble and timeouts are not this.
+    pub fn is_not_owned(&self) -> bool {
+        matches!(self, DmxError::NotOwned { .. } | DmxError::TicketRefused { .. })
+    }
+
+    /// A refused ticket becomes [`DmxError::NotOwned`] when `owned` (the account's decoded list) doesn't own `product_id`.
+    fn refused_for(self, owned: Option<&OwnedGames>, product_id: u32) -> Self {
+        match self {
+            DmxError::TicketRefused { result } if owned.is_some_and(|o| !o.owns(product_id)) => DmxError::NotOwned { product_id, result },
+            e => e,
+        }
+    }
+}
 
 impl From<std::io::Error> for DmxError {
     fn from(e: std::io::Error) -> Self {
@@ -944,9 +978,10 @@ where
     let conn = s.open(1, OWNERSHIP_SERVICE, step::OPEN, progress).await?;
     // The ids below are the real launcher's: 1 = Initialize, 2 = Steam proof, 3 = game ticket.
     let init = s.initialize(conn, 1, progress).await?;
-    let app_id = init.owned_games.as_deref().and_then(OwnedGames::decode_lenient).and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
+    let owned = init.owned_games.as_deref().and_then(OwnedGames::decode_lenient);
+    let app_id = owned.as_ref().and_then(|g| g.app_id(product_id)).map(|(id, _)| id);
     s.steam_proof(conn, 2, session, steam, progress).await?;
-    s.game_ticket(conn, 3, session, product_id, app_id, progress).await
+    s.game_ticket(conn, 3, session, product_id, app_id, progress).await.map_err(|e| e.refused_for(owned.as_ref(), product_id))
 }
 
 /// Run the demux exchange up to `InitializeRsp` on an already-connected (TLS) stream and return the account's owned
@@ -1170,7 +1205,15 @@ impl DmxSession {
             within(self.timeout, &self.progress, self.s.steam_proof(conn, id, &self.account, steam, &self.progress)).await?;
         }
         let (conn, id) = self.ownership_req().await?;
-        within(self.timeout, &self.progress, self.s.game_ticket(conn, id, &self.account, product_id, app_id, &self.progress)).await
+        let r = within(self.timeout, &self.progress, self.s.game_ticket(conn, id, &self.account, product_id, app_id, &self.progress)).await;
+        r.map_err(|e| e.refused_for(self.ownership.as_ref().and_then(|o| o.owned.as_ref()), product_id))
+    }
+
+    /// The products the account owns, from `ownership_service`'s `InitializeRsp` if it has been initialized and its
+    /// list decoded (no network).
+    pub fn owned_product_ids(&self) -> Option<Vec<u32>> {
+        let o = self.ownership.as_ref().filter(|o| o.init_result == Some(1))?;
+        o.owned.as_ref().map(OwnedGames::owned_product_ids)
     }
 
     /// Denuvo's game token for `request_token`: an ownership token, then `denuvo_service` (opened once).
@@ -1251,11 +1294,21 @@ pub const WARM_STEP_TIMEOUT: Duration = Duration::from_secs(4);
 pub struct WarmDemux {
     client: DmxClient,
     parked: tokio::sync::Mutex<Option<(DmxSession, std::time::Instant)>>,
+    observer: Option<OwnershipObserver>,
 }
+
+/// Told an account's owned products (profile id, sorted product ids) whenever a game-ticket exchange has read them.
+pub type OwnershipObserver = Arc<dyn Fn(&str, &[u32]) + Send + Sync>;
 
 impl WarmDemux {
     pub fn new(client: DmxClient) -> Self {
-        Self { client, parked: tokio::sync::Mutex::new(None) }
+        Self { client, parked: tokio::sync::Mutex::new(None), observer: None }
+    }
+
+    /// Report each signed-in account's owned products to `f` (once per game-ticket exchange, ticket or not).
+    pub fn with_ownership_observer(mut self, f: OwnershipObserver) -> Self {
+        self.observer = Some(f);
+        self
     }
 
     pub fn client(&self) -> &DmxClient {
@@ -1326,6 +1379,9 @@ impl GameTicketProvider for WarmDemux {
         let r = tokio::time::timeout_at(deadline, s.game_ticket(steam, product_id))
             .await
             .unwrap_or_else(|_| Err(DmxError::TimedOut(s.progress.last())));
+        if let (Some(observe), Some(owned)) = (&self.observer, s.owned_product_ids()) {
+            observe(&session.profile_id, &owned);
+        }
         match r {
             Ok(_) => self.park(s).await,
             Err(_) => close_quietly(s).await,
@@ -1365,6 +1421,7 @@ pub fn activation_error(e: &DmxError) -> ActivationError {
         DmxError::Io(_) | DmxError::Closed => ErrorType::NoOnlineConnection,
         DmxError::TimedOut(_) => ErrorType::Timeout,
         DmxError::OwnershipTokenRefused { .. } => ErrorType::NoOwnership,
+        DmxError::NotOwned { .. } => ErrorType::NoOwnership,
         DmxError::GameTokenRefused | DmxError::TicketRefused { .. } => ErrorType::ActivationFailed,
         DmxError::AuthRejected(_) | DmxError::OpenRejected { .. } | DmxError::Protocol(_) => ErrorType::InternalServerError,
     };
@@ -1485,6 +1542,28 @@ mod tests {
         assert_eq!(games.app_id(3352), Some((APP.to_owned(), AppIdSource::Configuration)));
         assert_eq!(games.app_id(1843), Some((OTHER.to_owned(), AppIdSource::Configuration)));
         assert_eq!(games.app_id(9999), None, "not owned");
+    }
+
+    #[test]
+    fn a_refused_ticket_for_a_product_the_list_doesnt_own_is_not_owned() {
+        let game = |id: u32, owned: Option<u32>| OwnedGame { product_id: Some(id), owned, ..Default::default() };
+        let list = OwnedGames { games: vec![game(3352, Some(1)), game(635, Some(1)), game(1843, Some(0)), game(720, None), game(3352, Some(1))] };
+        assert!(list.owns(3352) && !list.owns(1843) && !list.owns(720) && !list.owns(9999));
+        assert_eq!(list.owned_product_ids(), [635, 3352], "sorted, once each, owned only");
+
+        let refused = || DmxError::TicketRefused { result: Some(2) };
+        assert!(matches!(refused().refused_for(Some(&list), 1843), DmxError::NotOwned { product_id: 1843, result: Some(2) }));
+        // Owned per the list (or no list to tell): stays a plain refusal.
+        assert!(matches!(refused().refused_for(Some(&list), 3352), DmxError::TicketRefused { .. }));
+        assert!(matches!(refused().refused_for(None, 1843), DmxError::TicketRefused { .. }));
+        // Other failures are never "not owned".
+        assert!(matches!(DmxError::Closed.refused_for(Some(&list), 1843), DmxError::Closed));
+        for e in [DmxError::NotOwned { product_id: 1, result: None }, refused()] {
+            assert!(e.is_not_owned(), "{e}");
+        }
+        for e in [DmxError::Closed, DmxError::TimedOut(step::TCP), DmxError::AuthRejected(Some(0)), DmxError::GameTokenRefused] {
+            assert!(!e.is_not_owned(), "{e}");
+        }
     }
 
     #[test]

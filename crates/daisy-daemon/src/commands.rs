@@ -5,6 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use crate::account_choice::{AccountPrefs, OwnershipCache, Preference};
 use crate::accounts::{AccountError, AccountStore, SecretStore, StoredAccount};
 use crate::auth::{AccountSession, AuthError, DirectAuth, DirectLogin, LoginStep, SteamTickets};
 use crate::cli::RunArgs;
@@ -304,6 +305,7 @@ pub struct LibraryReport {
 
 /// `library`: each stored account's (or just `--account`'s) playable owned games merged with the installed ones. A
 /// failing account goes to `errors`; accounts are signed in one after another so rotated tickets are saved in turn.
+/// What each account owns is also kept in `ownership` (which account `listen` signs a game in with).
 pub async fn library<S: SecretStore>(
     store: &AccountStore<S>,
     auth: &dyn DirectAuth,
@@ -311,6 +313,7 @@ pub async fn library<S: SecretStore>(
     registry: &dyn InstallRegistry,
     account: Option<&str>,
     extra_installs: &[(u32, std::path::PathBuf)],
+    ownership: Option<&OwnershipCache>,
 ) -> Result<LibraryReport, CommandError> {
     let mut installed = games::discover(registry)?;
     // `--install <id>=<dir>`: taken only if the folder holds that product's `uplay_install.state`.
@@ -347,7 +350,12 @@ pub async fn library<S: SecretStore>(
             }
         };
         match provider.owned_games(&session).await {
-            Ok(list) => owned.push((acct, list)),
+            Ok(list) => {
+                if let Some(Err(e)) = ownership.map(|c| c.record(&acct.profile_id, &list.owned_product_ids())) {
+                    tracing::warn!(error = %e, "library: cannot update the account ownership cache");
+                }
+                owned.push((acct, list))
+            }
             Err(e) => {
                 tracing::warn!(account = %acct.profile_id, error = %e, "library: cannot read owned games; skipping the account");
                 errors.push(fail(e.to_string()));
@@ -432,18 +440,90 @@ pub fn resolve_run<S: SecretStore>(args: &RunArgs, store: &AccountStore<S>, regi
     Ok(RunTarget { account, product_id: args.product_id, executable, working_dir, install_dir, game_args: args.game_args.clone() })
 }
 
-/// `accounts remove`: forget the account and its remember-me ticket, plus its cached session and Denuvo tokens.
-pub fn remove_account<S: SecretStore>(
-    store: &AccountStore<S>,
-    selector: &str,
-    sessions: Option<&SessionCache>,
-    tokens: Option<&crate::launch_cache::TokenCache>,
-) -> Result<StoredAccount, CommandError> {
+/// The per-account files besides the index that `accounts remove` cleans up.
+#[derive(Default, Clone, Copy)]
+pub struct AccountCaches<'a> {
+    pub sessions: Option<&'a SessionCache>,
+    pub tokens: Option<&'a crate::launch_cache::TokenCache>,
+    pub prefs: Option<&'a AccountPrefs>,
+    pub ownership: Option<&'a OwnershipCache>,
+}
+
+/// `accounts remove`: forget the account and its remember-me ticket, plus its cached session, Denuvo tokens, the
+/// game preferences naming it and what it was known to own. The account is gone even if a cache can't be cleaned
+/// (logged).
+pub fn remove_account<S: SecretStore>(store: &AccountStore<S>, selector: &str, caches: AccountCaches<'_>) -> Result<StoredAccount, CommandError> {
     let account = store.remove(selector)?;
-    let session = sessions.is_some_and(|c| c.clear(&account.profile_id));
-    let activations = tokens.is_some_and(|c| c.remove_profile(&account.profile_id));
-    tracing::info!(session, activations, "accounts remove: cleared the account's launch caches");
+    let id = &account.profile_id;
+    let session = caches.sessions.is_some_and(|c| c.clear(id));
+    let activations = caches.tokens.is_some_and(|c| c.remove_profile(id));
+    let preferences = caches.prefs.map_or(0, |p| {
+        p.prune_profile(id).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "accounts remove: cannot update the game preferences");
+            0
+        })
+    });
+    let ownership = caches.ownership.is_some_and(|o| {
+        o.prune_profile(id).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "accounts remove: cannot update the ownership cache");
+            false
+        })
+    });
+    tracing::info!(session, activations, preferences, ownership, "accounts remove: cleared the account's caches");
     Ok(account)
+}
+
+/// `accounts prefer <product_id> <account>`: sign `product_id` in with `selector`'s account (for `steam_id` only, if
+/// given). The account must be stored; the preference keeps its profile id.
+pub fn prefer_account<S: SecretStore>(
+    store: &AccountStore<S>,
+    prefs: &AccountPrefs,
+    product_id: u32,
+    selector: &str,
+    steam_id: Option<&str>,
+) -> Result<StoredAccount, CommandError> {
+    let account = store.resolve(Some(selector))?;
+    prefs.set(product_id, steam_id, &account.profile_id)?;
+    Ok(account)
+}
+
+/// `accounts prefer --list [--steam-id <id>] --json`: the preferences (those that apply to `steam_id`: its own and
+/// the ones for every Steam account), each with its account's names when it is still stored.
+pub fn prefs_json(prefs: &[Preference], accounts: &[StoredAccount], steam_id: Option<&str>) -> serde_json::Value {
+    let applies = |p: &&Preference| steam_id.is_none() || p.steam_id.is_none() || p.steam_id.as_deref() == steam_id;
+    serde_json::Value::Array(
+        prefs
+            .iter()
+            .filter(applies)
+            .map(|p| {
+                let a = accounts.iter().find(|a| a.profile_id == p.profile_id);
+                serde_json::json!({
+                    "product_id": p.product_id,
+                    "steam_id": p.steam_id,
+                    "profile_id": p.profile_id,
+                    "display_name": a.map(|a| a.display_name.as_str()),
+                    "username": a.map(|a| a.username.as_str()),
+                    "stored": a.is_some(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `accounts prefer --list`: one line per preference.
+pub fn format_prefs(prefs: &[Preference], accounts: &[StoredAccount], steam_id: Option<&str>) -> String {
+    let rows = prefs_json(prefs, accounts, steam_id);
+    let rows = rows.as_array().map(Vec::as_slice).unwrap_or_default();
+    if rows.is_empty() {
+        return "No game account preferences. Set one with `daisy-daemon accounts prefer <product_id> <account>`.\n".into();
+    }
+    rows.iter()
+        .map(|r| {
+            let steam = r["steam_id"].as_str().map_or_else(|| "any Steam account".to_string(), |s| format!("Steam {s}"));
+            let name = r["display_name"].as_str().unwrap_or("(account no longer stored)");
+            format!("{:>6}  {:<26} {:<24} {}\n", r["product_id"], steam, name, r["profile_id"].as_str().unwrap_or_default())
+        })
+        .collect()
 }
 
 /// Where `run`'s session came from.
@@ -480,16 +560,32 @@ pub async fn authenticate_run<S: SecretStore>(
     game_tickets: Option<&dyn GameTicketProvider>,
     cache: Option<&SessionCache>,
 ) -> Result<(AccountSession, SessionSource), CommandError> {
+    let (session, source, ticket_error) = authenticate_for_ticket(store, auth, account, product_id, game_tickets, cache).await?;
+    if let Some(e) = ticket_error {
+        tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket");
+    }
+    Ok((session, source))
+}
+
+/// [`authenticate_run`], handing back why there is no game ticket (if demux was asked and gave none) instead of
+/// logging it.
+pub async fn authenticate_for_ticket<S: SecretStore>(
+    store: &AccountStore<S>,
+    auth: &dyn DirectAuth,
+    account: &StoredAccount,
+    product_id: u32,
+    game_tickets: Option<&dyn GameTicketProvider>,
+    cache: Option<&SessionCache>,
+) -> Result<(AccountSession, SessionSource, Option<DmxError>), CommandError> {
     let cached = cache.and_then(|c| c.load(&account.profile_id, SystemTime::now()));
     let (mut session, mut source) = match cached {
         Some(s) => (s, SessionSource::Cache),
         None => (refresh_and_cache(store, auth, account, cache).await?, SessionSource::Refresh),
     };
-    let Some(p) = game_tickets else { return Ok((session, source)) };
+    let Some(p) = game_tickets else { return Ok((session, source, None)) };
     // No Steam proof on a direct launch: demux skips that step.
     let steam = SteamTickets::default();
-    match p.game_ticket(&session, &steam, product_id).await {
-        Ok(t) => crate::handler::set_game_ticket(&mut session, t),
+    let ticket = match p.game_ticket(&session, &steam, product_id).await {
         Err(DmxError::AuthRejected(r)) if source == SessionSource::Cache => {
             tracing::warn!(result = ?r, "demux refused the cached session; signing in again");
             if let Some(c) = cache {
@@ -497,11 +593,73 @@ pub async fn authenticate_run<S: SecretStore>(
             }
             session = refresh_and_cache(store, auth, account, cache).await?;
             source = SessionSource::Refresh;
-            crate::handler::add_game_ticket(p, &mut session, &steam, product_id).await;
+            p.game_ticket(&session, &steam, product_id).await
         }
-        Err(e) => tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket"),
+        r => r,
+    };
+    match ticket {
+        Ok(t) => {
+            crate::handler::set_game_ticket(&mut session, t);
+            Ok((session, source, None))
+        }
+        Err(e) => Ok((session, source, Some(e))),
     }
-    Ok((session, source))
+}
+
+/// The account [`authenticate_candidates`] signed in.
+#[derive(Debug)]
+pub struct ChosenSession {
+    pub account: StoredAccount,
+    pub session: AccountSession,
+    pub source: SessionSource,
+}
+
+/// Sign in for `product_id` with the first of `candidates` (best first, see [`crate::account_choice::candidates`])
+/// that gets a game ticket from demux. An account demux says gets none ([`DmxError::is_not_owned`]), or whose saved
+/// sign-in is gone or refused, hands over to the next one. If no account gets a ticket, the first one that signed in is
+/// used (the game then gets the launcher ticket, as with one account). Other failures (demux down, a timeout) end
+/// the search: every account would hit them.
+pub async fn authenticate_candidates<S: SecretStore>(
+    store: &AccountStore<S>,
+    auth: &dyn DirectAuth,
+    candidates: &[StoredAccount],
+    product_id: u32,
+    game_tickets: Option<&dyn GameTicketProvider>,
+    cache: Option<&SessionCache>,
+) -> Result<ChosenSession, CommandError> {
+    let mut signed_in: Option<ChosenSession> = None;
+    let mut last_error = None;
+    for (i, account) in candidates.iter().enumerate() {
+        let more = i + 1 < candidates.len();
+        match authenticate_for_ticket(store, auth, account, product_id, game_tickets, cache).await {
+            Ok((session, source, None)) => return Ok(ChosenSession { account: account.clone(), session, source }),
+            Ok((session, source, Some(e))) => {
+                let chosen = ChosenSession { account: account.clone(), session, source };
+                if !e.is_not_owned() {
+                    tracing::error!(error = %e, "demux game ticket failed; the game gets the launcher ticket");
+                    return Ok(chosen);
+                }
+                if more {
+                    tracing::warn!(account = %account.profile_id, product_id, error = %e, "no game ticket for this account; trying the next stored account");
+                    signed_in.get_or_insert(chosen);
+                    continue;
+                }
+                tracing::error!(product_id, error = %e, "no stored account gets a game ticket; the game gets the launcher ticket");
+                return Ok(signed_in.unwrap_or(chosen));
+            }
+            Err(e) if more && account_unusable(&e) => {
+                tracing::warn!(account = %account.profile_id, error = %e, "cannot sign this account in; trying the next stored account");
+                last_error = Some(e);
+            }
+            Err(e) => return signed_in.ok_or(e),
+        }
+    }
+    signed_in.ok_or_else(|| last_error.unwrap_or(CommandError::Account(AccountError::NoAccounts)))
+}
+
+/// A sign-in failure that is this account's alone (its saved sign-in is gone or refused), not the network's.
+fn account_unusable(e: &CommandError) -> bool {
+    matches!(e, CommandError::SignInExpired { .. } | CommandError::Account(AccountError::MissingSecret(_)))
 }
 
 /// `run`, up to the point of starting anything: [`resolve_run`], then [`authenticate_run`] without a session cache.

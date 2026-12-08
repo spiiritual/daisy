@@ -692,6 +692,31 @@ function createDaisy() {
     syncAccountPickers();
   }
 
+  // Ubisoft games the user owns in Steam (Siege: Steam 359550 = Ubisoft 1843) aren't added to the library, but when
+  // 2+ stored accounts own one, its Steam page gets the same picker: the choice is daisy-daemon's `accounts prefer`,
+  // which `listen` uses whenever Steam starts the game (from the library or a desktop shortcut).
+  const steamPicks = new Map(); // Steam app id → { product_id, name, accounts, account, account_choice }
+
+  /** The account Steam-owned game `steamAppId` plays as when Steam starts it (as setGameAccount). */
+  async function setSteamGameAccount(steamAppId, profileId) {
+    const g = steamPicks.get(steamAppId);
+    if (!g) return;
+    const before = g.account;
+    g.account = profileId;
+    syncAccountPickers();
+    const r = await backend('SetSteamGameAccount', { product_id: g.product_id, profile_id: profileId });
+    if (steamPicks.get(steamAppId) !== g) return; // the library was read again meanwhile
+    if (!r.ok) {
+      g.account = before;
+      syncAccountPickers();
+      notice(`Couldn't change the account for ${g.name}`, sentence(r.error || 'daisy-daemon did not answer.'));
+      return;
+    }
+    g.account = r.account || profileId;
+    g.account_choice = r.account_choice || null;
+    syncAccountPickers();
+  }
+
   // Account pictures: GetAvatar keeps them on disk (re-fetched weekly) and they're asked for once per session here,
   // so opening the settings sidebar again costs nothing. null: none (the panel shows the account's initial).
   const avatars = new Map(); // profile id → data: URL | null | 'loading'
@@ -810,18 +835,31 @@ function createDaisy() {
   // ── The per-game account picker ───────────────────────────────────────────────────────────────────────────────
   //
   // Only when 2+ stored accounts own the game: a "<account> ▾" button at the start of the gear row (with the gear's
-  // own classes) opening a Steam-styled menu of the owning accounts; picking one saves it (SetGameAccount).
+  // own classes) opening a Steam-styled menu of the owning accounts; picking one saves it (SetGameAccount, or for a
+  // Steam-owned Ubisoft game's own Steam page SetSteamGameAccount).
 
   const CARET =
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="10" height="10" fill="currentColor" style="flex:none">' +
     '<path d="M2.3 5.3a1 1 0 0 1 1.4 0L8 9.6l4.3-4.3a1 1 0 1 1 1.4 1.4l-5 5a1 1 0 0 1-1.4 0l-5-5a1 1 0 0 1 0-1.4z"/></svg>';
   let pickerObserver = null;
   let pickerCheck = null;
-  let openMenu = null; // { el, appid, close }
+  let openMenu = null; // { el, key, close }
 
-  /** The owning accounts of Daisy app `appid` when there's a choice (2+), else null. */
-  function pickerOwners(appid) {
-    const owners = appid === null ? [] : ownersOf(games.get(appid));
+  /**
+   * The game whose page the main window shows, when it can get the picker: { key, g, save } for a Daisy app or a
+   * Steam-owned Ubisoft game in steamPicks; else null.
+   */
+  function shownPickerEntry() {
+    const d = shownDaisyApp();
+    if (d !== null) return { key: `d${d}`, g: games.get(d), save: (p) => setGameAccount(d, p) };
+    const s = shownApp((id) => steamPicks.has(id));
+    if (s !== null) return { key: `s${s}`, g: steamPicks.get(s), save: (p) => setSteamGameAccount(s, p) };
+    return null;
+  }
+
+  /** The owning accounts of picker entry `entry`'s game when there's a choice (2+), else null. */
+  function pickerOwners(entry) {
+    const owners = entry ? ownersOf(entry.g) : [];
     return owners.length >= 2 ? owners : null;
   }
 
@@ -837,12 +875,12 @@ function createDaisy() {
     m.close();
   }
 
-  function openAccountMenu(btn, appid) {
-    if (openMenu && openMenu.appid === appid) return closeAccountMenu();
+  function openAccountMenu(btn, entry) {
+    if (openMenu && openMenu.key === entry.key) return closeAccountMenu();
     closeAccountMenu();
     const doc = btn.ownerDocument;
-    const g = games.get(appid);
-    const owners = pickerOwners(appid);
+    const g = entry.g;
+    const owners = pickerOwners(entry);
     if (!g || !owners) return;
     // Steam's own menu look (its context-menu rules: the gradient, the shadow, #b8bcbf text, a white highlight),
     // inline: Steam's desktop menus are separate popup windows whose classes don't paint inside the page.
@@ -891,7 +929,7 @@ function createDaisy() {
       item.addEventListener('click', (e) => {
         e.stopPropagation();
         closeAccountMenu();
-        if (!on) setGameAccount(appid, a.profile_id);
+        if (!on) entry.save(a.profile_id);
       });
       menu.appendChild(item);
     }
@@ -910,7 +948,7 @@ function createDaisy() {
     btn.setAttribute('aria-expanded', 'true');
     openMenu = {
       el: menu,
-      appid,
+      key: entry.key,
       close: () => {
         doc.removeEventListener('mousedown', outside, true);
         doc.removeEventListener('keydown', esc, true);
@@ -930,9 +968,9 @@ function createDaisy() {
       return;
     }
     if (!doc) return;
-    const appid = shownDaisyApp();
-    const owners = pickerOwners(appid);
-    if (openMenu && openMenu.appid !== appid) closeAccountMenu();
+    const entry = shownPickerEntry();
+    const owners = pickerOwners(entry);
+    if (openMenu && openMenu.key !== entry?.key) closeAccountMenu();
     for (const row of doc.querySelectorAll('.AppButtonsContainer')) {
       let btn = row.querySelector(':scope > [data-daisy-account-picker]');
       if (!owners) {
@@ -956,8 +994,8 @@ function createDaisy() {
         btn.innerHTML = `<span data-label></span>${CARET}`;
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
-          const id = shownDaisyApp();
-          if (id !== null) openAccountMenu(btn, id);
+          const shown = shownPickerEntry();
+          if (shown) openAccountMenu(btn, shown);
         });
         btn.addEventListener('keydown', (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -967,7 +1005,7 @@ function createDaisy() {
         });
         row.insertBefore(btn, row.firstChild);
       }
-      const label = accountName(games.get(appid).account);
+      const label = accountName(entry.g.account);
       const span = btn.querySelector('[data-label]');
       if (span && span.textContent !== label) span.textContent = label;
     }
@@ -1059,15 +1097,20 @@ function createDaisy() {
     jobTimer = null;
   }
 
-  /** The Daisy app whose page the main window shows (/library/app/<id>), or null. */
-  function shownDaisyApp() {
+  /** The app (one `want` accepts) whose page a Steam window shows (/library/app/<id>), or null. */
+  function shownApp(want) {
     try {
       for (const w of SteamUIStore.WindowStore.SteamUIWindows) {
         const m = /\/library\/app\/(\d+)/.exec(w.m_history?.location?.pathname || '');
-        if (m && games.has(Number(m[1]))) return Number(m[1]);
+        if (m && want(Number(m[1]))) return Number(m[1]);
       }
     } catch {}
     return null;
+  }
+
+  /** The Daisy app whose page the main window shows, or null. */
+  function shownDaisyApp() {
+    return shownApp((id) => games.has(id));
   }
 
   async function poll() {
@@ -1377,7 +1420,10 @@ function createDaisy() {
     syncAccountPickers(); // owners or labels may have changed
     // Steam may still be filling its library when we start: check the duplicates again once it has settled.
     clearTimeout(recheckTimer);
-    recheckTimer = setTimeout(() => applyLibrary(lastLibrary), 20000);
+    recheckTimer = setTimeout(() => {
+      applyLibrary(lastLibrary);
+      syncAccountPickers();
+    }, 20000);
   }
 
   /** Whether Steam's own library has `steamAppId` as a game the user has (owned, or shared with them). */
@@ -1399,11 +1445,20 @@ function createDaisy() {
     if (disposed) return;
     const seen = new Set();
     const skipped = [];
+    steamPicks.clear();
     for (const raw of list) {
       const id = Number(raw.product_id);
       if (!(id > 0) || id >= ID_SPAN) continue;
       if (raw.steam_app_id && ownedInSteam(raw.steam_app_id)) {
         skipped.push(`${raw.name} (${id} → Steam ${raw.steam_app_id})`);
+        // Steam starts it; with 2+ owning accounts its Steam page gets the picker (`steam_account`: who `listen` uses).
+        const owners = asList(raw.accounts);
+        if (owners.length >= 2) {
+          steamPicks.set(Number(raw.steam_app_id), {
+            product_id: id, name: String(raw.name || `Ubisoft ${id}`), accounts: owners,
+            account: raw.steam_account || null, account_choice: raw.steam_account_choice || null,
+          });
+        }
         continue;
       }
       const appid = appIdFor(id);
@@ -1472,6 +1527,17 @@ function createDaisy() {
     });
   }
 
+  /** Tell the backend who is signed in to Steam (its SteamID64), for `listen` / `accounts prefer --steam-id`. */
+  async function reportSteamUser() {
+    let id = '';
+    try {
+      id = String(window.App?.m_CurrentUser?.strSteamID ?? '');
+    } catch {}
+    if (!/^[1-9]\d{0,19}$/.test(id)) return; // the backend falls back to loginusers.vdf
+    const r = await backend('SetSteamUser', { steam_id: id });
+    if (!r.ok) console.warn(TAG, 'SetSteamUser:', r.error);
+  }
+
   async function start() {
     await waitFor(
       () => window.appStore?.m_mapApps?.size > 0 && window.appDetailsStore?.m_mapAppData && window.collectionStore && window.SteamClient?.Apps && overviewClass(),
@@ -1480,6 +1546,7 @@ function createDaisy() {
     );
     if (disposed) return;
     installPatches();
+    await reportSteamUser(); // before GetLibrary: `accounts prefer` is per Steam user
     await refresh();
     if (disposed) return;
     watchAccountPickers();
@@ -1502,15 +1569,17 @@ function createDaisy() {
     clearTimeout(updateTimer);
     updateTimer = null;
     for (const appid of [...games.keys()]) removeApp(appid);
+    steamPicks.clear();
     while (undo.length) undo.pop()();
     setAccounts({ adding: false }); // a settings panel still on screen re-renders as "Daisy isn't running"
   }
 
   // `keptAway`: SteamClient calls for synthetic ids that were answered here instead of by the native client.
-  // `deduped`: library games left out because Steam already has them (see applyLibrary).
+  // `deduped`: library games left out because Steam already has them (see applyLibrary); `steamPicks`: those of them
+  // 2+ accounts own (their Steam page gets the account picker).
   const self = {
     start, dispose, refresh, games, appIdFor, productIdFor, poll, pollJobs, install, uninstall, startUpdate, accountsUI, checkForUpdates,
-    keptAway: unknownCalls, deduped, ownedInSteam,
+    keptAway: unknownCalls, deduped, ownedInSteam, steamPicks, setSteamGameAccount,
   };
   return self;
 }

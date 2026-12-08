@@ -1,6 +1,7 @@
 //! daisy-daemon (formerly upc-lite): answers Siege's Ubisoft launcher pipes without the real launcher, and serves
 //! the Daisy control pipe for `daisy-app`.
 
+pub mod account_choice;
 pub mod accounts;
 pub mod auth;
 pub mod avatars;

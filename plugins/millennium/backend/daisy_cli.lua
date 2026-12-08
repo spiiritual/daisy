@@ -232,13 +232,14 @@ end
 --- runtime_setup.ps1 running daisy-daemon `exe` elevated: `setup` (action "enable") or `setup --restore` ("restore").
 --- With `listen_pid` (restore only), the script starts `listen --watch-pid <listen_pid>` again if the restore doesn't
 --- happen (UAC declined, a failure): main.lua stops the listener first, and nobody may be watching the outcome.
-function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file, listen_pid)
+function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file, listen_pid, steam_id)
     assert(action == "enable" or action == "restore", "bad action")
     local args = { "-Daemon", exe, "-Action", action, "-JobFile", job_file }
     if listen_pid ~= nil then
         assert(action == "restore", "only a restore restarts the listener")
         args[#args + 1] = "-ListenWatchPid"
         args[#args + 1] = M.listen_args(listen_pid)[3]
+        if M.steam_id_ok(steam_id) then args[#args + 1] = "-ListenSteamId"; args[#args + 1] = steam_id end
     end
     return M.ps_file_command(script, args, out_file, err_file)
 end
@@ -294,11 +295,153 @@ end
 
 -- ── The dormant listener (`daisy-daemon listen`) ────────────────────────────────────────────────────────────────
 
---- `listen --watch-pid <steam_pid>`: start the listener, which exits by itself with that process.
-function M.listen_args(steam_pid)
+--- `listen --watch-pid <steam_pid> [--steam-id <steamid64>]`: start the listener, which exits by itself with that
+--- process. A missing or malformed `steam_id` is left out (the listener then works without it), never an error.
+function M.listen_args(steam_pid, steam_id)
     local pid = tonumber(steam_pid)
     assert(pid and pid > 0 and pid <= 0xFFFFFFFF and pid == math.floor(pid), "bad Steam PID")
-    return { "listen", "--watch-pid", ("%d"):format(pid) }
+    local args = { "listen", "--watch-pid", ("%d"):format(pid) }
+    if M.steam_id_ok(steam_id) then args[#args + 1] = "--steam-id"; args[#args + 1] = steam_id end
+    return args
+end
+
+-- ── Steam accounts and per-Steam-user account preferences ─────────────────────────────────────────────────────
+
+--- A SteamID64: decimal digits, no leading zero, at most 2^64-1. (Only digits ever reach a command line.)
+function M.steam_id_ok(s)
+    if type(s) ~= "string" or not s:match("^[1-9]%d*$") or #s > 20 then return false end
+    return #s < 20 or s <= "18446744073709551615"
+end
+
+--- A Valve KeyValues text (loginusers.vdf): nested tables of "key" "value" / "key" { ... }; nil if malformed.
+function M.parse_vdf(text)
+    if type(text) ~= "string" then return nil end
+    local pos, n = 1, #text
+    local function token()
+        while pos <= n do
+            local c = text:sub(pos, pos)
+            if c:match("%s") then
+                pos = pos + 1
+            elseif text:sub(pos, pos + 1) == "//" then
+                pos = (text:find("\n", pos, true) or n) + 1
+            else
+                break
+            end
+        end
+        if pos > n then return nil end
+        local c = text:sub(pos, pos)
+        if c == "{" or c == "}" then pos = pos + 1; return c end
+        if c ~= '"' then return false end -- (unquoted tokens don't occur in loginusers.vdf)
+        local out, i = {}, pos + 1
+        while i <= n do
+            local ch = text:sub(i, i)
+            if ch == "\\" and i < n then
+                out[#out + 1] = text:sub(i + 1, i + 1); i = i + 2
+            elseif ch == '"' then
+                pos = i + 1
+                return { s = table.concat(out) }
+            else
+                out[#out + 1] = ch; i = i + 1
+            end
+        end
+        return false
+    end
+    local function block(depth)
+        if depth > 16 then return nil end
+        local t = {}
+        while true do
+            local k = token()
+            if k == nil then return depth == 0 and t or nil end
+            if k == "}" then return depth > 0 and t or nil end
+            if type(k) ~= "table" then return nil end
+            local v = token()
+            if v == "{" then
+                v = block(depth + 1)
+                if v == nil then return nil end
+                t[k.s] = v
+            elseif type(v) == "table" then
+                t[k.s] = v.s
+            else
+                return nil
+            end
+        end
+    end
+    return block(0)
+end
+
+local function field(t, name) -- a KeyValues key, case-insensitively
+    if type(t) ~= "table" then return nil end
+    for k, v in pairs(t) do
+        if type(k) == "string" and k:lower() == name:lower() then return v end
+    end
+    return nil
+end
+
+--- The SteamID64 of loginusers.vdf's most recent user ("MostRecent" "1"; the newest Timestamp if several), or nil.
+function M.loginusers_steam_id(text)
+    local users = field(M.parse_vdf(text), "users")
+    if type(users) ~= "table" then return nil end
+    local best, best_ts = nil, -1
+    for id, u in pairs(users) do
+        if M.steam_id_ok(id) and type(u) == "table" and field(u, "MostRecent") == "1" then
+            local ts = tonumber(field(u, "Timestamp")) or 0
+            if ts > best_ts or (ts == best_ts and best and id < best) then best, best_ts = id, ts end
+        end
+    end
+    return best
+end
+
+local function product_id_ok(id)
+    local n = tonumber(id)
+    return n ~= nil and n > 0 and n <= 0x7FFFFFFF and n == math.floor(n), n
+end
+
+--- `accounts prefer <product_id> <profile_id> [--steam-id <id>]`, or with profile_id nil `... --clear`: which stored
+--- account plays a Steam-owned Ubisoft game (`listen` uses it when Steam starts the game).
+function M.prefer_args(product_id, profile_id, steam_id)
+    local okp, n = product_id_ok(product_id)
+    assert(okp, "bad product id")
+    local args = { "accounts", "prefer", ("%d"):format(n) }
+    if profile_id == nil then
+        args[#args + 1] = "--clear"
+    else
+        assert(M.profile_id_ok(profile_id), "bad profile id")
+        args[#args + 1] = profile_id
+    end
+    if M.steam_id_ok(steam_id) then args[#args + 1] = "--steam-id"; args[#args + 1] = steam_id end
+    return args
+end
+
+--- `accounts prefer --list [--steam-id <id>] --json`.
+function M.prefer_list_args(steam_id)
+    local args = { "accounts", "prefer", "--list" }
+    if M.steam_id_ok(steam_id) then args[#args + 1] = "--steam-id"; args[#args + 1] = steam_id end
+    args[#args + 1] = "--json"
+    return args
+end
+
+--- `accounts prefer --list --json`'s answer as { [product_id] = profile_id }, keeping only well-formed pairs. Takes a
+--- list of { product_id, profile_id } or a { "<product_id>": "<profile_id>" | { profile_id } } map, either one bare
+--- or under `preferences`. nil if it is neither, or an error (`"ok": false`).
+function M.prefer_list(data)
+    if type(data) ~= "table" or data.ok == false then return nil end
+    if type(data.preferences) == "table" then data = data.preferences end
+    local out = {}
+    local function add(id, p)
+        if type(p) == "table" then p = p.profile_id end
+        local okp, n = product_id_ok(id)
+        if okp and M.profile_id_ok(p) then out[n] = p end
+    end
+    if data[1] ~= nil then
+        for _, e in ipairs(data) do
+            if type(e) == "table" then add(e.product_id, e.profile_id) end
+        end
+    else
+        for k, v in pairs(data) do
+            if type(k) == "string" and k:match("^%d+$") then add(k, v) end
+        end
+    end
+    return out
 end
 
 --- `listen --stop` (exits 0 when none runs).

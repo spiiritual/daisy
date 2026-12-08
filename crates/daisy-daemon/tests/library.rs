@@ -431,9 +431,16 @@ async fn library_command_reads_every_account_and_reports_failures() {
     // p4 signs in but demux fails for it.
     let owned = both_accounts();
 
-    let r = commands::library(&store, &auth, Some(&owned), &reg, None, &[]).await.unwrap();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let ownership = daisy_daemon::account_choice::OwnershipCache::in_dir(cache_dir.path());
+    let r = commands::library(&store, &auth, Some(&owned), &reg, None, &[], Some(&ownership)).await.unwrap();
     let ids: Vec<u32> = r.games.iter().map(|g| g.product_id).collect();
     assert_eq!(ids, [720, 635, 3352, 3619]);
+    // What each account owns is kept for `listen`'s account choice; failed accounts stay unknown.
+    let known = ownership.load();
+    assert_eq!((known.owns("p1", 3352), known.owns("p2", 3352), known.owns("p2", 635)), (Some(true), Some(true), Some(false)));
+    assert_eq!((known.owns("p3", 3352), known.owns("p4", 3352)), (None, None));
+    assert_eq!(known.owns("p1", 1843), Some(true), "Steam copies count: listen picks by the product the game asks for");
     let uno = by_id(&r.games, 3352);
     assert!(uno.installed && uno.owned);
     assert_eq!(uno.accounts, ["p1", "p2"]);
@@ -453,16 +460,16 @@ async fn library_command_for_one_account_or_without_demux() {
     let owned = both_accounts();
 
     let auth = FakeAuth::default();
-    let r = commands::library(&store, &auth, Some(&owned), &reg, Some("p2"), &[]).await.unwrap();
+    let r = commands::library(&store, &auth, Some(&owned), &reg, Some("p2"), &[], None).await.unwrap();
     assert_eq!(r.games.iter().map(|g| g.product_id).collect::<Vec<_>>(), [720, 3352]);
     assert_eq!(*auth.calls.lock().unwrap(), ["RM_P2"]);
 
-    let err = commands::library(&store, &auth, Some(&owned), &reg, Some("nobody"), &[]).await.unwrap_err();
+    let err = commands::library(&store, &auth, Some(&owned), &reg, Some("nobody"), &[], None).await.unwrap_err();
     assert!(matches!(err, CommandError::Account(_)), "{err:?}");
 
     // Demux off: installs only, every account reported, nobody signed in.
     let auth = FakeAuth::default();
-    let r = commands::library(&store, &auth, None, &reg, None, &[]).await.unwrap();
+    let r = commands::library(&store, &auth, None, &reg, None, &[], None).await.unwrap();
     assert_eq!(r.games.len(), 1);
     assert!(!r.games[0].owned && r.games[0].installed);
     assert_eq!(r.errors.len(), 2);
@@ -470,7 +477,7 @@ async fn library_command_for_one_account_or_without_demux() {
 
     // No accounts at all: installs only, no errors.
     let (_d, _s, empty) = store_with(&[]);
-    let r = commands::library(&empty, &auth, Some(&owned), &reg, None, &[]).await.unwrap();
+    let r = commands::library(&empty, &auth, Some(&owned), &reg, None, &[], None).await.unwrap();
     assert_eq!((r.games.len(), r.errors.len()), (1, 0));
 }
 
@@ -491,7 +498,7 @@ async fn library_command_adds_the_install_folders_it_is_given() {
     write_state(&other_dir, Some(BUILD_OLD), None, Some(635));
     let extra = [(720, unity_dir.clone()), (3619, other_dir), (5000, root.path().join("Missing")), (3352, root.path().join("Elsewhere"))];
 
-    let r = commands::library(&store, &FakeAuth::default(), Some(&owned), &reg, None, &extra).await.unwrap();
+    let r = commands::library(&store, &FakeAuth::default(), Some(&owned), &reg, None, &extra, None).await.unwrap();
     let unity = by_id(&r.games, 720);
     assert!(unity.installed && unity.update_available, "{unity:#?}");
     assert_eq!(unity.install_dir.as_deref(), Some(&*unity_dir.display().to_string()));

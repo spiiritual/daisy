@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio::task::{JoinError, JoinHandle};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{fmt, EnvFilter};
+use daisy_daemon::account_choice::{self, AccountPrefs, OwnershipCache};
 use daisy_daemon::accounts::{default_index_path, AccountStore, CredentialManager, StoredAccount};
 use daisy_daemon::auth::{UbiServicesAuth, UBISERVICES_URL, UBI_APP_ID_CONNECT};
 use daisy_daemon::cdn::CdnClient;
@@ -22,13 +23,13 @@ use daisy_daemon::cli::{AccountsCommand, Cli, Command, InstallArgs, ListenArgs, 
 use daisy_daemon::listen;
 use daisy_daemon::commands::{self, CommandError, InstallOutcome};
 use daisy_daemon::console::{ensure_console, StdioPrompter};
-use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider, WarmDemux};
+use daisy_daemon::dmx::{DmxClient, DmxDenuvoProvider, GameTicketProvider, OwnedGamesProvider, OwnershipObserver, WarmDemux};
 use daisy_daemon::launch_cache::{self, SessionCache, TokenCache};
 use daisy_daemon::events::{ErrorInfo, Event, EventSink, NdjsonSink, TextSink};
 use daisy_daemon::friends::{self, DmxFriendsProvider};
 use daisy_daemon::games::{self, WindowsInstallRegistry};
 use daisy_daemon::avatars::{self, CdnAvatarProvider, AVATAR_CDN_URL};
-use daisy_daemon::handler::{AppState, AvatarProvider, StubAvatarProvider};
+use daisy_daemon::handler::{AppState, AvatarProvider, LauncherDirFor, StubAvatarProvider};
 use daisy_daemon::launch_gate::{self, WaitEvent};
 use daisy_daemon::launcher_registry::WindowsLauncherRegistry;
 use daisy_daemon::lifecycle::{wait_after_child_exit, wait_for_exit, DEFAULT_GRACE, DEFAULT_STARTUP_TIMEOUT};
@@ -121,6 +122,23 @@ fn dmx_from_env() -> Option<DmxClient> {
 /// Demux for one launch, if enabled: the game-ticket fetch (`InitRsp.8`) leaves its connection open for Denuvo.
 fn warm_demux() -> Option<Arc<WarmDemux>> {
     dmx_from_env().map(|c| Arc::new(WarmDemux::new(c)))
+}
+
+/// [`warm_demux`] for a launch signed in with one of the stored `accounts`: what demux says such an account owns is
+/// kept in the ownership cache (written then, during the launch; never by an idle listener).
+fn warm_demux_recording(accounts: &[StoredAccount]) -> Option<Arc<WarmDemux>> {
+    let demux = WarmDemux::new(dmx_from_env()?);
+    let Some(cache) = daisy_daemon::data_dir().map(|d| OwnershipCache::in_dir(&d)) else { return Some(Arc::new(demux)) };
+    let stored: Vec<String> = accounts.iter().map(|a| a.profile_id.clone()).collect();
+    let observe: OwnershipObserver = Arc::new(move |profile: &str, products: &[u32]| {
+        if !stored.iter().any(|p| p == profile) {
+            return;
+        }
+        if let Err(e) = cache.record(profile, products) {
+            tracing::warn!(error = %e, "cannot update the account ownership cache");
+        }
+    });
+    Some(Arc::new(demux.with_ownership_observer(observe)))
 }
 
 /// Game tickets and Denuvo activation (`uplay_aux_ipc_pipe_`) through `demux`, with Denuvo tokens kept on disk across
@@ -352,7 +370,7 @@ async fn run_game(args: RunArgs, sid: u32) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let auth = ubiservices(target.product_id);
-    let demux = warm_demux();
+    let demux = warm_demux_recording(std::slice::from_ref(&target.account));
     // A slow refresh plus a demux retry must not time `InitReq` out into an empty account.
     let state = with_demux(app_state(auth.clone(), target.product_id, save_root), demux.as_ref())
         .with_init_timeout(RUN_INIT_TIMEOUT)
@@ -482,47 +500,84 @@ impl Drop for SignInGuard {
     }
 }
 
-/// The listener's game sessions: what `run` does for a game started elsewhere (Steam, a shortcut). With a stored
-/// account (the one `prewarm` named, else the default), it signs in at once (the DPAPI session cache, else the
-/// remember-me ticket) and fetches the demux ticket while the game's `InitReq` waits. Without one it serves like
-/// launcher mode: a `game_start` signs in with its Steam ticket; a game that connects directly is answered at once,
-/// signed out, rather than left waiting.
-struct ListenSessions;
+/// The listener's game sessions: what `run` does for a game started elsewhere (Steam, a shortcut). With stored
+/// accounts it signs in at once (the DPAPI session cache, else the remember-me ticket) and fetches the demux ticket
+/// while the game's `InitReq` waits, trying the accounts in [`account_choice::candidates`] order (the one `prewarm`
+/// named, the game's `accounts prefer` for `steam_id` then for every Steam account, the default if it owns the game,
+/// other owners, the rest) until demux gives one a game ticket. Without any it serves like launcher mode: a
+/// `game_start` signs in with its Steam ticket; a game that connects directly is answered at once, signed out,
+/// rather than left waiting.
+///
+/// Nothing is read from disk until a game connects: the preferences and the ownership cache are read in `start`.
+struct ListenSessions {
+    steam_id: Option<String>,
+}
+
+impl ListenSessions {
+    /// Who to try, best first; empty with no stored accounts.
+    fn sign_in_order<S: daisy_daemon::accounts::SecretStore>(
+        &self,
+        store: &AccountStore<S>,
+        req: &listen::SessionRequest,
+    ) -> Result<Vec<account_choice::Candidate>, daisy_daemon::accounts::AccountError> {
+        let accounts = store.list()?;
+        if accounts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let requested = req.account.as_deref().and_then(|sel| {
+            store
+                .resolve(Some(sel))
+                .inspect_err(|e| tracing::warn!(error = %e, "listen: the requested account isn't stored; choosing one"))
+                .ok()
+        });
+        let data = daisy_daemon::data_dir();
+        let preferred = data.as_deref().map_or_else(Vec::new, |d| {
+            AccountPrefs::in_dir(d).preferred(req.product_id, self.steam_id.as_deref()).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "listen: cannot read the game account preferences; ignoring them");
+                Vec::new()
+            })
+        });
+        let ownership = data.as_deref().map(|d| OwnershipCache::in_dir(d).load()).unwrap_or_default();
+        let requested = requested.map(|a| a.profile_id);
+        Ok(account_choice::candidates(&accounts, req.product_id, requested.as_deref(), &preferred, &ownership))
+    }
+}
 
 impl listen::SessionFactory for ListenSessions {
     fn start(&self, req: &listen::SessionRequest) -> listen::SessionParts {
         let t0 = std::time::Instant::now();
         let product_id = req.product_id;
         let auth = ubiservices(product_id);
-        let demux = warm_demux();
         let mut tasks = tokio::task::JoinSet::new();
         let store = default_index_path().map(|p| AccountStore::new(p, CredentialManager));
-        let account = store.as_ref().map(|s| s.resolve(req.account.as_deref()));
-        let state = match (store, account) {
-            (Some(store), Some(Ok(account))) => {
-                let profile_id = account.profile_id.clone();
-                let save_root = commands::run_launcher_dir(
-                    env_var_os("LAUNCHER_DIR").map(PathBuf::from),
-                    original_ubisoft_dir(),
-                    daisy_daemon::data_dir(),
-                    &profile_id,
-                    product_id,
-                );
-                let state = with_demux(app_state(auth.clone(), product_id, save_root), demux.as_ref())
+        let order = store.as_ref().map(|s| self.sign_in_order(s, req));
+        let state = match (store, order) {
+            (Some(store), Some(Ok(order))) if !order.is_empty() => {
+                let accounts: Vec<StoredAccount> = order.iter().map(|c| c.account.clone()).collect();
+                let first = accounts[0].profile_id.clone();
+                let demux = warm_demux_recording(&accounts);
+                // Saves go where the account that ends up signed in has them.
+                let (env_dir, original, data) = (env_var_os("LAUNCHER_DIR").map(PathBuf::from), original_ubisoft_dir(), daisy_daemon::data_dir());
+                let save_root: LauncherDirFor =
+                    Arc::new(move |profile: &str| commands::run_launcher_dir(env_dir.clone(), original.clone(), data.clone(), profile, product_id));
+                let state = with_demux(app_state(auth.clone(), product_id, save_root(&first)), demux.as_ref())
+                    .with_launcher_dir_for(save_root)
                     .with_init_timeout(RUN_INIT_TIMEOUT)
-                    .expect_session(profile_id.clone());
+                    .expect_session(first);
                 let state = Arc::new(state);
-                tracing::info!(product_id, account = %profile_id, trigger = ?req.trigger, "listen: signing in");
+                let tried: Vec<String> = order.iter().map(|c| format!("{} ({:?})", c.account.profile_id, c.reason)).collect();
+                tracing::info!(product_id, steam_id = ?self.steam_id, order = ?tried, trigger = ?req.trigger, "listen: signing in");
                 // Reports the sign-in as failed (releasing `InitReq`) unless it set a session, however the task ends.
                 let guard = SignInGuard { state: state.clone(), result: watch::channel(None).0 };
                 tasks.spawn(async move {
                     let cache = launch_cache::default_dir("sessions").map(SessionCache::new);
                     let tickets = demux.as_ref().map(|d| d.as_ref() as &dyn GameTicketProvider);
-                    match commands::authenticate_run(&store, auth.as_ref(), &account, product_id, tickets, cache.as_ref()).await {
-                        Ok((session, source)) => {
+                    match commands::authenticate_candidates(&store, auth.as_ref(), &accounts, product_id, tickets, cache.as_ref()).await {
+                        Ok(chosen) => {
                             let ms = t0.elapsed().as_millis() as u64;
-                            tracing::info!(?source, has_game_ticket = session.game_ticket.is_some(), ms, "listen: signed in");
-                            guard.state.set_session(session);
+                            let has_game_ticket = chosen.session.game_ticket.is_some();
+                            tracing::info!(source = ?chosen.source, account = %chosen.account.profile_id, has_game_ticket, ms, "listen: signed in");
+                            guard.state.set_session(chosen.session);
                             guard.result.send_replace(Some(true));
                         }
                         Err(e) => tracing::error!(error = %e, "listen: sign-in failed; the game is answered signed out"),
@@ -530,13 +585,14 @@ impl listen::SessionFactory for ListenSessions {
                 });
                 state
             }
-            (store, account) => {
-                match account {
+            (store, order) => {
+                match order {
                     Some(Err(e)) => tracing::warn!(error = %e, "listen: no stored account to sign in with"),
-                    _ if store.is_none() => tracing::warn!("listen: cannot locate the account index"),
-                    _ => {}
+                    Some(Ok(_)) => tracing::warn!("listen: no stored account to sign in with; run `daisy-daemon login`"),
+                    None if store.is_none() => tracing::warn!("listen: cannot locate the account index"),
+                    None => {}
                 }
-                let state = Arc::new(with_demux(app_state(auth, product_id, launcher_mode_dir()), demux.as_ref()));
+                let state = Arc::new(with_demux(app_state(auth, product_id, launcher_mode_dir()), warm_demux().as_ref()));
                 if req.trigger != listen::Trigger::GameStart {
                     state.fail_login();
                 }
@@ -555,7 +611,7 @@ fn listen_command(args: ListenArgs) -> ExitCode {
     let Some(sid) = session_id() else { return ExitCode::FAILURE };
     let ctl = listen::ctl_pipe_name(sid);
     let request = match args {
-        ListenArgs::Serve { watch_pid } => return serve_listener(sid, watch_pid),
+        ListenArgs::Serve { watch_pid, steam_id } => return serve_listener(sid, watch_pid, steam_id),
         ListenArgs::Stop { now: false } => listen::CtlCommand::Stop,
         ListenArgs::Stop { now: true } => listen::CtlCommand::StopNow,
         ListenArgs::Status => listen::CtlCommand::Status,
@@ -580,7 +636,7 @@ fn listen_command(args: ListenArgs) -> ExitCode {
     }
 }
 
-fn serve_listener(sid: u32, watch_pid: Option<u32>) -> ExitCode {
+fn serve_listener(sid: u32, watch_pid: Option<u32>, steam_id: Option<String>) -> ExitCode {
     let _instance = match listen::claim_instance() {
         Ok(Some(h)) => h,
         Ok(None) => {
@@ -595,7 +651,7 @@ fn serve_listener(sid: u32, watch_pid: Option<u32>) -> ExitCode {
     let cfg = listen::ListenConfig::new(PipeNames::for_session(sid), listen::ctl_pipe_name(sid));
     let r = block_on(async move {
         tokio::select! {
-            r = listen::listen(cfg, Arc::new(ListenSessions), watch_pid) => r,
+            r = listen::listen(cfg, Arc::new(ListenSessions { steam_id }), watch_pid) => r,
             Ok(()) = tokio::signal::ctrl_c() => Ok(listen::ListenExit::Stopped),
         }
     });
@@ -723,6 +779,15 @@ fn account_store() -> Option<AccountStore<CredentialManager>> {
         eprintln!("error: cannot locate %LOCALAPPDATA% for the account index");
     }
     store
+}
+
+/// `<data dir>\account-prefs.json`.
+fn account_prefs() -> Option<AccountPrefs> {
+    let prefs = daisy_daemon::data_dir().map(|d| AccountPrefs::in_dir(&d));
+    if prefs.is_none() {
+        eprintln!("error: cannot locate %LOCALAPPDATA% for the game account preferences");
+    }
+    prefs
 }
 
 fn report<T>(r: Result<T, impl std::fmt::Display>) -> Option<T> {
@@ -1062,7 +1127,16 @@ fn direct(cmd: Command) -> ExitCode {
             let auth = ubiservices(0);
             let dmx = dmx_from_env();
             let provider = dmx.as_ref().map(|d| d as &dyn OwnedGamesProvider);
-            let r = block_on(commands::library(&store, auth.as_ref(), provider, &WindowsInstallRegistry, account.as_deref(), &installs));
+            let ownership = daisy_daemon::data_dir().map(|d| OwnershipCache::in_dir(&d));
+            let r = block_on(commands::library(
+                &store,
+                auth.as_ref(),
+                provider,
+                &WindowsInstallRegistry,
+                account.as_deref(),
+                &installs,
+                ownership.as_ref(),
+            ));
             let Some(lib) = r.and_then(report) else { return ExitCode::FAILURE };
             if json {
                 print_json(&lib);
@@ -1111,9 +1185,44 @@ fn direct(cmd: Command) -> ExitCode {
                 AccountsCommand::Remove(sel) => {
                     let sessions = launch_cache::default_dir("sessions").map(SessionCache::new);
                     let tokens = launch_cache::default_dir("activations").map(TokenCache::new);
-                    exit(report(commands::remove_account(&store, &sel, sessions.as_ref(), tokens.as_ref()))
+                    let data = daisy_daemon::data_dir();
+                    let prefs = data.as_deref().map(AccountPrefs::in_dir);
+                    let ownership = data.as_deref().map(OwnershipCache::in_dir);
+                    let caches = commands::AccountCaches {
+                        sessions: sessions.as_ref(),
+                        tokens: tokens.as_ref(),
+                        prefs: prefs.as_ref(),
+                        ownership: ownership.as_ref(),
+                    };
+                    exit(report(commands::remove_account(&store, &sel, caches))
                         .map(|a| println!("Removed {} ({}) and its saved sign-in.", a.display_name, a.profile_id))
                         .is_some())
+                }
+                AccountsCommand::Prefer { product_id, account, steam_id } => {
+                    let Some(prefs) = account_prefs() else { return ExitCode::FAILURE };
+                    exit(report(commands::prefer_account(&store, &prefs, product_id, &account, steam_id.as_deref()))
+                        .map(|a| {
+                            let scope = steam_id.as_deref().map_or_else(|| "every Steam account".to_string(), |s| format!("Steam account {s}"));
+                            println!("Product {product_id} now signs in with {} ({}) for {scope}.", a.display_name, a.profile_id);
+                        })
+                        .is_some())
+                }
+                AccountsCommand::ClearPreference { product_id, steam_id } => {
+                    let Some(prefs) = account_prefs() else { return ExitCode::FAILURE };
+                    let Some(removed) = report(prefs.clear(product_id, steam_id.as_deref())) else { return ExitCode::FAILURE };
+                    println!("{}", if removed { "Preference cleared." } else { "There was no such preference." });
+                    ExitCode::SUCCESS
+                }
+                AccountsCommand::Preferences { steam_id, json } => {
+                    let Some(prefs) = account_prefs() else { return ExitCode::FAILURE };
+                    let Some(list) = report(prefs.list()) else { return ExitCode::FAILURE };
+                    let accounts = store.list().unwrap_or_default();
+                    if json {
+                        print_json(&commands::prefs_json(&list, &accounts, steam_id.as_deref()));
+                    } else {
+                        print!("{}", commands::format_prefs(&list, &accounts, steam_id.as_deref()));
+                    }
+                    ExitCode::SUCCESS
                 }
             }
         }
@@ -1243,6 +1352,9 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Accounts(AccountsCommand::List { .. }) => write!(f, "accounts list"),
             Command::Accounts(AccountsCommand::Default(_)) => write!(f, "accounts default"),
             Command::Accounts(AccountsCommand::Remove(_)) => write!(f, "accounts remove"),
+            Command::Accounts(AccountsCommand::Prefer { product_id, .. }) => write!(f, "accounts prefer {product_id}"),
+            Command::Accounts(AccountsCommand::ClearPreference { product_id, .. }) => write!(f, "accounts prefer {product_id} --clear"),
+            Command::Accounts(AccountsCommand::Preferences { .. }) => write!(f, "accounts prefer --list"),
             Command::Games { .. } => write!(f, "games"),
             Command::Library { .. } => write!(f, "library"),
             Command::Friends { .. } => write!(f, "friends"),
@@ -1252,7 +1364,9 @@ impl std::fmt::Debug for CommandKind<'_> {
             Command::Update(a) => write!(f, "update {}", a.product_id),
             Command::Uninstall { product_id, .. } => write!(f, "uninstall {product_id}"),
             Command::Setup(a) => write!(f, "setup {:?} {:?}", a.action, a.source),
-            Command::Listen(ListenArgs::Serve { watch_pid }) => write!(f, "listen (watch pid {watch_pid:?})"),
+            Command::Listen(ListenArgs::Serve { watch_pid, steam_id }) => {
+                write!(f, "listen (watch pid {watch_pid:?}, steam account given: {})", steam_id.is_some())
+            }
             Command::Listen(ListenArgs::Stop { now }) => write!(f, "listen --stop{}", if *now { " --now" } else { "" }),
             Command::Listen(ListenArgs::Status) => write!(f, "listen --status"),
             Command::Listen(ListenArgs::Prewarm { product_id, .. }) => write!(f, "listen --prewarm {product_id}"),

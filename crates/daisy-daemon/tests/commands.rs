@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use daisy_daemon::account_choice::{AccountPrefs, OwnershipCache};
 use daisy_daemon::accounts::{remember_me_key, AccountStore, MemorySecretStore, SecretStore};
 use daisy_daemon::auth::{AccountSession, AuthError, DirectAuth, DirectLogin, LoginStep, SteamTickets, TwoFactorChallenge};
 use daisy_daemon::cli::RunArgs;
@@ -388,22 +389,179 @@ fn removing_an_account_clears_its_launch_caches() {
     let tokens = TokenCache::new(SealedDir::new(dir.path().join("activations"), Arc::new(TestSealer)));
     let now = std::time::SystemTime::now();
     let token = GameToken { game_token: b"GT".to_vec(), ownership_list: None };
+    let prefs = AccountPrefs::in_dir(dir.path());
+    let ownership = OwnershipCache::in_dir(dir.path());
     for p in ["prof-1", "prof-2"] {
         sessions.save(&expiring_in_hours(session(p, "T"), 2));
         tokens.store(p, 3352, false, &token, now);
+        ownership.record(p, &[1843, 3352]).unwrap();
     }
+    prefs.set(1843, None, "prof-1").unwrap();
+    prefs.set(1843, Some("76561198000000001"), "prof-1").unwrap();
+    prefs.set(3352, None, "prof-2").unwrap();
+    let caches = commands::AccountCaches { sessions: Some(&sessions), tokens: Some(&tokens), prefs: Some(&prefs), ownership: Some(&ownership) };
 
-    let removed = commands::remove_account(&store, "prof-1", Some(&sessions), Some(&tokens)).unwrap();
+    let removed = commands::remove_account(&store, "prof-1", caches).unwrap();
     assert_eq!(removed.profile_id, "prof-1");
     assert_eq!(remembered(&secrets, "prof-1"), None);
     assert!(sessions.load("prof-1", now).is_none(), "cached session gone");
     assert!(tokens.load("prof-1", 3352, false, now).is_none(), "Denuvo tokens gone");
-    // The other account keeps its caches.
+    assert_eq!(prefs.preferred(1843, Some("76561198000000001")).unwrap(), Vec::<String>::new(), "its game preferences gone");
+    assert_eq!(ownership.load().owns("prof-1", 1843), None, "what it owned is forgotten");
+    // The other account keeps its caches and preferences.
     assert!(sessions.load("prof-2", now).is_some());
     assert!(tokens.load("prof-2", 3352, false, now).is_some());
+    assert_eq!(prefs.preferred(3352, None).unwrap(), ["prof-2"]);
+    assert_eq!(ownership.load().owns("prof-2", 1843), Some(true));
     // An unknown account changes nothing.
-    assert!(commands::remove_account(&store, "nobody", Some(&sessions), Some(&tokens)).is_err());
+    assert!(commands::remove_account(&store, "nobody", caches).is_err());
     assert!(sessions.load("prof-2", now).is_some());
+    assert_eq!(prefs.list().unwrap().len(), 1);
+}
+
+#[test]
+fn preferring_an_account_needs_it_stored_and_lists_as_json() {
+    let (_d, _s, store) = store();
+    let mut alt = login("prof-2", "B", Some("RM_B"));
+    alt.session.display_name = "Alt".into();
+    store.save_login(&login("prof-1", "A", Some("RM_A"))).unwrap();
+    store.save_login(&alt).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = AccountPrefs::in_dir(dir.path());
+
+    // By profile id or by name; the profile id is what is kept.
+    let a = commands::prefer_account(&store, &prefs, 1843, "Alt", Some("76561198000000001")).unwrap();
+    assert_eq!(a.profile_id, "prof-2");
+    commands::prefer_account(&store, &prefs, 1843, "prof-1", None).unwrap();
+    let err = commands::prefer_account(&store, &prefs, 1843, "nobody", None).unwrap_err();
+    assert!(matches!(err, CommandError::Account(_)), "{err:?}");
+    assert_eq!(prefs.list().unwrap().len(), 2, "an unknown account saves nothing");
+
+    let all = commands::prefs_json(&prefs.list().unwrap(), &store.list().unwrap(), None);
+    assert_eq!(
+        all,
+        serde_json::json!([
+            { "product_id": 1843, "steam_id": null, "profile_id": "prof-1", "display_name": "Display", "username": "acct", "stored": true },
+            { "product_id": 1843, "steam_id": "76561198000000001", "profile_id": "prof-2", "display_name": "Alt", "username": "acct", "stored": true },
+        ])
+    );
+    // For one Steam account: its own and the ones for every Steam account, not another Steam account's.
+    let other = commands::prefs_json(&prefs.list().unwrap(), &store.list().unwrap(), Some("76561198000000002"));
+    assert_eq!(other.as_array().unwrap().len(), 1);
+    assert!(commands::format_prefs(&prefs.list().unwrap(), &store.list().unwrap(), None).contains("Steam 76561198000000001"));
+}
+
+/// UbiServices with one stored remember-me ticket per account: `RM_<profile>` refreshes to `TICKET_<profile>`.
+#[derive(Default)]
+struct PerAccountAuth {
+    calls: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl DirectAuth for PerAccountAuth {
+    async fn login_password(&self, _e: &str, _p: &str) -> Result<LoginStep, AuthError> {
+        unreachable!()
+    }
+    async fn submit_two_factor(&self, _c: &TwoFactorChallenge, _code: &str) -> Result<DirectLogin, AuthError> {
+        unreachable!()
+    }
+    async fn refresh_remember_me(&self, ticket: &str) -> Result<DirectLogin, AuthError> {
+        self.calls.lock().unwrap().push(ticket.to_string());
+        match ticket.strip_prefix("RM_") {
+            Some("expired") => Err(AuthError::HttpStatus(401, "expired".into())),
+            Some(p) => Ok(login(p, &format!("TICKET_{p}"), Some(ticket))),
+            None => Err(AuthError::HttpStatus(500, "?".into())),
+        }
+    }
+    async fn exchange_ubi_ticket(&self, _t: &str, _rm: bool) -> Result<DirectLogin, AuthError> {
+        unreachable!()
+    }
+}
+
+/// Demux that gives a game ticket only to the profiles in `owners`; others get `refusal`.
+struct OwnerTickets {
+    owners: &'static [&'static str],
+    refusal: fn(u32) -> DmxError,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl GameTicketProvider for OwnerTickets {
+    async fn game_ticket(&self, s: &AccountSession, _steam: &SteamTickets, product_id: u32) -> Result<GameTicket, DmxError> {
+        self.asked.lock().unwrap().push(s.profile_id.clone());
+        if self.owners.contains(&s.profile_id.as_str()) {
+            Ok(GameTicket::new(format!("GAME_{}", s.profile_id)))
+        } else {
+            Err((self.refusal)(product_id))
+        }
+    }
+}
+
+fn not_owned(product_id: u32) -> DmxError {
+    DmxError::NotOwned { product_id, result: Some(2) }
+}
+
+fn two_accounts() -> (tempfile::TempDir, AccountStore<Arc<MemorySecretStore>>, Vec<daisy_daemon::accounts::StoredAccount>) {
+    let (d, _s, store) = store();
+    for p in ["main", "alt", "third"] {
+        store.save_login(&login(p, "X", Some(&format!("RM_{p}")))).unwrap();
+    }
+    let accounts = store.list().unwrap();
+    (d, store, accounts)
+}
+
+#[tokio::test]
+async fn a_game_the_first_account_doesnt_own_is_signed_in_with_the_next() {
+    let (_d, store, accounts) = two_accounts();
+    let auth = PerAccountAuth::default();
+    // main (the default, first) doesn't own Siege; alt does.
+    let demux = OwnerTickets { owners: &["alt"], refusal: not_owned, asked: Mutex::default() };
+    let chosen = commands::authenticate_candidates(&store, &auth, &accounts, 1843, Some(&demux), None).await.unwrap();
+    assert_eq!(chosen.account.profile_id, "alt");
+    assert_eq!((chosen.session.profile_id.as_str(), chosen.session.game_ticket.as_deref()), ("alt", Some("GAME_alt")));
+    assert_eq!(*demux.asked.lock().unwrap(), ["main", "alt"], "stops at the first owner; third never signed in");
+    assert_eq!(*auth.calls.lock().unwrap(), ["RM_main", "RM_alt"]);
+
+    // A plain refused ticket (no owned-products list to tell) also moves on.
+    let demux = OwnerTickets { owners: &["third"], refusal: |_| DmxError::TicketRefused { result: Some(3) }, asked: Mutex::default() };
+    let chosen = commands::authenticate_candidates(&store, &auth, &accounts, 1843, Some(&demux), None).await.unwrap();
+    assert_eq!(chosen.account.profile_id, "third");
+
+    // Nobody owns it: the first account that signed in, without a game ticket (the launcher ticket, as before).
+    let demux = OwnerTickets { owners: &[], refusal: not_owned, asked: Mutex::default() };
+    let chosen = commands::authenticate_candidates(&store, &auth, &accounts, 1843, Some(&demux), None).await.unwrap();
+    assert_eq!((chosen.account.profile_id.as_str(), chosen.session.game_ticket.as_deref()), ("main", None));
+    assert_eq!(demux.asked.lock().unwrap().len(), 3);
+
+    // Demux unreachable: every account would hit it, so the first account is used as is.
+    let demux = OwnerTickets { owners: &["alt"], refusal: |_| DmxError::TimedOut("tcp connected"), asked: Mutex::default() };
+    let chosen = commands::authenticate_candidates(&store, &auth, &accounts, 1843, Some(&demux), None).await.unwrap();
+    assert_eq!((chosen.account.profile_id.as_str(), demux.asked.lock().unwrap().len()), ("main", 1));
+
+    // Demux off: the first account, nothing asked.
+    let chosen = commands::authenticate_candidates(&store, &auth, &accounts, 1843, None, None).await.unwrap();
+    assert_eq!(chosen.account.profile_id, "main");
+}
+
+#[tokio::test]
+async fn an_account_whose_sign_in_is_gone_hands_over_to_the_next() {
+    let (_d, secrets, store) = store();
+    store.save_login(&login("main", "X", Some("RM_expired"))).unwrap();
+    store.save_login(&login("alt", "X", Some("RM_alt"))).unwrap();
+    store.save_login(&login("gone", "X", Some("RM_gone"))).unwrap();
+    secrets.delete(&remember_me_key("gone")).unwrap();
+    let all = store.list().unwrap();
+    let auth = PerAccountAuth::default();
+    let demux = OwnerTickets { owners: &["main", "alt", "gone"], refusal: not_owned, asked: Mutex::default() };
+
+    // main's saved sign-in is refused, gone's is missing: alt signs in.
+    let order = [all[2].clone(), all[0].clone(), all[1].clone()];
+    let chosen = commands::authenticate_candidates(&store, &auth, &order, 1843, Some(&demux), None).await.unwrap();
+    assert_eq!(chosen.account.profile_id, "alt");
+    // The last one failing is the error.
+    let err = commands::authenticate_candidates(&store, &auth, &order[..2], 1843, Some(&demux), None).await.unwrap_err();
+    assert!(matches!(err, CommandError::SignInExpired { .. }), "{err:?}");
+    assert!(commands::authenticate_candidates(&store, &auth, &[], 1843, Some(&demux), None).await.is_err());
 }
 
 #[tokio::test]

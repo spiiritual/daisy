@@ -10,7 +10,20 @@ games only, merged with what is installed). **A game you already own on Steam is
 twice. Owned games that aren't installed get INSTALL (Steam's dialog asks for a folder; `daisy-daemon install` runs in
 the background with Steam's own DOWNLOADING progress); Manage → Uninstall runs `daisy-daemon uninstall`.
 
-## Install and test
+## Install from a release
+
+```powershell
+irm https://raw.githubusercontent.com/spiiritual/daisy/main/install.ps1 | iex
+# with arguments: & ([scriptblock]::Create((irm https://raw.githubusercontent.com/spiiritual/daisy/main/install.ps1))) -Uninstall
+```
+
+The repo-root `install.ps1` needs Millennium (https://steambrew.app). It reads the GitHub release, then checks the
+download's SHA256 and the zip's entries the same way the self-updater does; a test keeps the shared functions identical.
+It installs into `<Steam>\millennium\plugins\daisy` and keeps `backend\data\`. With Steam closed it enables Daisy in
+Millennium's `config\config.json`. Options: `-Version X.Y.Z`, `-Uninstall`, `-Force`, `-SteamDir`. `-Uninstall`
+stops the listener, and refuses while Replace Ubisoft Connect is on unless you pass `-Force`.
+
+## Install from source and test
 
 ```powershell
 cargo build -j 4 -p daisy-daemon -p daisy-app  # or --release; install.ps1 prefers target\release
@@ -121,6 +134,28 @@ single-instance and exits by itself with Steam. Millennium runs each Lua backend
 FFI that walk uses `NtQueryInformationProcess` (~0.2 ms); without it, PowerShell / CIM. Each parent must be older than
 its child, so a reused PID ends the walk. Starts use `CreateProcessW` (hidden). Stops wait at most 2 s, through
 `CreateProcessW`, or without the FFI through `Start-Process` + `WaitForExit(2000)`, so Steam's shutdown is never held up.
+
+The listener and `accounts prefer` also get `--steam-id <SteamID64>`, the Steam user signed in. The plugin looks for
+it in this order:
+
+1. The frontend's `App.m_CurrentUser.strSteamID`, sent through `SetSteamUser`.
+2. The newest `"MostRecent" "1"` user in `<Steam>\config\loginusers.vdf`.
+3. The last ID saved in `state.json`.
+
+Each ID must be digits only, at most 2^64−1. If none is found, `--steam-id` is left out, and the listener still starts.
+When the user changes, a dormant listener restarts with the new ID. A listener serving a game is left alone.
+
+### Steam-owned Ubisoft games with several accounts
+
+A Ubisoft game you also own on Steam, such as Siege (Steam 359550 = Ubisoft 1843), isn't added to the library: Steam
+starts it, and the listener signs it in. When 2+ stored accounts own it, its own Steam page gets the same `account ▾`
+picker as Daisy's games. With 0 or 1 owning account, no picker is shown.
+
+Picking an account calls `SetSteamGameAccount`, which runs `daisy-daemon accounts prefer <product_id> <profile_id>
+[--steam-id <id>]`, or `--clear` for automatic. The listener then uses that account however Steam starts the game,
+including from a desktop shortcut. The product ID, profile ID and SteamID are validated before anything runs.
+`GetLibrary` reads `accounts prefer --list --json` (only when such a game exists) for `steam_account` /
+`steam_account_choice`. Removing an account clears its preferences in daisy-daemon too.
 
 ## Release packaging
 

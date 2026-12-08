@@ -29,6 +29,8 @@ param(
     [ValidateSet('enable', 'restore')][string]$Action = 'enable',
     [string]$JobFile,
     [ValidatePattern('^[1-9][0-9]{0,9}$')][string]$ListenWatchPid,
+    # With -ListenWatchPid: the Steam user's SteamID64, passed on as `--steam-id`.
+    [ValidatePattern('^[1-9][0-9]{0,19}$')][string]$ListenSteamId,
     # Only define the functions (tests dot-source the script this way).
     [switch]$LibraryOnly
 )
@@ -114,8 +116,10 @@ try {
 
 # Not turned off after all: Replace Ubisoft Connect is still on, so the listener main.lua stopped comes back.
 if ($Action -ceq 'restore' -and $ListenWatchPid -and -not $succeeded -and [IO.File]::Exists($Daemon)) {
+    $listenArgs = @('listen', '--watch-pid', $ListenWatchPid)
+    if ($ListenSteamId) { $listenArgs += @('--steam-id', $ListenSteamId) }
     try {
-        Start-Process -FilePath $Daemon -ArgumentList @('listen', '--watch-pid', $ListenWatchPid) `
+        Start-Process -FilePath $Daemon -ArgumentList $listenArgs `
             -WorkingDirectory ([IO.Path]::GetDirectoryName($Daemon)) -WindowStyle Hidden
     } catch {}
 }
