@@ -4,6 +4,10 @@
 //! panels, focused so `Esc` works. Closed: the window turns click-through and non-activating and only draws the
 //! pinned-challenges HUD and toasts (or hides entirely when there is nothing to draw).
 //!
+//! When the game has an in-game overlay surface ([`daisy_ipc::OverlaySurfaceInfo`]), the same view is drawn into it
+//! instead: the window stays cloaked off-screen and never takes the foreground, each drawn frame is copied into the
+//! surface, and the game forwards the player's input (see [`daisy_app::offscreen`]).
+//!
 //! - [`chrome`]: backdrop, top bar, presence popover, HUD, toasts.
 //! - [`panels`]: the panel shell and Friends / Chat / Challenges / Rewards / Achievements / Settings / UNO picker.
 //! - [`theme`]: tokens, icons, small components. [`input`]: the text field.
@@ -22,12 +26,14 @@ use std::time::{Duration, Instant};
 
 use daisy_app::data::{GameInvite, OverlayData, Presence, ThreadKind};
 use daisy_app::hotkey::{Hotkey, HotkeyReject, HotkeySpec, Mods};
+use daisy_app::control::ControlMsg;
 use daisy_app::model::{self, Intent, OverlayModel, TriggerSource};
+use daisy_app::offscreen::{self, Compositor, InputMapper, SurfaceChange};
 use daisy_app::settings_store::{Persisted, SettingsStore};
 use daisy_app::state::{self, Panel, PendingAction, Rect, Toast, ToastKind, UiState, Vec2};
 use daisy_app::win32::{self, Hwnd};
 use daisy_app::{avatars, live};
-use daisy_ipc::{FriendPicker, GameInviteInfo, UiCommand};
+use daisy_ipc::{FriendPicker, GameInviteInfo, OverlayInput, OverlaySurfaceInfo, UiCommand};
 use gpui::{
     actions, canvas, div, prelude::*, px, App, Context, DispatchPhase, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, MouseMoveEvent, MouseUpEvent, Point, Pixels, ScrollHandle, Subscription, WeakEntity, Window,
@@ -141,6 +147,19 @@ pub struct Overlay {
     avatar_tx: Option<UnboundedSender<String>>,
     avatars_requested: HashSet<String>,
     pics: HashMap<String, Arc<Path>>,
+    /// The game surface the overlay is drawn into; `None`: the topmost window.
+    comp: Option<Compositor>,
+    /// The game that last asked for the overlay (its surface is preferred).
+    surface_game: Option<u32>,
+    /// The game's forwarded input → our window's messages.
+    input: InputMapper,
+    /// Bumped whenever the surface's pixels change behind GPUI's back (cleared, or a new surface); `rendered_epoch` is
+    /// its value at the last render, so a frame drawn before that reset is never copied over it.
+    frame_epoch: u64,
+    rendered_epoch: u64,
+    capture_scheduled: bool,
+    /// The cursor last sent to the game (`IDC_*`).
+    last_cursor: Option<u32>,
     _subs: Vec<Subscription>,
 }
 
@@ -216,17 +235,18 @@ impl Overlay {
             }),
             // Alt+Tab, Win+D, a click on another app or monitor, a link opening the browser: close at once, so no
             // click-blocking shade is left over the desktop, and leave focus wherever the user went.
+            // (In a game's surface the window is never active: the game keeps the foreground.)
             cx.observe_window_activation(window, |this, window, cx| {
-                if !window.is_window_active() && this.model.open {
+                if !window.is_window_active() && this.model.open && this.comp.is_none() {
                     this.dismiss(cx);
                 }
             }),
         ];
 
-        // Toast lifetimes.
+        // Toast lifetimes (and a surface frame that waited out a lost `OverlayFrameConsumed`).
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(225)).await;
-            if this.update_in(cx, |this, _window, cx| this.tick(cx)).is_err() {
+            if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
                 break;
             }
         })
@@ -263,6 +283,13 @@ impl Overlay {
             avatar_tx: opts.avatars.clone(),
             avatars_requested: HashSet::new(),
             pics: HashMap::new(),
+            comp: None,
+            surface_game: None,
+            input: InputMapper::default(),
+            frame_epoch: 0,
+            rendered_epoch: 0,
+            capture_scheduled: false,
+            last_cursor: None,
             _subs: subs,
         };
         // The preview's placeholder people (live data asks once the daemon's snapshot arrives).
@@ -353,10 +380,6 @@ impl Overlay {
         self.hwnd
     }
 
-    pub fn model_mut(&mut self) -> &mut OverlayModel {
-        &mut self.model
-    }
-
     fn send(&self, cmd: UiCommand) {
         if let Some(tx) = &self.commands {
             let _ = tx.send(cmd);
@@ -365,9 +388,25 @@ impl Overlay {
 
     // ----- open / close -----
 
+    /// A control pipe message. The surface's pacing and input are handled on their own (they come at the game's
+    /// frame and input rate, and change nothing else); everything else goes through the model and a re-render.
+    pub fn on_control(&mut self, msg: ControlMsg, window: &mut Window, cx: &mut Context<Self>) {
+        match self.model.apply_control(msg) {
+            Intent::FrameConsumed { game_pid, generation } => self.frame_consumed(game_pid, generation, window, cx),
+            Intent::SurfaceInput { game_pid, input } => self.surface_input(game_pid, &input),
+            intent => {
+                self.sync_live();
+                self.handle_intent(intent, window, cx);
+                cx.notify();
+            }
+        }
+    }
+
     pub fn handle_intent(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
         match intent {
             Intent::None => {}
+            Intent::FrameConsumed { game_pid, generation } => self.frame_consumed(game_pid, generation, window, cx),
+            Intent::SurfaceInput { game_pid, input } => self.surface_input(game_pid, &input),
             Intent::Open { source, game_pid } => {
                 self.open(source, game_pid, window, cx);
                 if let TriggerSource::InGame { section } = source {
@@ -403,8 +442,196 @@ impl Overlay {
         }
         self.sync_game(cx);
         self.sync_chat_view(cx);
+        // A game's surface came, went or was resized.
+        self.sync_surface(cx);
         // Game pids / session may have changed what the closed layer shows.
         self.sync_closed_layer(cx);
+    }
+
+    // ----- the game's in-game overlay surface -----
+
+    /// Draw into the surface of the game that asked (else the first running game's), or into the topmost window
+    /// when no game has one.
+    fn sync_surface(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.model.surface_for(self.surface_game).cloned();
+        match offscreen::surface_change(self.comp.as_ref().map(|c| &c.info), wanted.as_ref()) {
+            SurfaceChange::Keep => {}
+            SurfaceChange::Enter(new) => self.attach_surface(new, cx),
+            SurfaceChange::Switch { new, clear_old } => {
+                if clear_old {
+                    // The other game still composites our last frame: take it down there.
+                    self.clear_surface();
+                }
+                self.attach_surface(new, cx);
+            }
+            SurfaceChange::Leave => self.detach_surface(cx),
+        }
+    }
+
+    fn attach_surface(&mut self, info: OverlaySurfaceInfo, cx: &mut Context<Self>) {
+        let (game_pid, generation, w, h) = (info.game_pid, info.generation, info.width, info.height);
+        let comp = match Compositor::open(info) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(game_pid, generation, error = %e, "cannot open the game's overlay surface; using the window");
+                if self.comp.is_some() {
+                    self.detach_surface(cx);
+                }
+                return;
+            }
+        };
+        tracing::info!(game_pid, generation, w, h, "drawing the overlay into the game's surface");
+        let entering = self.comp.replace(comp).is_none();
+        self.frame_epoch += 1;
+        self.last_cursor = None;
+        offscreen::subclass::set_compositing(true);
+        if entering {
+            self.input = InputMapper::new(offscreen::window::caps_lock_on());
+            if self.model.open {
+                // Open as a topmost window until now: move it into the game, which hands over its input once told
+                // the overlay is up.
+                self.restore_to = None;
+                self.send(UiCommand::SetOverlayOpen { open: true });
+            }
+        }
+        self.closed_layer_shown = !self.model.open && self.closed_layer_has_content();
+        if self.model.open || self.closed_layer_shown {
+            self.show_surface_window(cx);
+        } else {
+            let hwnd = self.hwnd;
+            cx.spawn(async move |_this, _cx| win32::hide(hwnd)).detach();
+        }
+        cx.notify();
+    }
+
+    /// The game's surface is gone: back to the topmost window (the daemon has closed the overlay in that game).
+    fn detach_surface(&mut self, cx: &mut Context<Self>) {
+        let Some(comp) = self.comp.take() else { return };
+        tracing::info!(game_pid = comp.game_pid(), "the game's overlay surface is gone; using the window");
+        offscreen::subclass::set_compositing(false);
+        self.input = InputMapper::default();
+        self.dismiss(cx);
+        let hwnd = self.hwnd;
+        cx.spawn(async move |_this, _cx| offscreen::window::leave_surface(hwnd)).detach();
+        // Re-show the closed layer (toasts, HUD) as the topmost window if it has anything.
+        self.closed_layer_shown = false;
+        self.sync_closed_layer(cx);
+    }
+
+    /// Show the cloaked, off-screen window at the surface's size, so GPUI draws it.
+    fn show_surface_window(&self, cx: &mut Context<Self>) {
+        let Some(c) = &self.comp else { return };
+        let (hwnd, w, h) = (self.hwnd, c.info.width, c.info.height);
+        // Deferred like in `open`: these Win32 calls re-enter the window procedure.
+        cx.spawn(async move |_this, _cx| offscreen::window::show_for_surface(hwnd, w, h)).detach();
+    }
+
+    /// Wipe our pixels from the surface (nothing of ours over the game) and tell the game.
+    fn clear_surface(&mut self) {
+        self.frame_epoch += 1;
+        let Some(c) = &mut self.comp else { return };
+        let cmd = match c.clear() {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                tracing::warn!(game_pid = c.game_pid(), error = %e, "cannot clear the game's overlay surface");
+                None
+            }
+        };
+        if let Some(cmd) = cmd {
+            c.pacer.sent(Instant::now());
+            self.send(cmd);
+        }
+    }
+
+    /// Copy the frame GPUI drew last into the surface (called right after it was drawn, or when the game caught up).
+    /// A frame that changed something is followed by another look on the next frame: GPU-side animations (the
+    /// loading spinner's `TimedTransformation`) move without a re-render, so that keeps them going at the game's pace
+    /// and stops one frame after everything is still.
+    fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let Some(c) = &mut self.comp else { return };
+        // That frame predates a clear or a new surface: the draw that follows is copied instead.
+        if self.rendered_epoch != self.frame_epoch {
+            return;
+        }
+        if !c.pacer.can_send(now) {
+            c.pacer.defer();
+            return;
+        }
+        let img = match window.render_to_image() {
+            Ok(img) => img,
+            Err(e) => {
+                tracing::warn!("cannot read the overlay frame back: {e:#}");
+                return;
+            }
+        };
+        let cmd = match c.present(img.as_raw(), img.width(), img.height()) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                // Retried from `tick`.
+                tracing::debug!(error = %e, "overlay frame skipped");
+                c.pacer.defer();
+                None
+            }
+        };
+        if let Some(cmd) = cmd {
+            c.pacer.sent(now);
+            self.send(cmd);
+            self.request_capture(window, cx);
+        }
+    }
+
+    /// After each draw while a surface is in use: copy the frame once it is on the GPU.
+    fn schedule_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rendered_epoch = self.frame_epoch;
+        self.request_capture(window, cx);
+    }
+
+    /// Capture on the next frame (once, however often asked before then).
+    fn request_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.comp.is_none() || std::mem::replace(&mut self.capture_scheduled, true) {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.capture_scheduled = false;
+                this.capture(window, cx);
+            });
+        });
+    }
+
+    fn frame_consumed(&mut self, game_pid: u32, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.comp.as_mut().filter(|c| c.is(game_pid, generation)) else { return };
+        if c.pacer.consumed() {
+            self.capture(window, cx);
+        }
+    }
+
+    /// The player's input in the game, while the overlay is open there: replayed on our window, in order.
+    fn surface_input(&mut self, game_pid: u32, input: &OverlayInput) {
+        if !self.model.open || self.comp.as_ref().is_none_or(|c| c.game_pid() != game_pid) {
+            return;
+        }
+        let origin = match input {
+            OverlayInput::Wheel { .. } => win32::client_rect_on_screen(self.hwnd).map_or((0, 0), |r| (r.left, r.top)),
+            _ => (0, 0),
+        };
+        let messages = self.input.map(input, origin);
+        offscreen::window::post(self.hwnd, &messages);
+    }
+
+    /// GPUI changed the cursor (window subclass): show the same one in the game while the overlay is open there (the
+    /// last one is sent again on open).
+    pub fn cursor_changed(&mut self, hcursor: isize) {
+        let Some(game_pid) = self.comp.as_ref().map(Compositor::game_pid) else { return };
+        let Some(cursor) = offscreen::window::cursor_id(hcursor) else { return };
+        if self.last_cursor != Some(cursor) {
+            self.last_cursor = Some(cursor);
+            if self.model.open {
+                self.send(UiCommand::SetOverlayCursor { game_pid, cursor });
+            }
+        }
     }
 
     /// Live, while the open Chat panel shows a channel: load its messages if none are, tell Ubisoft it has been read,
@@ -506,9 +733,21 @@ impl Overlay {
         if self.model.open {
             return;
         }
+        // The game that asked gets the overlay in its own surface, if it has one.
+        if game_pid.is_some() {
+            self.surface_game = game_pid;
+            self.sync_surface(cx);
+        }
         let overlay = self.hwnd;
-        let (rect, restore_to) = self.target(game_pid);
-        tracing::info!(%source, ?restore_to, ?rect, "opening overlay");
+        let in_game = self.comp.as_ref().map(|c| (c.game_pid(), c.info.width, c.info.height));
+        let (rect, restore_to) = match in_game {
+            Some(_) => (win32::Rect::default(), None),
+            None => self.target(game_pid),
+        };
+        match in_game {
+            Some((pid, w, h)) => tracing::info!(%source, game_pid = pid, w, h, "opening overlay in the game's surface"),
+            None => tracing::info!(%source, ?restore_to, ?rect, "opening overlay"),
+        }
         self.restore_to = restore_to;
         self.model.set_open(true, Some(source));
         self.send(UiCommand::SetOverlayOpen { open: true });
@@ -534,6 +773,19 @@ impl Overlay {
         // Win32 calls that synchronously re-enter GPUI's window procedure (WM_SIZE, WM_ACTIVATE, ...) must not run
         // while the App is borrowed, i.e. inside this update. Run them on the next main-loop turn instead.
         let focus = self.focus.clone();
+        if let Some((game_pid, w, h)) = in_game {
+            // In the game: the game keeps the foreground and forwards the input; only GPUI's own focus moves.
+            self.input = InputMapper::new(offscreen::window::caps_lock_on());
+            if let Some(cursor) = self.last_cursor {
+                self.send(UiCommand::SetOverlayCursor { game_pid, cursor });
+            }
+            cx.spawn_in(window, async move |_this, cx| {
+                offscreen::window::show_for_surface(overlay, w, h);
+                let _ = cx.update(|window, cx| window.focus(&focus, cx));
+            })
+            .detach();
+            return;
+        }
         cx.spawn_in(window, async move |_this, cx| {
             win32::place_topmost(overlay, rect);
             win32::set_click_through(overlay, false);
@@ -578,15 +830,27 @@ impl Overlay {
         self.closed_layer_shown = keep;
         cx.notify();
 
-        // Deferred like in `open`: these Win32 calls re-enter the window procedure.
         let overlay = self.hwnd;
+        if self.comp.is_some() {
+            // In the game: let go of any key or button still held, and with nothing left to show take our pixels off
+            // the game at once (the game got its input back with `SetOverlayOpen { open: false }`).
+            let release = self.input.release();
+            offscreen::window::post(overlay, &release);
+            if !keep {
+                self.clear_surface();
+                cx.spawn(async move |_this, _cx| win32::hide(overlay)).detach();
+            }
+            return;
+        }
+
+        // Deferred like in `open`: these Win32 calls re-enter the window procedure.
         cx.spawn(async move |_this, _cx| {
             win32::set_click_through(overlay, true);
             if !keep {
                 win32::hide(overlay);
             }
-            if let Some(game) = restore_to.filter(|h| h.is_alive()) {
-                win32::force_foreground(game);
+            if let Some(game) = restore_to {
+                win32::hand_back_focus(game);
             }
         })
         .detach();
@@ -615,6 +879,16 @@ impl Overlay {
         }
         self.closed_layer_shown = want;
         let overlay = self.hwnd;
+        if self.comp.is_some() {
+            if want {
+                self.show_surface_window(cx);
+            } else {
+                // The last toast went: take it off the game now, and stop drawing (0 fps while there is nothing).
+                self.clear_surface();
+                cx.spawn(async move |_this, _cx| win32::hide(overlay)).detach();
+            }
+            return;
+        }
         let rect = want.then(|| self.target(None).0);
         // Deferred like in `open`: these Win32 calls re-enter the window procedure.
         cx.spawn(async move |_this, _cx| match rect {
@@ -821,10 +1095,14 @@ impl Overlay {
         cx.notify();
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.ui.expire_toasts(Instant::now()) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if self.ui.expire_toasts(now) {
             cx.notify();
             self.sync_closed_layer(cx);
+        }
+        if self.comp.as_ref().is_some_and(|c| c.pacer.overdue(now)) {
+            self.capture(window, cx);
         }
     }
 
@@ -1214,6 +1492,8 @@ impl Render for Overlay {
         if self.drag.is_none() && !self.ui.capturing_hotkey {
             self.persist();
         }
+        // In a game's surface: copy this frame there once it is drawn.
+        self.schedule_capture(window, cx);
         let open = self.model.open;
 
         div()

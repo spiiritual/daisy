@@ -67,6 +67,8 @@ features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    # The in-game overlay's shared-memory surface (`overlay.rs`).
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",

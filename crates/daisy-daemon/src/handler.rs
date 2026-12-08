@@ -18,6 +18,7 @@ use crate::club::{ClubBackend, ClubState};
 use crate::dmx::GameTicketProvider;
 use crate::framing::{read_frame, write_frame};
 use crate::friends::FriendsState;
+use crate::overlay::{OverlayCommand, OverlayRegistry};
 use crate::profiles::ProfileLookup;
 use crate::proto::*;
 use crate::social::SocialState;
@@ -91,6 +92,8 @@ pub struct AppState {
     next_conn_id: AtomicU64,
     /// Held while pushing, so overlay state pushes go out in the order they were set.
     overlay_open: Mutex<bool>,
+    /// `overlay64.dll` connections and their in-game surfaces (`crate::overlay`).
+    overlays: OverlayRegistry,
     /// An `OverlayShowReq` that came while no UI was connected, and when: the next UI to connect within
     /// [`PENDING_SHOW_TTL`] gets it.
     pending_show: Mutex<Option<(Instant, DaemonEvent)>>,
@@ -167,6 +170,7 @@ impl AppState {
             ipc_conns: Mutex::new(HashMap::new()),
             next_conn_id: AtomicU64::new(1),
             overlay_open: Mutex::new(false),
+            overlays: OverlayRegistry::default(),
             pending_show: Mutex::new(None),
             events: broadcast::channel(EVENT_BUFFER).0,
             control_clients: Mutex::new(0),
@@ -313,7 +317,13 @@ impl AppState {
             invites: self.social.invites(),
             chat_channels: self.chat_channels(),
             club: Box::new(self.club_info()),
+            overlay_surfaces: self.overlays.surfaces(),
         }
+    }
+
+    /// `overlay64.dll` connections and their in-game surfaces.
+    pub fn overlays(&self) -> &OverlayRegistry {
+        &self.overlays
     }
 
     /// Friends, requests and our presence (fed by `crate::friends::spawn`).
@@ -338,8 +348,10 @@ impl AppState {
         *lock(&self.overlay_open)
     }
 
-    /// Record the overlay as open or closed. On a change, tell UI clients and push `OverlayStateChangedPush` to
-    /// every ready `uplay_ipc` connection; returns how many it was queued for (`0` when nothing changed).
+    /// Record the overlay as open or closed. On a change, tell UI clients, push `OverlayStateChangedPush` to every
+    /// ready `uplay_ipc` connection and `UiOpenedPush` / `UiClosedPush` to every `overlay64.dll` connection (which
+    /// hands the game's input to the overlay, or back); returns how many `uplay_ipc` connections it was queued for
+    /// (`0` when nothing changed).
     pub fn set_overlay_open(&self, open: bool) -> usize {
         let mut current = lock(&self.overlay_open);
         if *current == open {
@@ -347,8 +359,9 @@ impl AppState {
             return 0;
         }
         *current = open;
-        // Under the lock, so UI clients see state changes in the order they happened.
+        // Under the lock, so UI clients and the DLLs see state changes in the order they happened.
         self.emit(DaemonEvent::OverlayStateChanged { open });
+        self.overlays.broadcast(OverlayCommand::Ui { open });
         let sent = self.push_ready(|_| IpcRsp::overlay_state(open));
         tracing::info!(open, connections = sent, "OverlayStateChangedPush");
         sent
@@ -928,7 +941,8 @@ where
 }
 
 /// Counts a control-pipe client for its lifetime. When the last one goes, an open overlay is closed (so the game
-/// takes the cursor back) and pending pickers are cancelled.
+/// takes the cursor back), in-game surfaces are wiped (nothing stale stays drawn over the game) and pending pickers
+/// are cancelled.
 struct ControlClientGuard {
     state: Arc<AppState>,
 }
@@ -950,6 +964,7 @@ impl Drop for ControlClientGuard {
                 tracing::warn!("last daisy-app client left with the overlay open; hiding it so the game gets the cursor back");
                 self.state.set_overlay_open(false);
             }
+            self.state.overlays.broadcast(OverlayCommand::Clear);
             self.state.cancel_all_pickers();
         }
     }
@@ -1064,6 +1079,17 @@ where
                         if !state.club().refresh() {
                             tracing::info!("RefreshClub: the Club isn't running (no session yet, or no backend)");
                         }
+                    }
+                    Ok(UiCommand::OverlayFrameReady { game_pid, generation, dirty }) => {
+                        if !state.overlays.send_to(game_pid, OverlayCommand::FrameReady { generation, dirty }) {
+                            tracing::debug!(game_pid, generation, "OverlayFrameReady for a game with no in-game surface; ignored");
+                        }
+                    }
+                    Ok(UiCommand::SetOverlayCursor { game_pid, cursor }) => {
+                        state.overlays.send_to(game_pid, OverlayCommand::Cursor(cursor));
+                    }
+                    Ok(UiCommand::OverlayIme { game_pid, action }) => {
+                        state.overlays.send_to(game_pid, OverlayCommand::Ime(action));
                     }
                     // Every action command has an id, so it was taken by the first arm.
                     Ok(_) => {}

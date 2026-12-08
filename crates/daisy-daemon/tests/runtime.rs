@@ -859,6 +859,13 @@ async fn live_cdn_installer_index_and_signed_dll() {
     let p = t.path().join("uplay_r264.dll");
     fs::write(&p, &dll).unwrap();
     assert_eq!(runtime::Authenticode.signer(&p).unwrap(), runtime::UBISOFT_SIGNER);
+    for name in ["overlay64.dll", "overlay.dll"] {
+        let bytes = runtime::fetch_installer_file(&fetcher, runtime::INSTALLER_URL, &index, name).await.unwrap();
+        let p = t.path().join(name);
+        fs::write(&p, &bytes).unwrap();
+        assert_eq!(runtime::Authenticode.signer(&p).unwrap(), runtime::UBISOFT_SIGNER, "{name}");
+        println!("live: {name} {} bytes, signed by Ubisoft", bytes.len());
+    }
     println!("live: launcher build {}, {} root files, uplay_r264.dll {} bytes", version.trim(), index.files.len(), dll.len());
 }
 

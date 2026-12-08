@@ -1,7 +1,8 @@
 //! `daisy-app`: the GPUI in-game overlay. Everything but the GPUI view lives here so it can be tested without a
 //! window: the control pipe client ([`control`]), global hotkey ([`hotkey`]), live session model ([`model`]), panel
 //! data ([`data`], [`live`]), UI state and layout math ([`state`]), persisted settings ([`settings_store`]), HWND
-//! plumbing ([`win32`]), PNG screenshots ([`capture`]) and cached Ubisoft profile pictures ([`avatars`]).
+//! plumbing ([`win32`]), PNG screenshots ([`capture`]), cached Ubisoft profile pictures ([`avatars`]) and drawing
+//! into a game's in-game overlay surface ([`offscreen`]).
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -13,6 +14,7 @@ pub mod data;
 pub mod hotkey;
 pub mod live;
 pub mod model;
+pub mod offscreen;
 pub mod settings_store;
 pub mod state;
 pub mod win32;

@@ -544,6 +544,53 @@ async fn the_overlay_runs_only_during_a_session_and_quits_cleanly() {
     stop(&ctl, task).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_in_game_overlay_pipe_lives_only_for_the_session() {
+    use daisy_daemon::framing::read_frame;
+    use daisy_daemon::overlay::SharedSurface;
+    use daisy_daemon::overlay_proto::{Req, StartReq, Upstream};
+    use prost::Message;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    let factory = FakeSessions::new(None);
+    let (names, ctl, task) = start(factory.clone(), None).await;
+    assert!(ServerOptions::new().first_pipe_instance(true).create(&names.overlay).is_ok(), "no overlay pipe while dormant");
+
+    for round in 1..=2u32 {
+        // The game's real order: it registers on uplay_api_process, then overlay64.dll connects (once, no retry),
+        // then InitReq goes out on uplay_ipc.
+        let mut api = connect(&names.api_process).await;
+        let reg = ApiProcessIn { register: Some(ProcessRegIn { product_id: UNO, pid: round, api_version: 1, unknown5: 1 }) };
+        send(&mut api, &reg).await;
+        assert_eq!(recv::<ApiProcessOut>(&mut api).await, ApiProcessOut::registered());
+        let mut dll = ClientOptions::new().open(&names.overlay).expect("the overlay pipe is up before the game's InitReq");
+        let (ipc, init) = game_init(&names, UNO, round).await;
+        assert_eq!(init.result, 1);
+
+        let start = Upstream { req: Some(Req { start: Some(StartReq { width: 16, height: 8, pid: round }), ..Default::default() }) };
+        write_frame(&mut dll, &start.encode_to_vec()).await.unwrap();
+        let rsp = timeout(LONG, read_frame(&mut dll)).await.unwrap().unwrap().unwrap();
+        let rsp = daisy_daemon::overlay_proto::Downstream::decode(rsp.as_slice()).unwrap();
+        let ok = rsp.rsp.and_then(|r| r.start).and_then(|s| s.success).expect("StartSuccessRsp");
+        drop(SharedSurface::open(&ok.shared_memory_name, &ok.shared_memory_mutex_name, 16, 8).expect("the surface exists"));
+
+        // The game goes; the DLL's connection is still open (it is not a game connection: it can't hold the session).
+        drop((api, ipc));
+        wait_status(&ctl, "dormant", LONG).await;
+        // Teardown closed it, unmapped the surface and dropped the session state: nothing is left behind.
+        // (Pushes sent after StartSuccessRsp, e.g. the arrow cursor, may still be queued; drain them to EOF.)
+        timeout(LONG, async {
+            while let Ok(Some(_)) = read_frame(&mut dll).await {}
+        })
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the DLL's pipe was not closed"));
+        assert!(SharedSurface::open(&ok.shared_memory_name, &ok.shared_memory_mutex_name, 16, 8).is_err(), "round {round}: surface freed");
+        assert_eq!(factory.live_states(), 0, "round {round}: no session state kept alive");
+        assert!(ServerOptions::new().first_pipe_instance(true).create(&names.overlay).is_ok(), "round {round}: overlay pipe gone");
+    }
+    stop(&ctl, task).await;
+}
+
 #[test]
 fn one_listener_per_session() {
     let Some(first) = listen::claim_instance().unwrap() else {

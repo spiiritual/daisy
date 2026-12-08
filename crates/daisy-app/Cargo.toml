@@ -14,11 +14,12 @@ path = "src/main.rs"
 
 [dependencies]
 daisy-ipc = { path = "../daisy-ipc" }
-# Pinned to zed-industries/zed main as of 2026-12-04.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4" }
+# Pinned to zed-industries/zed main as of 2026-12-04. `test-support` (here and on gpui_platform) is for
+# `Window::render_to_image()`: the in-game overlay surface reads each frame back with it (see `offscreen`).
+gpui = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4", features = ["test-support"] }
 # The platform backends now live in separate crates; `gpui_platform::application()` picks the one for this OS
 # (gpui_windows here) and turns on gpui's `windows-manifest` (per-monitor DPI awareness).
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "e0c88ef2133859cfe0259df9db2b80570588cda4", features = ["test-support"] }
 raw-window-handle = "0.6"
 # Profile pictures from Ubisoft's avatar CDN (`avatars`); same build as daisy-daemon's (rustls, no default features).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -33,7 +34,10 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Memory",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

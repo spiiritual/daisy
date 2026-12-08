@@ -2,7 +2,7 @@
 
 use daisy_ipc::{
     ActionKind, ChatChannelInfo, ChatMessageInfo, ClubInfo, DaemonEvent, FriendInfo, FriendPicker, FriendRequestInfo,
-    GameInviteInfo, PresenceStatus, SessionSummary,
+    GameInviteInfo, OverlayInput, OverlaySurfaceInfo, PresenceStatus, SessionSummary,
 };
 
 use crate::control::ControlMsg;
@@ -63,6 +63,10 @@ pub enum Intent {
     ConnectionLost,
     /// The daemon that started us is gone: quit (no orphan overlay).
     Quit,
+    /// `game_pid`'s surface `generation` took every frame sent so far: the next may go out.
+    FrameConsumed { game_pid: u32, generation: u64 },
+    /// The player's input in `game_pid`, for the overlay drawn there.
+    SurfaceInput { game_pid: u32, input: OverlayInput },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -98,6 +102,9 @@ pub struct OverlayModel {
     pub club: ClubInfo,
     /// Bumped whenever `club` changes.
     pub club_rev: u64,
+    /// In-game overlay surfaces (`overlay64.dll`), at most one per game process: the overlay draws into the game's
+    /// surface instead of its topmost window (see [`crate::offscreen`] and [`OverlayModel::surface_for`]).
+    pub overlay_surfaces: Vec<OverlaySurfaceInfo>,
     /// Started by `daisy-daemon` (`--daemon-pid`): quit when its control pipe goes away instead of waiting for
     /// another daemon.
     pub quit_with_daemon: bool,
@@ -143,7 +150,9 @@ impl OverlayModel {
                 invites,
                 chat_channels,
                 club,
+                overlay_surfaces,
             } => {
+                self.overlay_surfaces = overlay_surfaces;
                 self.set_chat(chat_channels);
                 self.set_club(*club);
                 // `overlay_open` is the daemon's view; the UI is the authority (the control client re-asserts
@@ -223,6 +232,17 @@ impl OverlayModel {
                 self.set_club(ClubInfo { progression, challenges, rewards, achievements, loading, error });
                 Intent::None
             }
+            DaemonEvent::OverlaySurfaceUpdated { surface } => {
+                self.overlay_surfaces.retain(|s| s.game_pid != surface.game_pid);
+                self.overlay_surfaces.push(surface);
+                Intent::None
+            }
+            DaemonEvent::OverlaySurfaceClosed { game_pid, generation } => {
+                self.overlay_surfaces.retain(|s| !(s.game_pid == game_pid && s.generation == generation));
+                Intent::None
+            }
+            DaemonEvent::OverlayFrameConsumed { game_pid, generation } => Intent::FrameConsumed { game_pid, generation },
+            DaemonEvent::OverlayInput { game_pid, input } => Intent::SurfaceInput { game_pid, input },
         }
     }
 
@@ -316,6 +336,13 @@ impl OverlayModel {
         pids.extend(self.active_game_pids.iter().copied().filter(|p| Some(*p) != preferred));
         pids
     }
+
+    /// The surface to draw the overlay into: `preferred`'s (the game that asked), else the first running game's,
+    /// else any. `None`: no game has one, so the overlay uses its topmost window.
+    pub fn surface_for(&self, preferred: Option<u32>) -> Option<&OverlaySurfaceInfo> {
+        let by_pid = |pid: u32| self.overlay_surfaces.iter().find(|s| s.game_pid == pid);
+        self.candidate_pids(preferred).into_iter().find_map(by_pid).or_else(|| self.overlay_surfaces.first())
+    }
 }
 
 #[cfg(test)]
@@ -349,7 +376,58 @@ mod tests {
             invites,
             chat_channels: vec![],
             club: Box::default(),
+            overlay_surfaces: vec![surface(1)],
         })
+    }
+
+    fn surface(generation: u64) -> OverlaySurfaceInfo {
+        OverlaySurfaceInfo {
+            game_pid: 7084,
+            generation,
+            width: 1920,
+            height: 1080,
+            mapping_name: format!("daisy-overlay-{generation}"),
+            mutex_name: format!("daisy-overlay-mutex-{generation}"),
+        }
+    }
+
+    #[test]
+    fn overlay_surfaces_follow_the_daemon() {
+        let mut m = OverlayModel::default();
+        m.apply_control(snapshot(None, vec![], vec![]));
+        assert_eq!(m.overlay_surfaces, [surface(1)]);
+        let ev = |e| ControlMsg::Event(e);
+        // A resize replaces the game's surface.
+        assert_eq!(m.apply_control(ev(DaemonEvent::OverlaySurfaceUpdated { surface: surface(2) })), Intent::None);
+        assert_eq!(m.overlay_surfaces, [surface(2)]);
+        // A close for an old generation is ignored; for the current one it goes.
+        m.apply_control(ev(DaemonEvent::OverlaySurfaceClosed { game_pid: 7084, generation: 1 }));
+        assert_eq!(m.overlay_surfaces.len(), 1);
+        m.apply_control(ev(DaemonEvent::OverlaySurfaceClosed { game_pid: 7084, generation: 2 }));
+        assert!(m.overlay_surfaces.is_empty());
+        // Pacing and input go to the view.
+        assert_eq!(
+            m.apply_control(ev(DaemonEvent::OverlayFrameConsumed { game_pid: 7084, generation: 2 })),
+            Intent::FrameConsumed { game_pid: 7084, generation: 2 }
+        );
+        let input = OverlayInput::MouseMove { x: 3, y: 4 };
+        assert_eq!(
+            m.apply_control(ev(DaemonEvent::OverlayInput { game_pid: 7084, input: input.clone() })),
+            Intent::SurfaceInput { game_pid: 7084, input }
+        );
+    }
+
+    #[test]
+    fn the_surface_used_is_the_asking_games_then_the_first_running_one() {
+        let at = |game_pid, generation| OverlaySurfaceInfo { game_pid, ..surface(generation) };
+        let mut m = OverlayModel { active_game_pids: vec![1, 2], ..Default::default() };
+        assert_eq!(m.surface_for(None), None, "no surface: the topmost window");
+        m.overlay_surfaces = vec![at(2, 20), at(1, 10)];
+        assert_eq!(m.surface_for(None).map(|s| s.game_pid), Some(1), "first running game");
+        assert_eq!(m.surface_for(Some(2)).map(|s| s.game_pid), Some(2), "the game that asked");
+        assert_eq!(m.surface_for(Some(3)).map(|s| s.game_pid), Some(1), "asking game without one");
+        m.overlay_surfaces = vec![at(9, 90)];
+        assert_eq!(m.surface_for(None).map(|s| s.game_pid), Some(9), "a surface whose game isn't listed yet");
     }
 
     fn msg(id: &str, channel: &str, author: &str) -> ChatMessageInfo {

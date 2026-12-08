@@ -17,7 +17,7 @@ All named `\\.\pipe\terminal_<session>_<name>` (session 1 here; derive from the 
 | `game_start_ipc_pipe_` | `UbisoftGameLauncher.exe` | **Yes** — start handshake |
 | `uplay_api_process_ipc_pipe_` | each Siege stage (3 connections) | **Yes** — process registration |
 | `uplay_ipc_pipe_` | each Siege stage (3 connections) | **Yes** — the game API |
-| `uplay_overlay_ipc_pipe_` | `overlay64.dll` (Ubisoft's in-game overlay) | Not served: the Zero-Connect runtime leaves `overlay*.dll` out; Daisy's overlay is `daisy-app` |
+| `uplay_overlay_ipc_pipe_` | `overlay64.dll` (Ubisoft's in-game overlay renderer, loaded by the game's `uplay_r2*.dll`) | For drawing `daisy-app` inside the game (exclusive fullscreen too): see [In-game surface](#in-game-surface-uplay_overlay_ipc_pipe_). `listen` binds it only during a game session. `setup` puts `overlay64.dll` / `overlay.dll` in the runtime |
 | `uplay_aux_ipc_pipe_` | `uplay_aux_r1(64).dll` in Denuvo games (UNO `3352`) | **Yes** for those games — see [Denuvo](#denuvo-uplay_aux_ipc_pipe_) |
 | `uplay_service_ipc_pipe_` | `UplayService.exe` (updater) | No |
 | `upc_api_process_ipc_pipe_standard`, `orbit_…`, `uplay_protocol_…`, `crash_reporter_…` | none seen | Create them anyway in case of probes? (open question) |
@@ -487,7 +487,8 @@ No tickets, emails, CD keys or other secrets cross it. It is optional: if daisy-
 taken) or its accept loop fails, that is logged and the game pipes keep running without it.
 
 - **Daemon → app (`DaemonEvent`):**
-  - `Snapshot {session, active_game_pids, product_id, overlay_open, friends, requests, presence, pickers, invites}`:
+  - `Snapshot {session, active_game_pids, product_id, overlay_open, friends, requests, presence, pickers, invites,
+    overlay_surfaces, …}` (`overlay_surfaces`: see [In-game surface](#in-game-surface-uplay_overlay_ipc_pipe_)):
     first line on every connection, and the answer to `RequestSnapshot` (also sent if the client falls behind, see
     below). `session` is `{profile_id, display_name, username}` or `null` before sign-in. `friends`, `requests`,
     `presence`, `pickers` and `invites` default to `[]`, `[]`, `"Online"`, `[]` and `[]` when missing (older daemons).
@@ -525,6 +526,60 @@ taken) or its accept loop fails, that is logged and the game pipes keep running 
 - A client that falls behind (more than 64 queued events) loses the queued events and gets a fresh `Snapshot` instead.
 - Logs on either side name only kinds, ids the daemon made up (`action_id`, `picker_id`, `invite_id`) and counts:
   never a profile id, friend name or typed name.
+
+## In-game surface (`uplay_overlay_ipc_pipe_`)
+`crates/daisy-daemon/src/overlay.rs`, `overlay_proto.rs` (package `mg.protocol.overlay`, field numbers read from the
+installed `overlay64.dll`'s embedded descriptor). The game's `uplay_r2*.dll` loads Ubisoft's signed `overlay64.dll`
+(32-bit games: `overlay.dll`), presumably from the launcher's `InstallDir` (not yet confirmed; without it the SDK logs
+"cannot load overlay DLL" and the game runs without one); the DLL hooks the game's own swap chain and composites
+a BGRA buffer daisy-daemon shares with it. Daisy injects nothing: `daisy-app` draws into that buffer, the game draws
+it, so it shows inside exclusive-fullscreen games without minimizing them or taking focus.
+
+**Live (Siege, UNO; `daisy-daemon` POC logs):** the DLL connects ~1 ms before the game's `InitReq` and never retries,
+so `listen` binds this pipe synchronously when the session starts (on the game's `uplay_api_process` register, 10–25 ms
+before `InitReq`) and drops it at teardown; dormant, it doesn't exist. Siege sent `StartReq 1920x1080` ~17 s after
+connecting; UNO connected but never sent `StartReq`. Key messages arrive only while the UI is open; clicks always;
+mouse buttons are `0` left, `2` right; `FocusEvent` false/true on Alt+Tab.
+
+**DLL ↔ daemon:**
+- `StartReq {width, height, pid}` → a new zeroed surface; `StartSuccessRsp {shared_memory_name,
+  shared_memory_mutex_name, product_id, ubiservices_application_id, ubiservices_space_id, virtual_controls_enabled:
+  false}`, then `CursorChangePush` (arrow), then `UiOpenedPush` if the overlay is already open. Bad size →
+  `StartFailureRsp`.
+- `ResizeReq` → a new surface (new generation), `ResizeSuccessRsp {names}`; the old one is dropped.
+- Frames: daemon `ViewUpdatedRsp {dirty rects, version}` → DLL copies → `BufferReadyReq`. One update in flight; rects
+  that arrive meanwhile are merged (over 8 → their bounding box) and go out on the next `BufferReadyReq`.
+- `UiOpenedPush` / `UiClosedPush` follow `SetOverlayOpen` (and the daemon's own closes): open, the game hands its input
+  to the overlay; closed, it keeps it.
+- `CloseUiReq` (Esc in game) and `FocusEventReq {focus: false}` while open close the overlay
+  (`OverlayStateChanged {open: false}` to every app).
+- `RefreshUiReq` re-announces the whole surface; `UpdateFpsReq` is ignored; `VideoFrameReadyReq` (16) is video capture,
+  not overlay frames, and is ignored like the screenshot and streaming requests.
+- The DLL's connection is not a game connection: it doesn't hold a `listen` session open.
+
+**Daemon ↔ `daisy-app` (control pipe JSON, `crates/daisy-ipc`):**
+- Events: `OverlaySurfaceUpdated {surface}` (a surface was created: start or resize; replaces any earlier one for that
+  `game_pid`), `OverlaySurfaceClosed {game_pid, generation}` (unmapped by the daemon; close your handles),
+  `OverlayFrameConsumed {game_pid, generation}` (the DLL copied the last frame and nothing is pending: the next
+  `OverlayFrameReady` goes straight out), `OverlayInput {game_pid, input}` (only while open; `input` is tagged by
+  `kind`: `Key {message, w_param, l_param}` (raw Win32 `WM_*`, `l_param` bit 31 set on key-up), `MouseMove {x, y}` (at
+  most one per 4 ms; the held-back last one arrives before any other input), `MouseDown|MouseUp|MouseDoubleClick
+  {button}`, `Wheel {dx, dy}`, `ImeCommit {text}`, `ImeComposition {text, start?}`, `ImeCancel`, `ImeCandidates
+  {candidates, selected?}`). `Snapshot.overlay_surfaces` lists the live surfaces (sorted by `game_pid, generation`).
+- `surface`: `{game_pid, generation, width, height, mapping_name, mutex_name}`; names are
+  `daisy_overlay_view_<pid>_<generation>` / `daisy_overlay_mutex_<pid>_<generation>` in the session namespace (no
+  `Global\`/`Local\` prefix). `generation` is unique per surface within a daemon run.
+- Commands (not actions; no `ActionResult`): `OverlayFrameReady {game_pid, generation, dirty: [{x, y, width,
+  height}]}` (empty = the whole surface; rects are clipped, a stale `generation` is ignored),
+  `SetOverlayCursor {game_pid, cursor}` (a Win32 `IDC_*` id, e.g. `32512` arrow, `32513` I-beam, `32649` hand),
+  `OverlayIme {game_pid, action}` (`{"kind": "ClearComposition"}` or `{"kind": "SelectCandidate", "index"}`).
+- Layout: a pagefile-backed mapping of exactly `width * height * 4` bytes, no header, top-down rows, stride
+  `width * 4`, BGRA8 premultiplied alpha (fully transparent = all zeroes: the game shows through).
+- Drawing: `OpenFileMappingW(FILE_MAP_WRITE)` + `MapViewOfFile`, `OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE)`;
+  per frame `WaitForSingleObject(mutex, ~100 ms)` (`WAIT_ABANDONED` counts as acquired; on timeout skip the frame),
+  write, `ReleaseMutex` on the same thread, then `OverlayFrameReady` with the changed rects.
+- When the last `daisy-app` leaves, every surface is wiped to transparent (and the overlay closed); when the DLL goes
+  away, its surface is unmapped, `OverlaySurfaceClosed` is sent, and an open overlay closes if no other surface is up.
 
 ## Overlay auto-start (`daisy-app` from `daisy-daemon`)
 `crates/daisy-daemon/src/overlay_spawn.rs`. In both `serve` (launcher) and `run` modes, daisy-daemon starts
@@ -910,15 +965,16 @@ There is no MSVC runtime, libcrypto or Qt among the imports; everything is linke
 | `uplay_aux_r164.dll` / `uplay_aux_r1.dll` | Ubisoft | Denuvo activation helper (`uplay_aux_ipc_pipe_`) |
 | `ubiorbitapi_r264.dll` / `ubiorbitapi_r2.dll` | Ubisoft | Orbit API (older titles' cloud saves) |
 | `UbisoftGameLauncher.exe` / `UbisoftGameLauncher64.exe` | Ubisoft | game starter (`game_start` pipe) |
+| `overlay64.dll` / `overlay.dll` | Ubisoft | in-game overlay renderer the SDK loads; `daisy-app` draws into it ([In-game surface](#in-game-surface-uplay_overlay_ipc_pipe_)) |
 | `discord-rpc.x86.dll` / `discord-rpc.x64.dll` | Ubisoft | imported by the game starters |
 | `steam_api.dll` / `steam_api64.dll` | Valve Corp. | imported by the game starters |
 | `version.txt` | (data) | launcher build, e.g. `13423` |
 
-That is about 21 MB, against hundreds of MB for Ubisoft Connect. Left out:
+That is about 26 MB, against hundreds of MB for Ubisoft Connect. Left out:
 - `upc.exe` (ours replaces it);
-- `UplayWebCore.exe`, `libcef.dll`, `chrome_elf.dll`, the `.pak` files and `locales\` (Chromium);
+- `UplayWebCore.exe`, `libcef.dll`, `chrome_elf.dll`, the `.pak` files and `locales\` (Chromium, which also draws
+  Ubisoft's own overlay UI: Daisy's is `daisy-app`);
 - `UplayService.exe`, `UpcElevationService.exe`, `UplayCrashReporter.exe` and `UbisoftExtension.exe`;
-- `overlay*.dll` (Ubisoft's in-game overlay; Daisy has its own);
 - the GL/Vulkan DLLs, `data\`, `shareplay\`, and the installer/uninstaller.
 
 Every PE needs a valid Authenticode signature from its signer above. The check uses `WinVerifyTrust` with no UI and no

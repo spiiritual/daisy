@@ -51,7 +51,7 @@ pub const UPC_EXE: &str = "upc.exe";
 pub const UBISOFT_SIGNER: &str = "UBISOFT ENTERTAINMENT INC.";
 pub const VALVE_SIGNER: &str = "Valve Corp.";
 
-/// Largest runtime file accepted (the biggest, `uplay_r164.dll`, is 2.3 MB).
+/// Largest runtime file accepted (the biggest, `overlay64.dll`, is 2.4 MB).
 pub const MAX_RUNTIME_FILE: u64 = 64 * 1024 * 1024;
 /// Largest NSIS header accepted (the installer's is 1.5 MB inflated).
 pub const MAX_NSIS_HEADER: u64 = 32 * 1024 * 1024;
@@ -71,7 +71,8 @@ const fn ubi(name: &'static str, role: &'static str) -> RuntimeFile {
 }
 
 /// The minimal runtime, from the loaders and the PE import tables (launcher 13423; see `docs/protocol.md`). No
-/// Chromium, services, overlay or installer, and no `upc.exe` (ours replaces it).
+/// Chromium, services, crash reporter or installer, and no `upc.exe` (ours replaces it). The overlay DLLs are only the
+/// renderer the game SDK loads itself; Ubisoft's overlay UI (Chromium) is not here: daisy-app draws into it.
 pub const RUNTIME_FILES: &[RuntimeFile] = &[
     ubi("uplay_r264.dll", "UPC API r2, 64-bit (upc_r2_loader64.dll loads <InstallDir>\\uplay_r264.dll)"),
     ubi("uplay_r2.dll", "UPC API r2, 32-bit (upc_r2_loader.dll)"),
@@ -81,6 +82,8 @@ pub const RUNTIME_FILES: &[RuntimeFile] = &[
     ubi("uplay_aux_r1.dll", "Denuvo activation helper, 32-bit"),
     ubi("ubiorbitapi_r264.dll", "Orbit API (cloud saves) for older titles, 64-bit"),
     ubi("ubiorbitapi_r2.dll", "Orbit API (cloud saves) for older titles, 32-bit"),
+    ubi("overlay64.dll", "in-game overlay renderer, 64-bit (uplay_r264.dll loads it; daisy-app draws into it)"),
+    ubi("overlay.dll", "in-game overlay renderer, 32-bit (uplay_r2.dll)"),
     ubi("UbisoftGameLauncher.exe", "game starter upc.exe hands games to (game_start pipe)"),
     ubi("UbisoftGameLauncher64.exe", "64-bit game starter"),
     ubi("discord-rpc.x86.dll", "imported by UbisoftGameLauncher.exe"),
@@ -1513,10 +1516,16 @@ mod tests {
     fn runtime_list_has_no_chromium_or_services() {
         for f in RUNTIME_FILES {
             let n = f.name.to_lowercase();
-            for bad in ["webcore", "libcef", "chrome", "qt", "service", "upc.exe", "overlay", "crash", "install"] {
+            for bad in ["webcore", "libcef", "cef", "chrome", "qt", "service", "upc.exe", "crash", "install"] {
                 assert!(!n.contains(bad), "{n} must not be in the runtime");
             }
+            // The only overlay files are the renderer the SDK loads (Ubisoft-signed, Authenticode-checked like the rest).
+            if n.contains("overlay") {
+                assert!(["overlay64.dll", "overlay.dll"].contains(&n.as_str()), "{n} must not be in the runtime");
+                assert_eq!(f.signer, Some(UBISOFT_SIGNER), "{n}");
+            }
         }
+        assert!(RUNTIME_FILES.iter().any(|f| f.name == "overlay64.dll") && RUNTIME_FILES.iter().any(|f| f.name == "overlay.dll"));
     }
 
     #[test]

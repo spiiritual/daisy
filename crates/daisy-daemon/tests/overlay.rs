@@ -176,6 +176,7 @@ async fn overlay_show_req_replies_and_notifies_the_ui() {
             invites: vec![],
             chat_channels: vec![],
             club: Box::default(),
+            overlay_surfaces: vec![],
         }
     );
 

@@ -287,6 +287,87 @@ pub enum ActionKind {
     RedeemReward,
 }
 
+// ───────────────────────────── the in-game overlay surface ─────────────────────────────
+
+/// A game's in-game overlay surface: Ubisoft's own signed `overlay64.dll`, loaded by the game's Ubisoft SDK,
+/// composites these pixels over the game's frames (exclusive fullscreen included). Nothing of ours runs in the game.
+///
+/// **Layout.** A named, pagefile-backed file mapping of exactly `width * height * 4` bytes, no header: BGRA8 with
+/// **premultiplied** alpha, rows top to bottom, stride `width * 4`. All zero (fully transparent) when created. Both
+/// names are in the session-local namespace (no `Local\` / `Global\` prefix): open them as given with
+/// `OpenFileMappingW(FILE_MAP_WRITE, FALSE, mapping_name)` and `OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE,
+/// mutex_name)`.
+///
+/// **Drawing.** `WaitForSingleObject(mutex)` (treat `WAIT_ABANDONED` as acquired; give up after ~100 ms), write the
+/// pixels, `ReleaseMutex` on the same thread, then send [`UiCommand::OverlayFrameReady`]. The game copies the dirty
+/// rectangles under the same mutex. Frames marked ready while the game is still copying an earlier one are merged
+/// into one update; [`DaemonEvent::OverlayFrameConsumed`] says everything marked so far has been copied.
+///
+/// A resize replaces the surface (new names, new `generation`); a surface is only valid until the next
+/// [`DaemonEvent::OverlaySurfaceUpdated`] or [`DaemonEvent::OverlaySurfaceClosed`] for its `game_pid`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlaySurfaceInfo {
+    /// The game process the surface belongs to (`overlay64.dll`'s `StartReq.pid`).
+    pub game_pid: u32,
+    /// Unique per surface within the daemon; [`UiCommand::OverlayFrameReady`] names it so a frame drawn into a
+    /// surface that has since been replaced is ignored.
+    pub generation: u64,
+    /// The game's back-buffer size, in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The file mapping holding the pixels.
+    pub mapping_name: String,
+    /// The named mutex held while either side touches the pixels.
+    pub mutex_name: String,
+}
+
+/// A rectangle of an [`OverlaySurfaceInfo`], in pixels (`x + width <= surface width`, likewise for y).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Player input the game forwarded to the overlay. Only sent while the overlay is open: closed, the game keeps all
+/// input to itself. Values are passed through exactly as overlay64.dll reports them: coordinates are presumably surface
+/// pixels (the DLL's StartReq size), but that has not been confirmed against a live game yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum OverlayInput {
+    /// A raw Win32 keyboard message: `WM_KEYDOWN`/`WM_KEYUP`/`WM_SYSKEYDOWN`/`WM_SYSKEYUP` (virtual-key in
+    /// `w_param`) or `WM_CHAR`/`WM_SYSCHAR` (UTF-16 unit in `w_param`), with its `lParam` bits as Windows sets them.
+    Key { message: u32, w_param: u32, l_param: u32 },
+    MouseMove { x: i32, y: i32 },
+    /// Buttons as `overlay64.dll` numbers them: `0` left and `2` right (seen live); other values are passed on as
+    /// they come.
+    MouseDown { button: i32 },
+    MouseUp { button: i32 },
+    MouseDoubleClick { button: i32 },
+    /// Wheel deltas as overlay64.dll reports them (units and sign not yet observed live; Windows' own are 120 per
+    /// notch, positive = away from the player).
+    Wheel { dx: i32, dy: i32 },
+    /// IME: text committed by an input method (CJK and others).
+    ImeCommit { text: String },
+    /// IME: the composition in progress (replace any previous one); `start` is the caret position in it.
+    ImeComposition { text: String, start: Option<i32> },
+    /// IME: the composition was cancelled.
+    ImeCancel,
+    /// IME: the candidate list to show, and the highlighted one.
+    ImeCandidates { candidates: Vec<String>, selected: Option<u32> },
+}
+
+/// An IME instruction for the game's input method (see [`UiCommand::OverlayIme`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum OverlayImeAction {
+    /// Drop the composition in progress.
+    ClearComposition,
+    /// Choose candidate `index` of the last [`OverlayInput::ImeCandidates`].
+    SelectCandidate { index: u32 },
+}
+
 /// Daemon → app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -320,6 +401,9 @@ pub enum DaemonEvent {
         /// form is the plain object.
         #[serde(default)]
         club: Box<ClubInfo>,
+        /// In-game overlay surfaces, one per game process that has one. Absent from older daemons (empty).
+        #[serde(default)]
+        overlay_surfaces: Vec<OverlaySurfaceInfo>,
     },
     /// The friends list or the pending requests changed. Both are complete lists, `friends` sorted by
     /// [`sort_friends`].
@@ -364,13 +448,26 @@ pub enum DaemonEvent {
         loading: bool,
         error: Option<String>,
     },
+    /// A game has a new in-game overlay surface (it started, or was resized and moved to a new one). Draw the overlay
+    /// for that game into it instead of a window; see [`OverlaySurfaceInfo`].
+    OverlaySurfaceUpdated { surface: OverlaySurfaceInfo },
+    /// The game's surface is gone (`overlay64.dll` disconnected: the process exited or reloaded it). Stop drawing
+    /// into it; if the overlay was showing there, the daemon has already closed it.
+    OverlaySurfaceClosed { game_pid: u32, generation: u64 },
+    /// The game has copied every frame marked with [`UiCommand::OverlayFrameReady`] so far: the next one goes out at
+    /// once. Draw at most one frame per event to match the game's frame rate.
+    OverlayFrameConsumed { game_pid: u32, generation: u64 },
+    /// Input the game forwarded while the overlay is open (see [`OverlayInput`]).
+    OverlayInput { game_pid: u32, input: OverlayInput },
 }
 
 /// App → daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum UiCommand {
-    /// The overlay is now shown (`true`) or hidden (`false`); the daemon tells every game connection.
+    /// The overlay is now shown (`true`) or hidden (`false`); the daemon tells every game connection. Games with an
+    /// in-game surface then hand their keyboard and mouse to the overlay ([`DaemonEvent::OverlayInput`]) while it is
+    /// shown, and take them back when it is hidden.
     SetOverlayOpen { open: bool },
     /// Ask for a fresh [`DaemonEvent::Snapshot`].
     RequestSnapshot,
@@ -405,6 +502,14 @@ pub enum UiCommand {
     AckChatChannel { channel_id: String, message_id: String },
     /// Fetch the Club panel again (level, challenges, rewards, achievements).
     RefreshClub,
+    /// New pixels are in `game_pid`'s surface `generation` (see [`OverlaySurfaceInfo`]): the game picks up the `dirty`
+    /// rectangles (empty: the whole surface). Ignored for a surface that has been replaced or closed.
+    OverlayFrameReady { game_pid: u32, generation: u64, dirty: Vec<OverlayRect> },
+    /// Show Windows cursor `cursor` (an `IDC_*` id, e.g. `32512` arrow, `32649` hand, `32513` I-beam) over the
+    /// overlay in `game_pid`.
+    SetOverlayCursor { game_pid: u32, cursor: u32 },
+    /// Tell `game_pid`'s input method what to do (see [`OverlayInput`]'s IME events).
+    OverlayIme { game_pid: u32, action: OverlayImeAction },
 }
 
 impl UiCommand {
@@ -425,7 +530,10 @@ impl UiCommand {
             | UiCommand::RefreshFriends
             | UiCommand::LoadChatMessages { .. }
             | UiCommand::AckChatChannel { .. }
-            | UiCommand::RefreshClub => None,
+            | UiCommand::RefreshClub
+            | UiCommand::OverlayFrameReady { .. }
+            | UiCommand::SetOverlayCursor { .. }
+            | UiCommand::OverlayIme { .. } => None,
         }
     }
 
@@ -486,6 +594,7 @@ mod tests {
             invites: vec![GameInviteInfo { invite_id: 2, from_profile_id: "f1".into(), from_name: "Kestrel".into(), product_id: 3352, product_name: None }],
             chat_channels: vec![channel("c1", 2)],
             club: Box::new(club()),
+            overlay_surfaces: vec![surface()],
         };
         let line = to_line(&snap).unwrap();
         assert_eq!(line.matches('\n').count(), 1, "exactly one line");
@@ -505,6 +614,7 @@ mod tests {
                 invites: vec![],
                 chat_channels: vec![],
                 club: Box::new(ClubInfo { loading: true, ..Default::default() }),
+                overlay_surfaces: vec![],
             },
             DaemonEvent::FriendsUpdated { friends: vec![friend("a", "A", PresenceStatus::Offline, None)], requests: vec![] },
             DaemonEvent::SessionUpdated { session: SessionSummary::default() },
@@ -524,6 +634,68 @@ mod tests {
         assert!(from_line::<UiCommand>("{\"type\":\"Nope\"}").is_err());
     }
 
+    fn surface() -> OverlaySurfaceInfo {
+        OverlaySurfaceInfo {
+            game_pid: 4242,
+            generation: 3,
+            width: 1920,
+            height: 1080,
+            mapping_name: "daisy_overlay_view_4242_3".into(),
+            mutex_name: "daisy_overlay_mutex_4242_3".into(),
+        }
+    }
+
+    #[test]
+    fn overlay_surface_events_and_commands_round_trip() {
+        // The exact wire form daisy-app parses.
+        assert_eq!(
+            to_line(&DaemonEvent::OverlaySurfaceUpdated { surface: surface() }).unwrap(),
+            "{\"type\":\"OverlaySurfaceUpdated\",\"surface\":{\"game_pid\":4242,\"generation\":3,\"width\":1920,\
+             \"height\":1080,\"mapping_name\":\"daisy_overlay_view_4242_3\",\"mutex_name\":\"daisy_overlay_mutex_4242_3\"}}\n"
+        );
+        assert_eq!(
+            to_line(&DaemonEvent::OverlayInput { game_pid: 1, input: OverlayInput::Key { message: 0x100, w_param: 0x1b, l_param: 0xC001_0001 } }).unwrap(),
+            "{\"type\":\"OverlayInput\",\"game_pid\":1,\"input\":{\"kind\":\"Key\",\"message\":256,\"w_param\":27,\"l_param\":3221291009}}\n"
+        );
+        assert_eq!(
+            to_line(&UiCommand::OverlayFrameReady { game_pid: 1, generation: 3, dirty: vec![OverlayRect { x: 0, y: 0, width: 4, height: 2 }] }).unwrap(),
+            "{\"type\":\"OverlayFrameReady\",\"game_pid\":1,\"generation\":3,\"dirty\":[{\"x\":0,\"y\":0,\"width\":4,\"height\":2}]}\n"
+        );
+        assert_eq!(
+            to_line(&UiCommand::OverlayIme { game_pid: 1, action: OverlayImeAction::SelectCandidate { index: 2 } }).unwrap(),
+            "{\"type\":\"OverlayIme\",\"game_pid\":1,\"action\":{\"kind\":\"SelectCandidate\",\"index\":2}}\n"
+        );
+        let inputs = [
+            OverlayInput::MouseMove { x: -1, y: 5 },
+            OverlayInput::MouseDown { button: 0 },
+            OverlayInput::MouseUp { button: 2 },
+            OverlayInput::MouseDoubleClick { button: 0 },
+            OverlayInput::Wheel { dx: 0, dy: -120 },
+            OverlayInput::ImeCommit { text: "日本".into() },
+            OverlayInput::ImeComposition { text: "にほ".into(), start: Some(2) },
+            OverlayInput::ImeCancel,
+            OverlayInput::ImeCandidates { candidates: vec!["日本".into(), "二本".into()], selected: Some(0) },
+        ];
+        for input in inputs {
+            let e = DaemonEvent::OverlayInput { game_pid: 7, input };
+            assert_eq!(from_line::<DaemonEvent>(&to_line(&e).unwrap()).unwrap(), e);
+        }
+        for e in [
+            DaemonEvent::OverlaySurfaceClosed { game_pid: 7, generation: 3 },
+            DaemonEvent::OverlayFrameConsumed { game_pid: 7, generation: 3 },
+        ] {
+            assert_eq!(from_line::<DaemonEvent>(&to_line(&e).unwrap()).unwrap(), e);
+        }
+        for c in [
+            UiCommand::OverlayFrameReady { game_pid: 7, generation: 3, dirty: vec![] },
+            UiCommand::SetOverlayCursor { game_pid: 7, cursor: 32649 },
+            UiCommand::OverlayIme { game_pid: 7, action: OverlayImeAction::ClearComposition },
+        ] {
+            assert_eq!(c.action_id(), None, "not an action: {c:?}");
+            assert_eq!(from_line::<UiCommand>(&to_line(&c).unwrap()).unwrap(), c);
+        }
+    }
+
     fn friend(id: &str, name: &str, presence: PresenceStatus, game: Option<u32>) -> FriendInfo {
         FriendInfo {
             profile_id: id.into(),
@@ -538,9 +710,9 @@ mod tests {
     fn snapshots_from_older_daemons_still_parse() {
         let old = r#"{"type":"Snapshot","session":null,"active_game_pids":[7],"product_id":3352,"overlay_open":false}"#;
         match from_line::<DaemonEvent>(old).unwrap() {
-            DaemonEvent::Snapshot { friends, requests, presence, active_game_pids, pickers, invites, chat_channels, club, .. } => {
+            DaemonEvent::Snapshot { friends, requests, presence, active_game_pids, pickers, invites, chat_channels, club, overlay_surfaces, .. } => {
                 assert!(friends.is_empty() && requests.is_empty() && pickers.is_empty() && invites.is_empty());
-                assert!(chat_channels.is_empty());
+                assert!(chat_channels.is_empty() && overlay_surfaces.is_empty());
                 assert_eq!(*club, ClubInfo::default());
                 assert_eq!(presence, PresenceStatus::Online);
                 assert_eq!(active_game_pids, [7]);

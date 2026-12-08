@@ -3,7 +3,8 @@
 //! `UbisoftGameLauncher.exe`, `upc.exe` and its own relaunch (~8 s on Siege).
 //!
 //! Dormant, it holds the four game pipes and a small control pipe, each blocked in an overlapped `ConnectNamedPipe`
-//! (IOCP), and nothing else: no session state, no network, no timers, no file I/O, no `daisy-app`. The first game
+//! (IOCP), and nothing else: no session state, no network, no timers, no file I/O, no `daisy-app`, no in-game overlay
+//! pipe (a session binds that one, and `daisy-app`'s control pipe, as it starts). The first game
 //! connection is read just far enough to learn the product id, then a [`SessionFactory`] builds a whole game session
 //! ([`SessionParts`]: the pipe state, sign-in, friends, the overlay). That session serves every connection for its
 //! product until the game has been gone for [`ListenConfig::grace`], and is then torn down completely: its
@@ -605,7 +606,7 @@ fn named_product(kind: Kind, frame: &[u8]) -> Option<u32> {
         Kind::ApiProcess => ApiProcessIn::decode(frame).ok()?.register.map(|r| r.product_id),
         Kind::Ipc => IpcReq::decode(frame).ok()?.init.map(|i| i.product_id),
         Kind::Aux => crate::uplay_aux::Req::decode(frame).ok()?.init_req.map(|i| i.uplay_id),
-        Kind::Control | Kind::Stub => None,
+        Kind::Overlay | Kind::Control | Kind::Stub => None,
     };
     p.filter(|p| *p != 0)
 }
@@ -688,17 +689,24 @@ impl Active {
         };
         let SessionParts { state, tasks, overlay } = parts;
         let mut conns = JoinSet::new();
-        match ServerOptions::new().first_pipe_instance(true).create(&cfg.pipes.control) {
-            Ok(server) => {
-                let path: Arc<str> = Arc::from(cfg.pipes.control.as_str());
-                let lp = pipes::accept_loop(Kind::Control, path, server, state.clone(), Arc::new(pipes::create_instance));
-                conns.spawn(async move {
-                    if let Err(e) = lp.await {
-                        tracing::warn!(error = %e, "listen: the daisy-app control pipe stopped");
-                    }
-                });
+        // The in-game overlay pipe first, synchronously: `overlay64.dll` connects once, just before the game's
+        // `InitReq` (10–25 ms after the `uplay_api_process` registration that opened this session), and never
+        // retries. Session-scoped like the control pipe: closed with every connection at teardown.
+        for (kind, path, what) in [
+            (Kind::Overlay, &cfg.pipes.overlay, "in-game overlay pipe"),
+            (Kind::Control, &cfg.pipes.control, "daisy-app control pipe"),
+        ] {
+            match ServerOptions::new().first_pipe_instance(true).create(path) {
+                Ok(server) => {
+                    let lp = pipes::accept_loop(kind, Arc::from(path.as_str()), server, state.clone(), Arc::new(pipes::create_instance));
+                    conns.spawn(async move {
+                        if let Err(e) = lp.await {
+                            tracing::warn!(error = %e, "listen: the {what} stopped");
+                        }
+                    });
+                }
+                Err(e) => tracing::warn!(pipe = %path, error = %e, "listen: no {what} this session"),
             }
-            Err(e) => tracing::warn!(pipe = %cfg.pipes.control, error = %e, "listen: no daisy-app control pipe this session"),
         }
         let overlay = overlay.map(|launcher| {
             let (stop, stop_rx) = watch::channel(false);

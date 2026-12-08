@@ -5,7 +5,7 @@
 .DESCRIPTION
   Copies plugin.json, backend\ and .millennium\Dist\ to <Steam>\millennium\plugins\daisy, keeping the plugin's
   saved state (backend\data\) across reinstalls, and copies daisy-daemon.exe (and daisy-app.exe, the overlay, when it
-  is built next to it) into the plugin's bin\, the same layout as a release zip from package.ps1. The plugin prefers
+  is built next to it) into the plugin's bin\, plus daisy.ico, the same layout as a release zip from package.ps1. The plugin prefers
   bin\daisy-daemon.exe; backend\daisy.json (daemon_path) is only a fallback for setups without one.
 
   Enabling: either toggle "Daisy" in Steam > Millennium > Plugins (recommended; Steam asks to reload), or pass
@@ -128,6 +128,18 @@ if ($PSCmdlet.ShouldProcess($Target, 'install')) {
         New-Item -ItemType Directory -Force (Join-Path $Target 'bin') | Out-Null
         Copy-Executable $DaemonPath (Join-Path $Target 'bin\daisy-daemon.exe')
         if ($AppPath) { Copy-Executable $AppPath (Join-Path $Target 'bin\daisy-app.exe') }
+    }
+    # daisy.ico at the plugin root, as in a release zip: a prebuilt one next to this script if present, else rendered
+    # from the Mark #2 SVG the way package.ps1 does (needs Python), else left out.
+    $Icon = Join-Path $Here 'daisy.ico'
+    $IconTo = Join-Path $Target 'daisy.ico'
+    if (Test-Path $Icon) { Copy-Item $Icon $IconTo -Force }
+    else {
+        $py = @('python', 'py') | ForEach-Object { Get-Command $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+        if ($py) {
+            & $py.Source (Join-Path $Here 'tools\make_icon.py') (Join-Path $Repo 'crates\daisy-app\assets\soft-2.svg') $IconTo
+            if ($LASTEXITCODE) { Write-Warning 'make_icon.py failed; installing without daisy.ico' }
+        } else { Write-Warning 'No daisy.ico and Python not found; installing without daisy.ico' }
     }
     Write-Host "Installed to $Target"
     if ($DaemonPath) { Write-Host "daisy-daemon: $DaemonPath -> bin\daisy-daemon.exe" }

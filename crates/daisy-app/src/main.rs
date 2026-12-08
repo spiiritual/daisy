@@ -27,6 +27,7 @@ use daisy_app::avatars::{self, Avatars, DiskCache, Fetcher};
 use daisy_app::capture;
 use daisy_app::control::{self, ControlMsg};
 use daisy_app::hotkey::HotkeySpec;
+use daisy_app::offscreen;
 use daisy_app::settings_store::SettingsStore;
 use daisy_app::state::Panel;
 use daisy_app::win32::{self, Hwnd};
@@ -208,6 +209,8 @@ fn main() {
     let avatars = start_avatars(args.preview, avatar_ready_tx);
     let quit_with_daemon = daemon_pid.is_some();
     let opts = LaunchOptions { preview: args.preview, store, saved, hotkey: hotkey_spec, quit_with_daemon, avatars };
+    // GPUI's cursor changes (seen by the window subclass), for a game drawing the overlay in its own surface.
+    let (cursor_tx, cursor_rx) = unbounded_channel::<isize>();
 
     gpui_platform::application().run(move |cx: &mut App| {
         ui::bind_keys(cx);
@@ -231,6 +234,9 @@ fn main() {
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
             app_id: Some("daisy-app".into()),
+            // Never throttled for being inactive: drawn into a game's surface, the window never is active, and the
+            // game paces the frames (frames are only drawn when something changed either way).
+            inactive_frame_interval: None,
             ..Default::default()
         };
 
@@ -240,12 +246,8 @@ fn main() {
             let vp = (f32::from(vp.width), f32::from(vp.height));
             cx.new(move |cx: &mut Context<Overlay>| {
                 // Control pipe events → model → open/close.
-                forward(control_rx, window, cx, |this, msg, window, cx| {
-                    let intent = this.model_mut().apply_control(msg);
-                    this.sync_live();
-                    this.handle_intent(intent, window, cx);
-                    cx.notify();
-                });
+                forward(control_rx, window, cx, |this, msg, window, cx| this.on_control(msg, window, cx));
+                forward(cursor_rx, window, cx, |this, hcursor, _, _| this.cursor_changed(hcursor));
                 // Avatar worker → the picture shows wherever that profile appears.
                 forward(avatar_ready_rx, window, cx, |this, (id, path), _, cx| this.avatar_ready(id, path, cx));
                 // The daemon that started us exited → quit.
@@ -274,7 +276,10 @@ fn main() {
 
         // Style the HWND outside of any GPUI update (SetWindowPos re-enters the window procedure).
         cx.spawn(async move |cx| {
-            let _ = handle.update(cx, |view, _window, _cx| view.hwnd()).map(win32::make_overlay_window);
+            if let Ok(hwnd) = handle.update(cx, |view, _window, _cx| view.hwnd()) {
+                win32::make_overlay_window(hwnd);
+                offscreen::subclass::install(hwnd, cursor_tx);
+            }
             if !args.preview && args.screenshot.is_none() {
                 return;
             }

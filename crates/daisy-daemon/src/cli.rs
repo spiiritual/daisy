@@ -57,7 +57,7 @@ pub enum Command {
     Install(InstallArgs),
     Update(InstallArgs),
     Uninstall { product_id: u32, dir: Option<PathBuf>, json: bool },
-    /// Zero-Connect mode (see [`crate::runtime`]).
+    /// Replace Ubisoft Connect (see [`crate::runtime`]).
     Setup(SetupArgs),
     /// The dormant pipe listener (see [`crate::listen`]).
     Listen(ListenArgs),
@@ -302,7 +302,7 @@ Dormant listener (games started from Steam or a shortcut skip UbisoftGameLaunche
                                                 within 20 s
   `run` pauses a running listener (it gets the pipes back when every `run` process has exited)
 
-Zero-Connect mode (no Ubisoft Connect needed to play):
+Replace Ubisoft Connect (no Ubisoft Connect needed to play):
   daisy-daemon setup [--source auto|cdn|local] [--dir <path>] [--json]
                                                 put the minimal signed Ubisoft runtime + daisy-daemon (as upc.exe)
                                                 in %ProgramFiles%\\Daisy\\runtime (admin-only) and point the launcher's

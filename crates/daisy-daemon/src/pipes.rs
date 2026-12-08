@@ -31,6 +31,9 @@ pub struct PipeNames {
     pub ipc: String,
     /// `uplay_aux_ipc_pipe_`: Denuvo activation (`crate::uplay_aux`).
     pub aux: String,
+    /// `uplay_overlay_ipc_pipe_`: Ubisoft's in-game `overlay64.dll` (`crate::overlay`). Only bound for a game
+    /// session, never by the dormant listener.
+    pub overlay: String,
     /// The Daisy control pipe (`daisy-app` ↔ daemon, newline-delimited JSON; see `daisy_ipc`).
     pub control: String,
     /// Pipes the real launcher creates that we only accept-and-log on (`--bind-stub-pipes`).
@@ -58,6 +61,7 @@ impl PipeNames {
             api_process: p("uplay_api_process_ipc_pipe_"),
             ipc: p("uplay_ipc_pipe_"),
             aux: p("uplay_aux_ipc_pipe_"),
+            overlay: p("uplay_overlay_ipc_pipe_"),
             control: p("daisy_control"),
             stubs: STUB_PIPES.iter().map(|n| p(n)).collect(),
         }
@@ -70,6 +74,7 @@ pub(crate) enum Kind {
     ApiProcess,
     Ipc,
     Aux,
+    Overlay,
     Control,
     Stub,
 }
@@ -84,6 +89,7 @@ where
         Kind::ApiProcess => handler::handle_api_process(pipe, state).await,
         Kind::Ipc => handler::handle_ipc(pipe, state).await,
         Kind::Aux => crate::uplay_aux::handle_uplay_aux(pipe, state).await,
+        Kind::Overlay => crate::overlay::handle_overlay(pipe, state).await,
         Kind::Control => handler::handle_control(pipe, state).await,
         Kind::Stub => handler::handle_stub(path.to_string(), pipe).await,
     };
@@ -146,8 +152,30 @@ pub(crate) async fn create_with_retry(create: &CreatePipe, path: &str) -> io::Re
 
 const CREATE_RETRY_BUDGET: Duration = Duration::from_secs(30);
 
-/// Serve the game pipes (plus stubs if asked) and the Daisy control pipe until `shutdown` becomes `true`. Fails at
-/// once if a game pipe already exists (e.g. the real launcher is running); the control pipe is best effort.
+/// Bind an optional pipe (the overlay or control pipe) into `set`; a failure is logged with `without` and the game
+/// pipes carry on.
+pub(crate) fn bind_optional(
+    set: &mut JoinSet<(Arc<str>, io::Result<()>)>,
+    kind: Kind,
+    path: &str,
+    state: &Arc<AppState>,
+    without: &str,
+) {
+    match ServerOptions::new().first_pipe_instance(true).create(path) {
+        Ok(server) => {
+            tracing::info!(pipe = %path, "listening");
+            let path: Arc<str> = Arc::from(path);
+            let lp = accept_loop(kind, path.clone(), server, state.clone(), Arc::new(create_instance));
+            set.spawn(async move { (path, lp.await) });
+        }
+        Err(e) => tracing::warn!(pipe = %path, error = %e, "cannot create the pipe; {without}"),
+    }
+}
+
+/// Serve the game pipes (plus stubs if asked), the in-game overlay pipe and the Daisy control pipe until `shutdown`
+/// becomes `true`. Fails at once if a game pipe already exists (e.g. the real launcher is running); the overlay and
+/// control pipes are best effort. The overlay pipe goes up first: `overlay64.dll` connects once, just before the
+/// game's `InitReq`, and never retries.
 pub async fn serve_all(
     names: PipeNames,
     state: Arc<AppState>,
@@ -155,16 +183,8 @@ pub async fn serve_all(
     bind_stub_pipes: bool,
 ) -> io::Result<()> {
     let mut optional = JoinSet::new();
-    let path = names.control;
-    match ServerOptions::new().first_pipe_instance(true).create(&path) {
-        Ok(server) => {
-            tracing::info!(pipe = %path, "listening");
-            let path: Arc<str> = Arc::from(path);
-            let lp = accept_loop(Kind::Control, path.clone(), server, state.clone(), Arc::new(create_instance));
-            optional.spawn(async move { (path, lp.await) });
-        }
-        Err(e) => tracing::warn!(pipe = %path, error = %e, "cannot create the pipe; running without daisy-app"),
-    }
+    bind_optional(&mut optional, Kind::Overlay, &names.overlay, &state, "running without the in-game overlay");
+    bind_optional(&mut optional, Kind::Control, &names.control, &state, "running without daisy-app");
 
     let mut pipes = vec![
         (Kind::GameStart, names.game_start),
@@ -202,7 +222,7 @@ pub async fn serve_all(
                 };
             }
             Some(done) = optional.join_next() => {
-                let (pipe, error) = match done {
+                let (pipe, error): (Option<Arc<str>>, String) = match done {
                     Ok((pipe, Err(e))) => (Some(pipe), e.to_string()),
                     Ok((pipe, Ok(()))) => (Some(pipe), "stopped".into()),
                     Err(e) => (None, e.to_string()),

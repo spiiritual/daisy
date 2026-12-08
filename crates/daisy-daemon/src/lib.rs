@@ -29,6 +29,8 @@ pub mod lifecycle;
 pub mod listen;
 pub mod manifest;
 pub mod notifications;
+pub mod overlay;
+pub mod overlay_proto;
 #[cfg(windows)]
 pub mod overlay_spawn;
 pub mod pipes;

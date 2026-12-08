@@ -12,7 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetClientRect, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetLayeredWindowAttributes,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, HWND_TOPMOST, LWA_ALPHA, SET_WINDOW_POS_FLAGS,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE,
     WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -252,10 +253,17 @@ pub fn outset_for_client(target: Rect, window: Rect, client: Rect) -> Rect {
 
 /// Move/resize the (hidden) overlay so its client area covers `rect`, topmost, without activating it.
 pub fn place_topmost(hwnd: Hwnd, rect: Rect) {
+    place(hwnd, rect, true);
+}
+
+/// Move/resize the overlay so its client area is exactly `rect`, topmost or not, without activating it.
+pub fn place(hwnd: Hwnd, rect: Rect, topmost: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST;
+    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
     let mut want = rect;
     for _ in 0..3 {
         unsafe {
-            SetWindowPos(hwnd.raw(), HWND_TOPMOST, want.left, want.top, want.width(), want.height(), SWP_NOACTIVATE);
+            SetWindowPos(hwnd.raw(), insert_after, want.left, want.top, want.width(), want.height(), SWP_NOACTIVATE);
         }
         // A move across monitors with different DPI makes GPUI apply the WM_DPICHANGED suggested rect, and the
         // client area may be inset from the window rect; re-assert until the client area is exactly `rect`.
@@ -307,6 +315,43 @@ pub fn set_click_through(hwnd: Hwnd, on: bool) {
         }
     }
     set_topmost(hwnd, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+/// What a manual close does to the window focus goes back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handoff {
+    /// It is gone (or there is none): leave focus alone.
+    Nothing,
+    /// Bring it back to the foreground.
+    Focus,
+    /// It minimized itself when the overlay took the foreground (an exclusive-fullscreen game does): `SW_RESTORE`
+    /// it, then bring it to the foreground.
+    RestoreAndFocus,
+}
+
+pub fn handoff(alive: bool, minimized: bool) -> Handoff {
+    match (alive, minimized) {
+        (false, _) => Handoff::Nothing,
+        (true, false) => Handoff::Focus,
+        (true, true) => Handoff::RestoreAndFocus,
+    }
+}
+
+/// Give the foreground back to `target` after a manual close (restoring it first if it minimized).
+pub fn hand_back_focus(target: Hwnd) -> Handoff {
+    let plan = handoff(target.is_alive(), unsafe { IsIconic(target.raw()) } != 0);
+    match plan {
+        Handoff::Nothing => {}
+        Handoff::Focus => {
+            force_foreground(target);
+        }
+        Handoff::RestoreAndFocus => {
+            tracing::info!("the game minimized while the overlay was open: restoring it");
+            unsafe { ShowWindow(target.raw(), SW_RESTORE) };
+            force_foreground(target);
+        }
+    }
+    plan
 }
 
 /// `SetForegroundWindow`, falling back to briefly attaching to the current foreground thread's input queue when the
@@ -372,6 +417,14 @@ mod tests {
         assert_eq!(restore_target(Some(game), None, overlay), None);
         assert_eq!(restore_target(None, Some(browser), overlay), Some(browser));
         assert_eq!(restore_target(None, Some(overlay), overlay), None);
+    }
+
+    #[test]
+    fn a_minimized_game_is_restored_before_it_gets_focus_back() {
+        assert_eq!(handoff(true, false), Handoff::Focus);
+        assert_eq!(handoff(true, true), Handoff::RestoreAndFocus, "exclusive fullscreen minimized itself");
+        assert_eq!(handoff(false, true), Handoff::Nothing, "the game is gone");
+        assert_eq!(hand_back_focus(Hwnd(0x7FFF_0001)), Handoff::Nothing, "no such window: nothing touched");
     }
 
     #[test]
