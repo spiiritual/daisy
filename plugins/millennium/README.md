@@ -99,7 +99,8 @@ Self-update tests:
 | Path | What it is |
 |---|---|
 | `plugin.json` | Millennium manifest (`backendType: "lua"`; Millennium 3.x dropped Python backends); its `version` is the release version |
-| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUpdate`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `GetAccounts`, `AddAccount`, `GetLoginStatus`, `SetDefaultAccount`, `RemoveAccount`, `SetGameAccount`, `GetAvatar`, `CheckForUpdates`, `GetUpdateStatus`, `RestartSteam`, `Log`; lifecycle `on_load` → `millennium.ready()` |
+| `backend/main.lua` | Exported functions `GetLibrary`, `Launch`, `GetStatus`, `Stop`, `GetInstallDefaults`, `StartInstall`, `StartUpdate`, `StartUninstall`, `CancelJob`, `GetJobStatus`, `GetAccounts`, `AddAccount`, `GetLoginStatus`, `SetDefaultAccount`, `RemoveAccount`, `SetGameAccount`, `GetAvatar`, `GetRuntimeStatus`, `SetRuntimeEnabled`, `GetRuntimeJobStatus`, `CheckForUpdates`, `GetUpdateStatus`, `RestartSteam`, `Log`; lifecycle `on_load` → `millennium.ready()` |
+| `backend/runtime_setup.ps1` | The **Replace Ubisoft Connect** switch's administrator step: `daisy-daemon setup` / `setup --restore` elevated (run detached by `SetRuntimeEnabled`) |
 | `backend/updater.ps1` | The self-updater (run detached by `CheckForUpdates`) |
 | `backend/restart_steam.cmd` | `steam.exe -shutdown`, wait for it to exit (up to 90 s), start it again (the **Restart Steam** button) |
 | `bin/` | `daisy-daemon.exe`, `daisy-app.exe` (installed / released; not in the repo) |
@@ -112,6 +113,47 @@ Self-update tests:
 | `build.mjs` | Wraps the frontend into `.millennium/Dist/index.js` in the installed Millennium's loader format (no npm deps) |
 | `.millennium/Dist/index.js` | Built bundle, committed so the folder is drop-in |
 | `install.ps1` | Install / enable / uninstall |
+
+## Replace Ubisoft Connect
+
+**Millennium → Plugins → Daisy** has a second section under the accounts list: one row, **Replace Ubisoft
+Connect**, with a switch. Nobody has to open an administrator terminal for `daisy-daemon setup`.
+
+- **What the switch shows:** whatever `daisy-daemon setup --status --json` says (`GetRuntimeStatus`, read-only, no
+  administrator needed). It's on when Ubisoft's launcher `InstallDir` points at Daisy's runtime. If it's on but the
+  runtime files are missing or changed, a note under it says to turn it off and on again.
+- **Flipping it:** `SetRuntimeEnabled({ enabled: true | false })` starts `backend/runtime_setup.ps1` detached and
+  hidden, so Steam never waits on the UAC prompt.
+  - The script asks Windows to run `daisy-daemon` itself as administrator. The UAC prompt names daisy-daemon, not
+    PowerShell.
+  - It runs `setup --json` to turn it on, or `setup --restore --json` to turn it off, which puts the original
+    `InstallDir` back. The arguments are fixed strings picked from the two allowed actions.
+  - It records each step in `backend/data/runtime-job.json`: `waiting` (UAC prompt open), `running` (approved),
+    `finished` with the exit code, `cancelled` (No on the UAC prompt) or `error`.
+  - A cancel is recognised by Win32 error 1223, so it works in every Windows language.
+- **While it runs:** the frontend polls `GetRuntimeJobStatus()` every second. The switch is disabled, and the row says
+  *Waiting for administrator approval…*, then *Updating…*. Reopening the panel mid-step picks this up again.
+- **Afterwards:** the switch shows the status read fresh from `setup --status`, so it moves only if the change really
+  happened.
+  - A declined prompt says *Administrator approval was declined. Nothing changed.*
+  - A failed setup shows its exit code and points at `%LOCALAPPDATA%\daisy\daisy-daemon.log`.
+  - A step still running after 20 minutes is given up.
+
+Tests:
+- In `main.lua`, with faked commands:
+  - parsing `setup --status`, including a log line before the JSON, an `ok: false` answer and no JSON at all;
+  - the approval → updating → done flow, and restore;
+  - a declined prompt, a non-zero exit, a script error, a vanished script and a tampered job file all leave the switch
+    where it was;
+  - a stale outcome is wiped before each run;
+  - `enabled` must be exactly `true` or `false`;
+  - a daemon path containing `'`, `&`, curly quotes or `$(...)` is passed safely, and one containing `%` is refused.
+- The real `runtime_setup.ps1`, with a compiled stand-in `daisy-daemon.exe` in a folder named `it's & co (x86)` and
+  no UAC prompt (`DAISY_RUNTIME_SETUP_TEST=1`, tests only):
+  - the exact arguments, exit codes and the `running` state;
+  - the full detached spawn command run through `cmd.exe`;
+  - a missing daemon, and an `-Action` other than the two allowed values;
+  - cancel detection, using a constructed `Win32Exception(1223)`.
 
 ## Release packaging
 

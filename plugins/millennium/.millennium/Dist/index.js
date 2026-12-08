@@ -830,6 +830,95 @@ function createDaisy() {
     add: addAccount,
     setDefault: (profileId) => accountAction('SetDefaultAccount', profileId),
     remove: removeAccount,
+    runtime: null, // set below
+  };
+
+  // ── Replace Ubisoft Connect ───────────────────────────────────────────────────────────────────────────────────
+  //
+  // The settings panel's switch. GetRuntimeStatus says whether it is on (read-only); flipping it asks for
+  // administrator approval (SetRuntimeEnabled starts the elevated step without waiting for it) and polls
+  // GetRuntimeJobStatus until it is done. The switch only ever shows what the status says afterwards, so a declined
+  // UAC prompt or a failed setup leaves it where it was, with a one-line reason under it.
+
+  // unavailable: the status couldn't be read (no daisy-daemon, say), so the switch can't be trusted or used.
+  const runtime = { loaded: false, unavailable: false, active: false, problem: '', busy: null, target: null, message: '', error: '' };
+  let runtimeTimer = null;
+
+  function setRuntime(changes) {
+    Object.assign(runtime, changes);
+    setAccounts({}); // the panel listens to the account state's listeners
+  }
+
+  function applyRuntimeStatus(st) {
+    if (!st || typeof st !== 'object') return;
+    setRuntime({ loaded: true, unavailable: false, active: st.active === true, problem: typeof st.problem === 'string' ? st.problem : '' });
+  }
+
+  async function loadRuntime() {
+    let r;
+    try {
+      r = await backend('GetRuntimeStatus');
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (disposed) return;
+    if (!r.ok) return setRuntime({ loaded: true, unavailable: true, error: sentence(r.error || 'daisy-daemon did not answer.') });
+    applyRuntimeStatus(r);
+    if (r.job && r.job.state === 'running') {
+      setRuntime({ busy: r.job.phase === 'working' ? 'working' : 'approval', target: r.job.action === 'enable' });
+      watchRuntimeJob();
+    } else if (runtime.error && !runtime.busy) {
+      setRuntime({ error: '' });
+    }
+  }
+
+  function watchRuntimeJob() {
+    if (runtimeTimer || disposed) return;
+    runtimeTimer = setInterval(async () => {
+      let r;
+      try {
+        r = await backend('GetRuntimeJobStatus');
+      } catch {
+        return;
+      }
+      if (disposed) return;
+      if (r.state === 'running') return setRuntime({ busy: r.phase === 'working' ? 'working' : 'approval' });
+      clearInterval(runtimeTimer);
+      runtimeTimer = null;
+      if (r.state !== 'finished') {
+        // No step on record (Steam restarted meanwhile): whatever the status says now.
+        setRuntime({ busy: null, target: null });
+        return loadRuntime();
+      }
+      if (r.status) applyRuntimeStatus(r.status);
+      const on = r.action === 'enable';
+      let message = '', error = '';
+      if (r.cancelled) message = 'Administrator approval was declined. Nothing changed.';
+      else if (!r.succeeded) error = sentence(r.error || 'It didn’t work.');
+      else message = on ? 'Ubisoft games now start through Daisy.' : 'Ubisoft Connect is back in charge of your Ubisoft games.';
+      setRuntime({ busy: null, target: null, message, error });
+      if (!r.status) loadRuntime();
+    }, 1000);
+  }
+
+  async function setRuntimeEnabled(enabled) {
+    if (disposed || runtime.busy || !runtime.loaded || runtime.unavailable) return;
+    setRuntime({ busy: 'approval', target: enabled, message: '', error: '' });
+    let r;
+    try {
+      r = await backend('SetRuntimeEnabled', { enabled: !!enabled });
+    } catch (e) {
+      r = { ok: false, error: String(e) };
+    }
+    if (disposed) return;
+    if (!r.ok) return setRuntime({ busy: null, target: null, error: sentence(r.error || 'daisy-daemon did not start.') });
+    watchRuntimeJob();
+  }
+
+  accountsUI.runtime = {
+    state: runtime,
+    load: loadRuntime,
+    toggle: () => setRuntimeEnabled(!runtime.active),
   };
 
   // ── The per-game account picker ───────────────────────────────────────────────────────────────────────────────
@@ -1557,6 +1646,8 @@ function createDaisy() {
     unwatchAccountPickers();
     clearInterval(loginTimer);
     loginTimer = null;
+    clearInterval(runtimeTimer);
+    runtimeTimer = null;
     clearTimeout(updateTimer);
     updateTimer = null;
     for (const appid of [...games.keys()]) removeApp(appid);
@@ -1627,6 +1718,19 @@ const PANEL_CSS = `
 .daisy-add__plus{font-size:16px;font-weight:400;line-height:1}
 .daisy-accts__empty{padding:14px 12px;border:1px dashed rgba(255,255,255,.12);border-radius:4px;color:#8b929a;font-size:12px;text-align:center}
 .daisy-accts__note{margin-top:10px;color:#8b929a;font-size:12px;line-height:17px;overflow-wrap:anywhere}
+.daisy-accts__note--error{color:#f28b82}
+.daisy-accts__title--next{margin-top:22px}
+.daisy-row--setting .daisy-row__name{white-space:normal;overflow-wrap:anywhere}
+.daisy-row--setting .daisy-row__sub{margin-top:2px;color:#8b929a;font-size:12px;font-weight:400;line-height:16px;letter-spacing:0}
+.daisy-row--setting[aria-busy=true] .daisy-row__sub{color:#66c0f4}
+.daisy-switch{flex:none;position:relative;width:40px;height:22px;margin:0;padding:0;border:1px solid rgba(255,255,255,.16);border-radius:11px;background:#3d4450;cursor:pointer;transition:background .15s,border-color .15s}
+.daisy-switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#c6d4df;box-shadow:0 1px 2px rgba(0,0,0,.45);transition:transform .15s,background .15s}
+.daisy-switch[aria-checked=true]{border-color:#1a9fff;background:#1a9fff}
+.daisy-switch[aria-checked=true]::after{transform:translateX(18px);background:#fff}
+.daisy-switch:hover:not(:disabled){border-color:rgba(255,255,255,.4)}
+.daisy-switch[aria-checked=true]:hover:not(:disabled){border-color:#66c0f4;background:#3aa9ff}
+.daisy-switch:focus-visible{outline:2px solid rgba(26,159,255,.7);outline-offset:2px}
+.daisy-switch:disabled{opacity:.5;cursor:default}
 `;
 
 const svg = (...children) =>
@@ -1644,7 +1748,57 @@ function avatarColor(profileId) {
 }
 
 function PanelShell(...children) {
-  return h('div', { className: 'daisy-accts' }, h('style', null, PANEL_CSS), h('div', { className: 'daisy-accts__title' }, 'Ubisoft accounts'), ...children);
+  return h('div', { className: 'daisy-accts' }, h('style', null, PANEL_CSS), ...children);
+}
+
+/** A section heading; `next` adds the gap above every heading but the first. */
+const SectionTitle = (key, text, next) =>
+  h('div', { key, className: 'daisy-accts__title' + (next ? ' daisy-accts__title--next' : '') }, text);
+
+/** "Replace Ubisoft Connect": one list row (label, what it means now, a switch), and a note under it. It comes first
+ *  in the panel: whether Daisy replaces Ubisoft Connect is what everything else depends on. */
+function RuntimeSection({ rt }) {
+  const s = rt.state;
+  const busy = !!s.busy;
+  const sub = !s.loaded
+    ? 'Checking…'
+    : s.busy === 'approval'
+      ? 'Waiting for administrator approval…'
+      : s.busy === 'working'
+        ? 'Updating…'
+        : s.active
+          ? 'Ubisoft games start through Daisy'
+          : 'Ubisoft games use Ubisoft Connect';
+  const note = s.error || s.problem || s.message || 'Changing this asks for administrator approval. Turning it off puts Ubisoft Connect back.';
+  return [
+    SectionTitle('rt-title', 'Ubisoft Connect', false),
+    h(
+      'div',
+      { key: 'rt-list', className: 'daisy-list', role: 'list' },
+      h(
+        'div',
+        { className: 'daisy-row daisy-row--setting', role: 'listitem', 'aria-busy': busy ? 'true' : 'false' },
+        h(
+          'div',
+          { className: 'daisy-row__text' },
+          h('div', { className: 'daisy-row__name', id: 'daisy-rt-label' }, 'Replace Ubisoft Connect'),
+          h('div', { className: 'daisy-row__sub', id: 'daisy-rt-sub', 'aria-live': 'polite' }, sub),
+        ),
+        h('button', {
+          type: 'button',
+          className: 'daisy-switch',
+          role: 'switch',
+          'aria-checked': s.active ? 'true' : 'false',
+          'aria-labelledby': 'daisy-rt-label',
+          'aria-describedby': 'daisy-rt-sub',
+          title: busy ? sub : s.active ? 'Turn off: use Ubisoft Connect again' : 'Turn on: Daisy replaces Ubisoft Connect',
+          disabled: busy || !s.loaded || s.unavailable,
+          onClick: rt.toggle,
+        }),
+      ),
+    ),
+    h('div', { key: 'rt-note', className: 'daisy-accts__note' + (s.error || s.problem ? ' daisy-accts__note--error' : ''), role: s.error ? 'alert' : undefined }, note),
+  ];
 }
 
 /** The square avatar: the account's Ubisoft picture on a neutral tile (Ubisoft's default picture is transparent), or
@@ -1712,11 +1866,19 @@ function SettingsPanel() {
     if (!ui) return undefined;
     const off = ui.subscribe(() => setTick((t) => t + 1));
     ui.load();
+    if (ui.runtime) ui.runtime.load();
     return off;
   }, [ui]);
-  if (!ui) return PanelShell(h('div', { className: 'daisy-accts__empty' }, "Daisy isn't running. Enable the Daisy plugin to manage your Ubisoft accounts."));
+  if (!ui) {
+    return PanelShell(
+      SectionTitle('accts-title', 'Ubisoft accounts', false),
+      h('div', { key: 'off', className: 'daisy-accts__empty' }, "Daisy isn't running. Enable the Daisy plugin to manage your Ubisoft accounts."),
+    );
+  }
   const acc = ui.state;
   return PanelShell(
+    ...(ui.runtime ? RuntimeSection({ rt: ui.runtime }) : []),
+    SectionTitle('accts-title', 'Ubisoft accounts', !!ui.runtime),
     acc.list.length
       ? h('div', { key: 'list', className: 'daisy-list', role: 'list' }, ...acc.list.map((a) => h(AccountRow, { key: a.profile_id, account: a, busy: acc.adding, ui })))
       : h('div', { key: 'none', className: 'daisy-accts__empty' }, 'No Ubisoft account is signed in yet.'),
@@ -1743,7 +1905,7 @@ exports.default = async function () {
   // Daisy's entry in Millennium's settings sidebar (Plugin Settings → Daisy).
   return {
     title: 'Daisy',
-    titleView: h('div', null, 'Daisy'), // the panel's own heading says "Ubisoft accounts"
+    titleView: h('div', null, 'Daisy'), // the panel's own headings say "Ubisoft Connect" / "Ubisoft accounts"
     icon: h(UbisoftIcon),
     content: h(SettingsPanel),
   };

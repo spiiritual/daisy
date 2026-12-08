@@ -1015,6 +1015,331 @@ class Jobs(LoadsMainLua):
             self.assertFalse(os.path.exists(os.path.join(target, "uplay_install.state")))
 
 
+# ── Replace Ubisoft Connect ─────────────────────────────────────────────────────────────────────────────────────────
+
+RUNTIME_SETUP = BACKEND / "runtime_setup.ps1"
+
+
+def setup_status_output(active, ready=True, extra_log=True):
+    """What `daisy-daemon setup --status --json` prints (a tracing line first, as the debug build does)."""
+    st = {"runtime_dir": "C:\\Program Files\\Daisy\\runtime", "runtime_ready": ready, "source": "cdn", "version": "1.2.3",
+          "files": [], "registry_key": "HKLM\\SOFTWARE\\WOW6432Node\\Ubisoft\\Launcher\\InstallDir",
+          "install_dir": "C:\\Program Files\\Daisy\\runtime" if active else "C:\\Program Files (x86)\\Ubisoft\\Ubisoft Game Launcher",
+          "active": active, "backup_path": "C:\\Program Files\\Daisy\\runtime-backup.json", "backup_present": active, "backup_original": None}
+    log = "2026-12-08T02:54:04Z  INFO daisy_daemon: daisy-daemon command version=\"0.1.0\" command=setup Status Auto\r\n" if extra_log else ""
+    return log + json.dumps({"ok": True, "status": st}) + "\r\n"
+
+
+class RuntimeLua(LoadsMainLua):
+    """GetRuntimeStatus / SetRuntimeEnabled / GetRuntimeJobStatus in main.lua, with every command faked."""
+
+    def setUp(self):
+        import base64
+        self.calls, self.alive, self.spawned, self.spawns = [], set(), 0, []
+        self.active, self.ready, self.status_out = False, True, None
+        self.clock = [1_800_000_000]
+
+        def exec_fn(cmd):
+            self.calls.append(cmd)
+            if " setup --status --json" in cmd and "-EncodedCommand" not in cmd:
+                return self.status_out if self.status_out is not None else setup_status_output(self.active, self.ready)
+            script = base64.b64decode(cmd.split("-EncodedCommand ")[1]).decode("utf-16-le") if "-EncodedCommand " in cmd else cmd
+            if "Start-Process" in script:
+                self.spawned += 1
+                self.spawns.append(script)
+                pid = 7000 + self.spawned
+                self.alive.add(pid)
+                return f"{pid} 133000000000000000\r\n"
+            if "Get-Process -Id" in script:
+                pid = int(script.split("Get-Process -Id ")[1].split()[0])
+                return "cmd 133000000000000000\r\n" if pid in self.alive else ""
+            if script.startswith("taskkill"):
+                self.alive.discard(int(script.split()[2]))
+            return ""
+
+        self.exec_fn = exec_fn
+
+    def start(self, daemon_dir=None):
+        lua, g, mocks, bdir = self.load(self.exec_fn, {"daemon_path": r"C:\nope\daisy-daemon.exe"}, plugin_version="0.1.0")
+        lua.globals().os.time = lambda *a: self.clock[0]
+        (bdir / "runtime_setup.ps1").write_text("# stand-in")
+        exe = Path(daemon_dir) / "daisy-daemon.exe" if daemon_dir else self.plugin_dir / "bin" / "daisy-daemon.exe"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"")
+        if daemon_dir:
+            (bdir / "daisy.json").write_text(json.dumps({"daemon_path": str(exe)}))
+        self.g, self.bdir, self.exe = g, bdir, exe
+        return g
+
+    def j(self, s):
+        return json.loads(s)
+
+    def job_file(self, **job):
+        (self.bdir / "data").mkdir(exist_ok=True)
+        (self.bdir / "data" / "runtime-job.json").write_text(json.dumps(job))
+
+    def finish(self):
+        self.alive.clear()
+        return self.j(self.g.GetRuntimeJobStatus())
+
+    def test_status_comes_from_setup_status(self):
+        g = self.start()
+        self.assertEqual(self.j(g.GetRuntimeStatus()), {"ok": True, "active": False, "ready": True})
+        self.active = True
+        self.assertEqual(self.j(g.GetRuntimeStatus()), {"ok": True, "active": True, "ready": True})
+        self.ready = False
+        r = self.j(g.GetRuntimeStatus())
+        self.assertTrue(r["active"] and not r["ready"])
+        self.assertIn("Turn this off and on again", r["problem"])
+        self.assertTrue(any(c.endswith(' setup --status --json"') for c in self.calls), "read-only status, no elevation")
+        self.assertEqual(self.spawned, 0)
+        self.status_out = json.dumps({"ok": False, "error": {"kind": "registry", "message": "reading HKLM failed"}})
+        r = self.j(g.GetRuntimeStatus())
+        self.assertFalse(r["ok"])
+        self.assertIn("reading HKLM failed", r["error"])
+        self.status_out = "error: unknown command setup\r\n"
+        self.assertFalse(self.j(g.GetRuntimeStatus())["ok"])
+
+    def test_turning_on_waits_for_approval_then_reads_the_new_state(self):
+        g = self.start()
+        r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+        self.assertEqual((r["ok"], r["started"], r["action"]), (True, True, "enable"))
+        spawn = self.spawns[-1]
+        for part in ("-File", str(self.bdir / "runtime_setup.ps1"), "-Daemon", str(self.exe), "-Action", '"enable"',
+                     "-JobFile", str(self.bdir / "data" / "runtime-job.json"), "-WindowStyle Hidden"):
+            self.assertIn(part, spawn)
+        self.assertNotIn("RunAs", spawn, "the script elevates daisy-daemon itself; Steam's side is never elevated")
+        # The UAC prompt is open.
+        self.job_file(action="enable", state="waiting")
+        self.assertEqual(self.j(g.GetRuntimeJobStatus()), {"ok": True, "state": "running", "action": "enable", "phase": "approval"})
+        st = self.j(g.GetRuntimeStatus())
+        self.assertEqual(st["job"], {"state": "running", "action": "enable", "phase": "approval"}, "a reopened panel knows")
+        # Flipping again meanwhile starts nothing new.
+        self.assertTrue(self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))["already_running"])
+        self.assertEqual(self.spawned, 1)
+        # Approved: setup runs.
+        self.job_file(action="enable", state="running")
+        self.assertEqual(self.j(g.GetRuntimeJobStatus())["phase"], "working")
+        # Done.
+        self.job_file(action="enable", state="finished", exit_code=0)
+        self.active = True
+        r = self.finish()
+        self.assertEqual((r["state"], r["succeeded"], r["action"], r["status"]["active"]), ("finished", True, "enable", True))
+        self.assertEqual(self.j(g.GetRuntimeJobStatus()), {"ok": True, "state": "none"})
+
+    def test_turning_off_runs_restore(self):
+        self.active = True
+        g = self.start()
+        r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=False)))
+        self.assertEqual(r["action"], "restore")
+        self.assertIn('"restore"', self.spawns[-1])
+        self.job_file(action="restore", state="finished", exit_code=0)
+        self.active = False
+        r = self.finish()
+        self.assertEqual((r["succeeded"], r["status"]["active"]), (True, False))
+
+    def test_a_declined_uac_prompt_or_a_failure_changes_nothing(self):
+        g = self.start()
+        cases = [({"state": "cancelled"}, {"cancelled": True}),
+                 ({"state": "finished", "exit_code": 3}, {"error": "exit code 3"}),
+                 ({"state": "error", "error": "daisy-daemon isn't at C:\\x\n\u0007"}, {"error": "daisy-daemon isn't at C:\\x"}),
+                 ({"state": "waiting"}, {"error": "without saying how it went"}),  # the script died at the prompt
+                 (None, {"error": "without saying how it went"}),
+                 ({"state": "finished", "exit_code": "0; calc"}, {"error": "exit code nil"})]
+        for job, want in cases:
+            self.job_file(action="enable", state="finished", exit_code=0)  # a stale success from an earlier run
+            r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+            self.assertTrue(r["started"], r)
+            jf = self.bdir / "data" / "runtime-job.json"
+            self.assertEqual(json.loads(jf.read_text()), {}, "an earlier outcome is wiped before each run")
+            if job is not None:
+                self.job_file(action="enable", **job)
+            r = self.finish()
+            self.assertEqual((r["state"], r["succeeded"], r["status"]["active"]), ("finished", False, False), job)
+            for k, v in want.items():
+                if k == "error":
+                    self.assertIn(v, r["error"], job)
+                    self.assertNotIn("\u0007", r["error"])
+                else:
+                    self.assertEqual(r[k], v, job)
+            if "cancelled" in want:
+                self.assertNotIn("error", r)
+
+    def test_a_stuck_step_is_given_up(self):
+        g = self.start()
+        g.SetRuntimeEnabled(self.lua_table(enabled=True))
+        self.job_file(action="enable", state="running")
+        self.clock[0] += 21 * 60
+        r = self.j(g.GetRuntimeJobStatus())
+        self.assertEqual((r["state"], r["succeeded"]), ("finished", False))
+        self.assertIn("too long", r["error"])
+        self.assertTrue(any(c.startswith("taskkill /PID 7001") for c in self.calls))
+
+    def test_only_true_or_false(self):
+        g = self.start()
+        for bad in ("true", 1, None, "enable", self.lua.table_from([True])):
+            r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=bad)))
+            self.assertFalse(r["ok"], bad)
+        self.assertFalse(self.j(g.SetRuntimeEnabled(None))["ok"])
+        self.assertFalse(self.j(g.SetRuntimeEnabled("true"))["ok"])
+        self.assertEqual(self.spawned, 0)
+
+    def test_no_command_injection_through_the_daemon_path(self):
+        import base64
+        with tempfile.TemporaryDirectory() as d:
+            odd = Path(d) / "it's & ‘co’ $(calc) ; x"
+            g = self.start(daemon_dir=odd)
+            r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+            self.assertTrue(r["started"], r)
+            outer = self.calls[-1]
+            self.assertNotIn('"', outer.split("-EncodedCommand ")[0] if "-EncodedCommand " in outer else "", "nothing for cmd.exe")
+            # The path is one cmd-quoted argument inside a ps_quoted -ArgumentList string: curly quotes doubled.
+            self.assertIn("‘‘co’’", self.spawns[-1])
+            self.assertIn("it''s", self.spawns[-1])
+        self.tmp.cleanup()
+        with tempfile.TemporaryDirectory() as d:
+            self.calls.clear()
+            g = self.start(daemon_dir=Path(d) / "100%PATH%")
+            spawned = self.spawned
+            r = self.j(g.SetRuntimeEnabled(self.lua_table(enabled=True)))
+            self.assertFalse(r["ok"])
+            self.assertIn("can't take", r["error"])
+            self.assertEqual(self.spawned, spawned)
+
+    def lua_table(self, **kw):
+        return self.lua.table_from(kw)
+
+    def load(self, *a, **kw):
+        lua, g, mocks, bdir = super().load(*a, **kw)
+        self.lua = lua
+        return lua, g, mocks, bdir
+
+
+FAKE_DAEMON_CS = r"""
+using System; using System.IO;
+public static class FakeDaemon {
+    public static int Main(string[] args) {
+        File.WriteAllText(Environment.GetEnvironmentVariable("FAKE_DAEMON_ARGS"), string.Join("|", args));
+        System.Threading.Thread.Sleep(int.Parse(Environment.GetEnvironmentVariable("FAKE_DAEMON_SLEEP_MS") ?? "0"));
+        return int.Parse(Environment.GetEnvironmentVariable("FAKE_DAEMON_EXIT") ?? "0");
+    }
+}
+"""
+
+
+class RuntimeSetupScript(unittest.TestCase):
+    """The real runtime_setup.ps1, with a compiled stand-in daisy-daemon and no UAC prompt (DAISY_RUNTIME_SETUP_TEST)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name) / "it's & co (x86)"  # a quote, an ampersand and parentheses in the path
+        cls.dir.mkdir()
+        cls.exe = cls.dir / "daisy-daemon.exe"
+        src = Path(cls.tmp.name) / "fake.cs"
+        src.write_text(FAKE_DAEMON_CS)
+        # (-Command folds trailing arguments into the command text, so the paths go in through the environment.)
+        p = subprocess.run(PS + ["-Command", "Add-Type -TypeDefinition ([IO.File]::ReadAllText($env:FAKE_SRC)) -OutputAssembly $env:FAKE_EXE -OutputType ConsoleApplication"],
+                           capture_output=True, text=True, timeout=120, env={**os.environ, "FAKE_SRC": str(src), "FAKE_EXE": str(cls.exe)})
+        assert cls.exe.exists(), p.stderr
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_script(self, action, exit_code=0, daemon=None, sleep_ms=0):
+        job = self.dir / "data" / f"runtime-job-{action}-{exit_code}.json"
+        args_file = self.dir / f"args-{action}-{exit_code}.txt"
+        env = {**os.environ, "DAISY_RUNTIME_SETUP_TEST": "1", "FAKE_DAEMON_ARGS": str(args_file),
+               "FAKE_DAEMON_EXIT": str(exit_code), "FAKE_DAEMON_SLEEP_MS": str(sleep_ms)}
+        p = subprocess.run(PS + ["-File", str(RUNTIME_SETUP), "-Daemon", str(daemon or self.exe), "-Action", action, "-JobFile", str(job)],
+                           capture_output=True, text=True, timeout=120, env=env)
+        result = json.loads(job.read_text(encoding="utf-8-sig")) if job.exists() else None
+        return p, result, (args_file.read_text() if args_file.exists() else None)
+
+    def test_enable_runs_setup_and_records_the_exit_code(self):
+        p, job, args = self.run_script("enable")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(args, "setup|--json")
+        self.assertEqual((job["action"], job["state"], job["exit_code"]), ("enable", "finished", 0))
+
+    def test_restore_and_a_failing_setup(self):
+        p, job, args = self.run_script("restore", exit_code=3)
+        self.assertEqual(args, "setup|--restore|--json")
+        self.assertEqual((job["action"], job["state"], job["exit_code"]), ("restore", "finished", 3))
+
+    def test_running_is_reported_while_setup_runs(self):
+        import threading
+        out = {}
+        t = threading.Thread(target=lambda: out.update(zip(("p", "job", "args"), self.run_script("enable", exit_code=0, sleep_ms=4000))))
+        t.start()
+        job = self.dir / "data" / "runtime-job-enable-0.json"
+        seen = set()
+        deadline = time.monotonic() + 60
+        while t.is_alive() and time.monotonic() < deadline:
+            try:
+                seen.add(json.loads(job.read_text(encoding="utf-8-sig"))["state"])
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.1)
+        t.join()
+        self.assertIn("running", seen)
+        self.assertEqual(out["job"]["state"], "finished")
+
+    def test_the_detached_spawn_command_end_to_end(self):
+        """daisy_cli's command, run by cmd.exe like Millennium's utils.exec, from a folder with ' & ( ) in its name."""
+        cli = new_lua().eval('require("daisy_cli")')
+        data = self.dir / "spawned"
+        data.mkdir(exist_ok=True)
+        job, args_file = data / "runtime-job.json", data / "args.txt"
+        cmd = cli.runtime_setup_spawn_command(str(RUNTIME_SETUP), str(self.exe), "restore", str(job), str(data / "o.log"), str(data / "e.log"))
+        self.assertRaises(Exception, cli.runtime_setup_spawn_command, str(RUNTIME_SETUP), str(self.exe), "enable; calc", str(job), "o", "e")
+        env = {**os.environ, "DAISY_RUNTIME_SETUP_TEST": "1", "FAKE_DAEMON_ARGS": str(args_file), "FAKE_DAEMON_EXIT": "0"}
+        out = subprocess.run(f'{os.environ.get("COMSPEC", "cmd.exe")} /c {cmd}', capture_output=True, text=True, timeout=60, env=env).stdout
+        self.assertIsNotNone(cli.parse_pid_start(out), out)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                if json.loads(job.read_text(encoding="utf-8-sig"))["state"] == "finished":
+                    break
+            except (OSError, ValueError, KeyError):
+                pass
+            time.sleep(0.2)
+        result = json.loads(job.read_text(encoding="utf-8-sig"))
+        self.assertEqual((result["action"], result["state"], result["exit_code"]), ("restore", "finished", 0))
+        self.assertEqual(args_file.read_text(), "setup|--restore|--json")
+
+    def test_a_missing_daemon_and_an_unknown_action(self):
+        p, job, args = self.run_script("enable", daemon=self.dir / "nope.exe")
+        self.assertEqual((p.returncode, job["state"], args), (1, "error", None))
+        self.assertIn("isn't at", job["error"])
+        p, job, args = self.run_script("enable; calc")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIsNone(job, "-Action is one of two words, or nothing runs")
+        self.assertIsNone(args)
+
+    def test_a_declined_uac_prompt_is_cancelled_in_any_language(self):
+        r = ps_json_script(RUNTIME_SETUP, """
+            $c = New-Object ComponentModel.Win32Exception 1223
+            $wrapped = New-Object Management.Automation.MethodInvocationException 'Exception calling "Start"', $c
+            $other = New-Object ComponentModel.Win32Exception 2
+            @{ c = (Get-DaisyStartFailure $c).state; w = (Get-DaisyStartFailure $wrapped).state;
+               o = Get-DaisyStartFailure $other; r = (Get-DaisyStartFailure (New-Object InvalidOperationException 'x')).state;
+               e = Get-DaisySetupArguments 'enable'; s = Get-DaisySetupArguments 'restore' } | ConvertTo-Json -Compress""")
+        self.assertEqual((r["c"], r["w"], r["r"]), ("cancelled", "cancelled", "error"))
+        self.assertEqual(r["o"]["state"], "error")
+        self.assertTrue(r["o"]["error"])
+        self.assertEqual((r["e"], r["s"]), ("setup --json", "setup --restore --json"))
+
+
+def ps_json_script(script, body):
+    """Like ps_json, for another script that supports -LibraryOnly."""
+    p = subprocess.run(PS + ["-Command", f". '{script}' -LibraryOnly\n{body}"], capture_output=True, text=True, timeout=120)
+    if p.returncode:
+        raise AssertionError(p.stderr or p.stdout)
+    return json.loads(p.stdout)
+
+
 # ── Release packaging and self-update ───────────────────────────────────────────────────────────────────────────────
 
 PLUGIN = BACKEND.parent
@@ -1356,6 +1681,7 @@ class Packaging(unittest.TestCase):
                 self.assertEqual(names, sorted([
                     "plugin.json", ".millennium/Dist/index.js", "daisy.ico", "bin/daisy-daemon.exe", "bin/daisy-app.exe",
                     "backend/catalog.json", "backend/daisy_cli.lua", "backend/main.lua", "backend/updater.ps1", "backend/restart_steam.cmd",
+                    "backend/runtime_setup.ps1",
                 ]))
                 self.assertEqual(z.read("bin/daisy-daemon.exe"), b"DAEMON BUILD")
                 self.assertEqual(z.read("backend/updater.ps1"), UPDATER.read_bytes())

@@ -869,6 +869,140 @@ function SetGameAccount(args)
     return ok({ account = account_for(g, ps, accounts), account_choice = ps.account })
 end
 
+-- ── Replace Ubisoft Connect ───────────────────────────────────────────────────────────────────────────────────────
+--
+-- The settings panel's "Replace Ubisoft Connect" switch. Its state is `daisy-daemon setup --status --json`
+-- (read-only, no administrator needed): `active` when Ubisoft's launcher InstallDir points at Daisy's runtime.
+-- Flipping it runs `daisy-daemon setup --json` (on) or `setup --restore --json` (off, which puts the original
+-- InstallDir back) as administrator through backend\runtime_setup.ps1, started detached so the Lua VM never waits on
+-- the UAC prompt. The script reports in backend\data\runtime-job.json; GetRuntimeJobStatus reads it (and whether the
+-- script still runs) and, once it is done, the switch's new state. A cancelled UAC prompt or a failed setup leaves
+-- InstallDir as it was, and the status read afterwards says so.
+
+local RUNTIME_GIVE_UP_SECONDS = 20 * 60 -- setup downloads the runtime from Ubisoft's CDN
+local RUNTIME_JOB_STATES = { waiting = true, running = true, finished = true, cancelled = true, error = true }
+
+local function runtime_job_file() return backend_path("data", "runtime-job.json") end
+
+--- The switch's state from `setup --status --json`: { active, ready, problem? }, or nil and why not.
+local function runtime_status()
+    local data, e = daemon_json("setup --status --json")
+    if not data then return nil, e end
+    if data.ok ~= true or type(data.status) ~= "table" then
+        local m = type(data.error) == "table" and data.error.message or nil
+        return nil, "daisy-daemon couldn't read the launcher setup: " .. tostring(m or "no status"):sub(1, 200)
+    end
+    local st = data.status
+    local r = { active = st.active == true, ready = st.runtime_ready == true }
+    if r.active and not r.ready then
+        r.problem = "Some of Daisy's runtime files are missing or changed. Turn this off and on again to repair them."
+    end
+    return r
+end
+
+local function runtime_job_alive(j)
+    if type(j) ~= "table" or not j.pid or type(j.start) ~= "string" then return false end
+    return cli.process_is(capture(cli.process_check_command(j.pid)), JOB_PROCESS, j.start)
+end
+
+--- backend\data\runtime-job.json, keeping only well-formed fields.
+local function read_runtime_job()
+    local j = read_json(runtime_job_file())
+    if type(j) ~= "table" or not RUNTIME_JOB_STATES[j.state] then return nil end
+    local out = { state = j.state }
+    if j.action == "enable" or j.action == "restore" then out.action = j.action end
+    local code = tonumber(j.exit_code)
+    if code and code == math.floor(code) then out.exit_code = code end
+    if type(j.error) == "string" then out.error = j.error:gsub("%c", " "):sub(1, 200) end
+    return out
+end
+
+--- Whether "Replace Ubisoft Connect" is on: { active, ready, problem?, job = { state = running, phase } | nil }.
+function GetRuntimeStatus()
+    if not daemon_path() then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
+    local r, e = runtime_status()
+    if not r then return err(e) end
+    local s = load_state()
+    if s.runtime_job and runtime_job_alive(s.runtime_job) then
+        local j = read_runtime_job()
+        r.job = { state = "running", action = s.runtime_job.action, phase = (j and j.state == "running") and "working" or "approval" }
+    end
+    return ok(r)
+end
+
+--- Turn "Replace Ubisoft Connect" on ({ enabled = true }) or off ({ enabled = false }): starts the administrator step
+--- and returns at once ({ started, action }); GetRuntimeJobStatus follows it. One at a time.
+function SetRuntimeEnabled(args)
+    local enabled = nil -- (not `type(args) == "table" and args.enabled or nil`: that turns false into nil)
+    if type(args) == "table" then enabled = args.enabled end
+    if enabled ~= true and enabled ~= false then return err("SetRuntimeEnabled: `enabled` must be true or false") end
+    local action = enabled and "enable" or "restore"
+    local s = load_state()
+    if s.runtime_job and runtime_job_alive(s.runtime_job) then return ok({ already_running = true, action = s.runtime_job.action }) end
+    local exe = daemon_path()
+    if not exe then return err("daisy-daemon not found (set daemon_path in backend/daisy.json)") end
+    local script = backend_path("runtime_setup.ps1")
+    if not fs.exists(script) then return err("backend\\runtime_setup.ps1 is missing") end
+    local job, out, errf = runtime_job_file(), backend_path("data", "runtime-setup.log"), backend_path("data", "runtime-setup.err")
+    for _, p in ipairs({ exe, script, job, out, errf }) do
+        if not cli.cmd_arg_ok(p) then return err("a path contains a character cmd.exe can't take: " .. p) end
+    end
+    local data = backend_path("data")
+    if not fs.exists(data) then fs.create_directories(data) end
+    if fs.exists(job) then pcall(utils.write_file, job, "{}") end -- no earlier outcome may pass for this one's
+    local text = capture(cli.runtime_setup_spawn_command(script, exe, action, job, out, errf))
+    local pid, start = cli.parse_pid_start(text)
+    if not pid then
+        warn("SetRuntimeEnabled: no PID from Start-Process: " .. text)
+        return err("could not start the administrator step")
+    end
+    s.runtime_job = { pid = pid, start = start, started = os.time(), action = action }
+    save_state()
+    log(("SetRuntimeEnabled: %s (pid %d), waiting for administrator approval"):format(action, pid))
+    return ok({ started = true, action = action })
+end
+
+--- How the step SetRuntimeEnabled started is going: { state = none } | { state = running, phase = approval|working }
+--- | { state = finished, action, succeeded, cancelled?, error?, status? } (status: GetRuntimeStatus's fields, read
+--- afresh). (`ok` is the call's own envelope, true whenever the answer is well-formed.)
+function GetRuntimeJobStatus()
+    local s = load_state()
+    local j = s.runtime_job
+    if type(j) ~= "table" then return ok({ state = "none" }) end
+    local result = read_runtime_job()
+    if runtime_job_alive(j) then
+        if os.time() - (tonumber(j.started) or 0) < RUNTIME_GIVE_UP_SECONDS then
+            return ok({ state = "running", action = j.action, phase = (result and result.state == "running") and "working" or "approval" })
+        end
+        warn("GetRuntimeJobStatus: the administrator step has run for 20 minutes; no longer waiting for it")
+        if runtime_job_alive(j) then capture(cli.taskkill_command(j.pid)) end
+        result = { state = "error", error = "It took too long. Try again." }
+    end
+    s.runtime_job = nil
+    save_state()
+    local r = { state = "finished", action = j.action, succeeded = false }
+    if not result or result.state == "waiting" or result.state == "running" then
+        r.error = "The administrator step ended without saying how it went."
+    elseif result.state == "cancelled" then
+        r.cancelled = true
+    elseif result.state == "error" then
+        r.error = result.error or "The administrator step failed."
+    elseif result.exit_code ~= 0 then
+        r.error = ("Setup didn't finish (exit code %s). Details are in %%LOCALAPPDATA%%\\daisy\\daisy-daemon.log.")
+            :format(tostring(result.exit_code))
+    else
+        r.succeeded = true
+    end
+    local st, e = runtime_status()
+    if st then
+        r.status = st
+    elseif r.succeeded then
+        r.error = e
+    end
+    log(("SetRuntimeEnabled: %s %s"):format(tostring(j.action), r.succeeded and "done" or (r.cancelled and "cancelled at the UAC prompt" or ("failed: " .. tostring(r.error)))))
+    return ok(r)
+end
+
 -- ── Self-update ───────────────────────────────────────────────────────────────────────────────────────────────────
 --
 -- Releases come from the GitHub repo hardcoded here and in updater.ps1 (no setting can point them elsewhere).

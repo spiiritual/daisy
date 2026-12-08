@@ -242,6 +242,17 @@ function M.version_ok(v)
     return type(v) == "string" and #v <= 32 and v:match("^%d+%.%d+%.%d+$") ~= nil
 end
 
+--- The detached command (see job_spawn_command) that runs backend\runtime_setup.ps1: daisy-daemon `exe` as
+--- administrator with `setup --json` (action "enable") or `setup --restore --json` (action "restore"), its outcome
+--- written to `job_file`. The action is one of those two words; the script maps it to fixed daisy-daemon arguments.
+function M.runtime_setup_spawn_command(script, exe, action, job_file, out_file, err_file)
+    assert(action == "enable" or action == "restore", "bad action")
+    return M.job_spawn_command("powershell.exe", {
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+        "-File", script, "-Daemon", exe, "-Action", action, "-JobFile", job_file,
+    }, out_file, err_file)
+end
+
 --- The detached command (see job_spawn_command) that runs backend\updater.ps1 for the plugin in `plugin_dir`.
 function M.updater_spawn_command(script, plugin_dir, out_file, err_file)
     return M.job_spawn_command("powershell.exe", {
